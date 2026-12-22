@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/pquerna/otp/totp"
 
+	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
@@ -34,6 +36,13 @@ func HashToken(token string) []byte {
 	return sum[:]
 }
 
+// totpBinding ties a sealed TOTP secret to the device it was enrolled for.
+// Someone who can write to the database but holds no key must not be able to
+// give one device another device's secret.
+func totpBinding(tokenID string) custody.Binding {
+	return custody.Binding{Table: "reviewer_tokens", Column: "totp_secret_enc", RowID: tokenID}
+}
+
 // CreateReviewerToken records a new device/reviewer token identified by label and
 // returns its store-side record. The caller already generated the plaintext
 // token and is responsible for showing it to the operator exactly once — this
@@ -50,14 +59,17 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	if label == "" {
 		return ReviewerToken{}, fmt.Errorf("store: reviewer token label must not be empty")
 	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return ReviewerToken{}, fmt.Errorf("store: new reviewer token id: %w", err)
+	}
 	var sealed []byte
 	if totpSecret != "" {
 		if s.secrets == nil {
 			return ReviewerToken{}, errors.New("store: cannot enroll a TOTP secret without a sealing key " +
 				"(build the Store with NewSealed) — refusing to store it in the clear")
 		}
-		var err error
-		if sealed, err = s.secrets.Seal([]byte(totpSecret)); err != nil {
+		if sealed, err = s.secrets.SealAAD([]byte(totpSecret), totpBinding(id.String())); err != nil {
 			return ReviewerToken{}, fmt.Errorf("store: seal totp secret: %w", err)
 		}
 	}
@@ -79,6 +91,7 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	qtx := s.q.WithTx(tx)
 
 	row, err := qtx.InsertReviewerToken(ctx, sqlcgen.InsertReviewerTokenParams{
+		ID:            id.String(),
 		Label:         label,
 		TokenHash:     HashToken(plaintext),
 		TotpSecretEnc: sealed,
@@ -166,13 +179,11 @@ func (s *Store) VerifyReviewerTOTP(ctx context.Context, tokenID, code string) (b
 		return false, errors.New("store: cannot verify TOTP without a sealing key " +
 			"(build the Store with NewSealed)")
 	}
-	secret, err := s.secrets.Open(sealed)
+	secret, err := s.secrets.OpenAAD(sealed, totpBinding(tokenID))
 	if err != nil {
-		// The row exists but this key can't open it — a replaced key file, or a
-		// database restored beside the wrong one. Never a wrong code, so don't
-		// report it as one.
-		return false, fmt.Errorf("store: opening the enrolled totp secret failed; the sealing key "+
-			"does not match the one it was enrolled under: %w", err)
+		// Never a wrong code, so don't report it as one.
+		return false, fmt.Errorf("store: the enrolled totp secret does not open: it was sealed under another "+
+			"key, or for another device, or by a version that did not bind secrets to devices (enrol it again): %w", err)
 	}
 	return totp.Validate(code, string(secret)), nil
 }

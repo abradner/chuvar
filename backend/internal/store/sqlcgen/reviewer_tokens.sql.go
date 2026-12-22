@@ -51,12 +51,13 @@ func (q *Queries) GetReviewerTOTPSecret(ctx context.Context, id string) ([]byte,
 }
 
 const insertReviewerToken = `-- name: InsertReviewerToken :one
-INSERT INTO reviewer_tokens (label, token_hash, totp_secret_enc)
-VALUES ($1, $2, $3)
+INSERT INTO reviewer_tokens (id, label, token_hash, totp_secret_enc)
+VALUES ($1, $2, $3, $4)
 RETURNING id, label, created_at
 `
 
 type InsertReviewerTokenParams struct {
+	ID            string
 	Label         string
 	TokenHash     []byte
 	TotpSecretEnc []byte
@@ -68,11 +69,48 @@ type InsertReviewerTokenRow struct {
 	CreatedAt time.Time
 }
 
+// The caller supplies the id: the TOTP secret is sealed for this row, so the id
+// has to exist first.
 func (q *Queries) InsertReviewerToken(ctx context.Context, arg InsertReviewerTokenParams) (InsertReviewerTokenRow, error) {
-	row := q.db.QueryRow(ctx, insertReviewerToken, arg.Label, arg.TokenHash, arg.TotpSecretEnc)
+	row := q.db.QueryRow(ctx, insertReviewerToken,
+		arg.ID,
+		arg.Label,
+		arg.TokenHash,
+		arg.TotpSecretEnc,
+	)
 	var i InsertReviewerTokenRow
 	err := row.Scan(&i.ID, &i.Label, &i.CreatedAt)
 	return i, err
+}
+
+const listReviewerTOTPSecrets = `-- name: ListReviewerTOTPSecrets :many
+SELECT id, label, totp_secret_enc FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL ORDER BY created_at
+`
+
+type ListReviewerTOTPSecretsRow struct {
+	ID            string
+	Label         string
+	TotpSecretEnc []byte
+}
+
+func (q *Queries) ListReviewerTOTPSecrets(ctx context.Context) ([]ListReviewerTOTPSecretsRow, error) {
+	rows, err := q.db.Query(ctx, listReviewerTOTPSecrets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListReviewerTOTPSecretsRow
+	for rows.Next() {
+		var i ListReviewerTOTPSecretsRow
+		if err := rows.Scan(&i.ID, &i.Label, &i.TotpSecretEnc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listReviewerTokens = `-- name: ListReviewerTokens :many
@@ -128,6 +166,24 @@ func (q *Queries) LookupActiveReviewerToken(ctx context.Context, tokenHash []byt
 	var i LookupActiveReviewerTokenRow
 	err := row.Scan(&i.ID, &i.Label)
 	return i, err
+}
+
+const replaceReviewerTOTPSecret = `-- name: ReplaceReviewerTOTPSecret :execrows
+UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1
+`
+
+type ReplaceReviewerTOTPSecretParams struct {
+	ID            string
+	TotpSecretEnc []byte
+}
+
+// Only for sealing the same secret again (Store.InitVault).
+func (q *Queries) ReplaceReviewerTOTPSecret(ctx context.Context, arg ReplaceReviewerTOTPSecretParams) (int64, error) {
+	result, err := q.db.Exec(ctx, replaceReviewerTOTPSecret, arg.ID, arg.TotpSecretEnc)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const revokeReviewerToken = `-- name: RevokeReviewerToken :execrows

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
@@ -112,7 +113,9 @@ func TestInitVault_MovesExistingDataKeys(t *testing.T) {
 	require.Error(t, err, "the custody key still opens the data key directly, so retiring it would achieve nothing")
 }
 
-func seedOldStyleDataKey(t *testing.T, pool *pgxpool.Pool) (custodyKey *custody.Key, sealed []byte) {
+// seedOldStyleDataKey also seals secrets, each into the device of that id, the way
+// they were sealed before they were bound to their rows.
+func seedOldStyleDataKey(t *testing.T, pool *pgxpool.Pool, secrets ...oldStyleSecret) (custodyKey *custody.Key, sealed []byte) {
 	t.Helper()
 	custodyKey = testSecretKey(t)
 	raw, err := custody.GenerateKey()
@@ -124,9 +127,136 @@ func seedOldStyleDataKey(t *testing.T, pool *pgxpool.Pool) (custodyKey *custody.
 	dek, err := custody.NewKey(raw)
 	require.NoError(t, err)
 	defer dek.Destroy()
+	for _, sec := range secrets {
+		blob, err := dek.Seal([]byte(sec.secret))
+		require.NoError(t, err)
+		_, err = pool.Exec(context.Background(), `UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1`, sec.id, blob)
+		require.NoError(t, err)
+	}
 	sealed, err = dek.Seal([]byte("payload"))
 	require.NoError(t, err)
 	return custodyKey, sealed
+}
+
+type oldStyleSecret struct{ id, secret string }
+
+const (
+	totpSecretA = "JBSWY3DPEHPK3PXP"
+	totpSecretB = "KRSXG5CTMVRXEZLU"
+)
+
+func requireTOTP(t *testing.T, s *Store, tokenID, secret string) {
+	t.Helper()
+	code, err := totp.GenerateCode(secret, time.Now())
+	require.NoError(t, err)
+	ok, err := s.VerifyReviewerTOTP(context.Background(), tokenID, code)
+	require.NoError(t, err)
+	require.True(t, ok, "the device's own code was refused")
+}
+
+// unlocked returns a Store using the vault's real data key.
+func unlocked(t *testing.T, pool *pgxpool.Pool, factor *custody.Key) *Store {
+	t.Helper()
+	dek, err := New(pool).UnlockDataKey(context.Background(), factor, DataKeyPurposeSecrets)
+	require.NoError(t, err)
+	t.Cleanup(dek.Destroy)
+	return NewSealed(pool, dek)
+}
+
+// Devices enrolled before the vault existed keep working, and their secrets end
+// up bound to their rows like new ones.
+func TestInitVault_BindsExistingTOTPSecrets(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "")
+	require.NoError(t, err)
+	b, err := s.CreateReviewerToken(ctx, "b", "token-b", "")
+	require.NoError(t, err)
+	custodyKey, _ := seedOldStyleDataKey(t, pool, oldStyleSecret{a.ID, totpSecretA}, oldStyleSecret{b.ID, totpSecretB})
+
+	initVault(t, s, custodyKey, nil)
+
+	s = unlocked(t, pool, custodyKey)
+	requireTOTP(t, s, a.ID, totpSecretA)
+	requireTOTP(t, s, b.ID, totpSecretB)
+	requireSecretStaysPut(t, s, pool, a.ID, b.ID)
+}
+
+// One unreadable secret stops the whole initialisation, so that nothing is left
+// half converted and no device is lost without a word.
+func TestInitVault_UnreadableTOTPSecretChangesNothing(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "")
+	require.NoError(t, err)
+	b, err := s.CreateReviewerToken(ctx, "broken", "token-b", totpSecretB) // sealed under an unrelated key
+	require.NoError(t, err)
+	custodyKey, _ := seedOldStyleDataKey(t, pool, oldStyleSecret{a.ID, totpSecretA})
+	before := storedTOTPSecret(t, pool, a.ID)
+
+	err = s.InitVault(ctx, custodyKey, testLabel, nil)
+	require.ErrorContains(t, err, b.ID)
+	require.Equal(t, before, storedTOTPSecret(t, pool, a.ID))
+	require.Empty(t, activeWrappings(t, s))
+}
+
+func storedTOTPSecret(t *testing.T, pool *pgxpool.Pool, id string) []byte {
+	t.Helper()
+	var stored []byte
+	require.NoError(t, pool.QueryRow(context.Background(), `SELECT totp_secret_enc FROM reviewer_tokens WHERE id = $1`, id).Scan(&stored))
+	return stored
+}
+
+// requireSecretStaysPut copies from's sealed secret onto to's row, as someone who
+// can write to the database but holds no key could, and requires that it does not
+// open there.
+func requireSecretStaysPut(t *testing.T, s *Store, pool *pgxpool.Pool, from, to string) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1`, to, storedTOTPSecret(t, pool, from))
+	require.NoError(t, err)
+	_, err = s.VerifyReviewerTOTP(ctx, to, "000000")
+	require.ErrorContains(t, err, "for another device")
+}
+
+// Whoever kept a secret from before it was bound could otherwise put it on any
+// row, so it is refused even on its own.
+func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
+	require.NoError(t, err)
+	unbound, err := s.secrets.Seal([]byte(totpSecretA))
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1`, a.ID, unbound)
+	require.NoError(t, err)
+	code, err := totp.GenerateCode(totpSecretA, time.Now())
+	require.NoError(t, err)
+	ok, err := s.VerifyReviewerTOTP(ctx, a.ID, code)
+	require.ErrorContains(t, err, "did not bind")
+	require.False(t, ok)
+}
+
+// Without the data key that sealed them, enrolled secrets are lost. Making a new
+// key would hide that until someone's code is refused.
+func TestInitVault_RefusesWhenTheKeyOfExistingSecretsIsGone(t *testing.T) {
+	s, _ := testStore(t)
+	_, err := s.CreateReviewerToken(context.Background(), "a", "token-a", totpSecretA)
+	require.NoError(t, err)
+	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
+	require.Empty(t, activeWrappings(t, s))
+}
+
+func TestVerifyReviewerTOTP_RefusesASecretFromAnotherRow(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
+	require.NoError(t, err)
+	b, err := s.CreateReviewerToken(ctx, "b", "token-b", totpSecretB)
+	require.NoError(t, err)
+	requireTOTP(t, s, a.ID, totpSecretA)
+	requireTOTP(t, s, b.ID, totpSecretB)
+	requireSecretStaysPut(t, s, pool, a.ID, b.ID)
 }
 
 func TestInitVault_WrongCustodyKeyChangesNothing(t *testing.T) {
@@ -520,5 +650,5 @@ func TestVerifyReviewerTOTP_WrongSealingKeyIsAnError(t *testing.T) {
 	ok, err := other.VerifyReviewerTOTP(ctx, tok.ID, "000000")
 	require.Error(t, err, "VerifyReviewerTOTP with the wrong sealing key returned no error")
 	require.False(t, ok)
-	require.ErrorContains(t, err, "does not match")
+	require.ErrorContains(t, err, "another key")
 }

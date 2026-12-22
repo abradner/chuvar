@@ -27,6 +27,42 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — Only the owner can undo device enrolment, and a TOTP secret works only for its own device
+
+**`chuvar_app` can no longer clear the enrolment latch, delete a reviewer device or
+passkey, or change who a device belongs to. Each reviewer TOTP secret is sealed for
+its own row and does not open on another.**
+
+**Context.** The enrolment gate has to stay closed once any factor has been
+enrolled (principle 12). No API route can reopen it, but `apiserver`'s database
+login could: the blanket grant of the 2026-08-07 roles covered the latch and the
+device tables as well. That login could also copy one device's sealed secret onto
+another device, whose codes would then have come from the wrong phone.
+
+**What was decided.** Take away every right on those three tables that no query
+uses. Bind each secret to its row, as point 5 of the sealed-vault entry below
+does for vault content. `vault init` binds the secrets an older version sealed,
+once, and nothing accepts an unbound secret after that.
+
+**Rejected alternatives.**
+- *Accepting unbound secrets and binding them on first use*: whoever kept an old
+  sealed value could put it on any row, and it would be accepted there.
+- *Asking everyone to enrol again*: simpler, but a needless loss when the key to
+  convert them is at hand during `vault init`.
+
+**Accepted costs.**
+- `chuvar_app` still adds devices and writes grants, because `apiserver` does. So
+  this does not stop someone who holds its password from giving themselves
+  authority. Detecting that is issue #84.
+- `chuvar_app` can still blank a secret, which locks out a device that has no
+  passkey.
+- If a secret was already on the wrong row when `vault init` ran, it is bound there.
+
+**Status:** standing; narrows the "full DML" given to `chuvar_app` by the
+2026-08-07 roles entry, as the entry below does for the audit log.
+
+---
+
 ## 2026-12-22 — The audit log is append-only for every service role
 
 **No role a service connects as can update, delete or truncate `audit_log`.**
@@ -167,9 +203,10 @@ data keys under it would be unchanged and anyone who could open them still could
 
 **Status:** standing; supersedes the 2026-08-01 entry's timing and its "no
 plaintext debt" assumption, not its commitment. Shipped so far: the design,
-binding values to their place (used so far for the wrapped keys), keys in locked
-memory, a choice of custody backend for `apiserver`, and the root key with its
-wrappings, recovery phrase and `vault` command, covering the reviewer secrets.
+binding values to their place (used so far for the wrapped keys and the reviewer
+secrets), keys in locked memory, a choice of custody backend for `apiserver`,
+and the root key with its wrappings, recovery phrase and `vault` command,
+covering the reviewer secrets.
 Fact content is still readable. Tracked in issue #85.
 
 ---

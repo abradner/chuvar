@@ -1,6 +1,8 @@
 -- name: InsertReviewerToken :one
-INSERT INTO reviewer_tokens (label, token_hash, totp_secret_enc)
-VALUES ($1, $2, $3)
+-- The caller supplies the id: the TOTP secret is sealed for this row, so the id
+-- has to exist first.
+INSERT INTO reviewer_tokens (id, label, token_hash, totp_secret_enc)
+VALUES ($1, $2, $3, $4)
 RETURNING id, label, created_at;
 
 -- name: LookupActiveReviewerToken :one
@@ -9,6 +11,13 @@ WHERE token_hash = $1 AND revoked_at IS NULL;
 
 -- name: GetReviewerTOTPSecret :one
 SELECT totp_secret_enc FROM reviewer_tokens WHERE id = $1;
+
+-- name: ListReviewerTOTPSecrets :many
+SELECT id, label, totp_secret_enc FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL ORDER BY created_at;
+
+-- name: ReplaceReviewerTOTPSecret :execrows
+-- Only for sealing the same secret again (Store.InitVault).
+UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1;
 
 -- name: TouchReviewerToken :exec
 UPDATE reviewer_tokens SET last_used_at = now() WHERE id = $1;

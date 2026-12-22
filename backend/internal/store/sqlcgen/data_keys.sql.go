@@ -9,6 +9,17 @@ import (
 	"context"
 )
 
+const anySealedSecret = `-- name: AnySealedSecret :one
+SELECT EXISTS (SELECT 1 FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL)
+`
+
+func (q *Queries) AnySealedSecret(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, anySealedSecret)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const getDataKey = `-- name: GetDataKey :one
 SELECT purpose, wrapped_key, created_at, rotated_at FROM data_keys WHERE purpose = $1
 `

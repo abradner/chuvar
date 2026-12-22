@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
+	"github.com/stretchr/testify/require"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
@@ -64,7 +66,27 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	// Sealed by default: enrolling a TOTP secret needs a key, and a test Store
 	// that couldn't do it would just be a different Store from the real one.
 	// The unsealed case has its own coverage in vault_keys_test.go.
-	return NewSealed(pool, testSecretKey(t)), pool
+	//
+	// The Store connects with the rights apiserver really has; the returned pool is
+	// the owner's, for setting up and inspecting.
+	return NewSealed(serviceRolePool(t), testSecretKey(t)), pool
+}
+
+// serviceRolePool connects with the rights apiserver and vault really have.
+func serviceRolePool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	u, err := url.Parse(os.Getenv("DATABASE_URL"))
+	require.NoError(t, err)
+	q := u.Query()
+	q.Set("role", "chuvar_app")
+	u.RawQuery = q.Encode()
+	pool, err := db.Open(context.Background(), u.String())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	var role string
+	require.NoError(t, pool.QueryRow(context.Background(), `SELECT current_user`).Scan(&role))
+	require.Equal(t, "chuvar_app", role)
+	return pool
 }
 
 // testSecretKey mints a data-encryption key scoped to a single test.
