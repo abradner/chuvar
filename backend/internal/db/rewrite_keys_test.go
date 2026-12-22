@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -124,8 +125,13 @@ func TestRewriteKeyTables_SaysWhenOldRowsRemain(t *testing.T) {
 				return path
 			}
 			before := file()
-			require.ErrorIs(t, RewriteKeyTables(ctx, dsn), ErrOldRowsKept)
-			require.NotEqual(t, before, file(), "the last table was not tried")
+			err = RewriteKeyTables(ctx, dsn)
+			require.ErrorIs(t, err, ErrOldRowsKept)
+			require.ErrorContains(t, err, "kek_wrappings")
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) { // autovacuum can get in between, see explain
+				require.NotEqual(t, before, file(), "the last table was not tried")
+			}
 			require.True(t, onDisk(t, pool, "kek_wrappings"), "nothing was kept, so the warning is wrong")
 			end()
 			requireRewritten(t, dsn)
@@ -180,14 +186,18 @@ func TestRewriteKeyTables_NeedsTheOwner(t *testing.T) {
 func TestRewriteKeyTables_IgnoresOtherWarnings(t *testing.T) {
 	pool, url := retiredKey(t, nil)
 	ctx := context.Background()
-	exec := func(stmt string) {
-		_, err := pool.Exec(ctx, stmt)
+	exec := func(stmt string, args ...any) {
+		_, err := pool.Exec(ctx, stmt, args...)
 		require.NoError(t, err, stmt)
 	}
-	exec(`UPDATE pg_database SET datcollversion = 'older' WHERE datname = current_database()`)
-	t.Cleanup(func() {
-		exec(`DO $$ BEGIN EXECUTE format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()); END $$`)
-	})
+	const set = `UPDATE pg_database SET datcollversion = $1 WHERE datname = current_database()`
+	var version *string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT datcollversion FROM pg_database WHERE datname = current_database()`).Scan(&version))
+	if version == nil {
+		t.Skip("this database's collation has no version, so nothing can warn about it")
+	}
+	exec(set, "older")
+	t.Cleanup(func() { exec(set, *version) })
 	var warned bool
 	cfg, err := pgx.ParseConfig(url)
 	require.True(t, err == nil, "cannot read DATABASE_URL") // the error may quote it
@@ -250,4 +260,35 @@ func TestRewriteKeyTables_KnowsEveryKeyTable(t *testing.T) {
 	want, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	require.NoError(t, err)
 	require.ElementsMatch(t, append(want, "pg_catalog.pg_statistic"), keyTables)
+}
+
+func TestRewriteSealedTables(t *testing.T) {
+	pool, url := retiredKey(t, nil)
+	ctx := context.Background()
+	defer func(d time.Duration) { rewriteLockTimeout = d }(rewriteLockTimeout)
+	rewriteLockTimeout = 500 * time.Millisecond
+	_, err := pool.Exec(ctx, `INSERT INTO grant_requests (subject, requested_scopes, justification, depth, kind, justification_enc)
+		VALUES ('a', '{home}', 'x', 'facts', 'memory', '`+lockedKey+`')`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DELETE FROM grant_requests`)
+	require.NoError(t, err)
+	require.True(t, onDisk(t, pool, "grant_requests"), "nothing to remove, so this proves nothing")
+
+	require.ErrorIs(t, RewriteSealedTables(ctx, url), ErrOthersConnected, "the test's own pool is connected")
+	pool.Reset()
+	require.Eventually(t, func() bool { return RewriteSealedTables(ctx, url) == nil }, 10*time.Second, 200*time.Millisecond,
+		"autovacuum can have a transaction open, but not for this long")
+	require.False(t, onDisk(t, pool, "grant_requests"))
+	require.False(t, onDisk(t, pool, "kek_wrappings"))
+}
+
+// A table that gets a sealed column later has to be rewritten too.
+func TestRewriteSealedTables_KnowsEveryTable(t *testing.T) {
+	pool, _ := retiredKey(t, nil)
+	rows, err := pool.Query(context.Background(), `SELECT DISTINCT 'public.' || c.relname FROM pg_attribute JOIN pg_class c ON c.oid = attrelid
+		WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p') AND NOT attisdropped AND `+sealedColumnNames)
+	require.NoError(t, err)
+	want, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.ElementsMatch(t, append(want, "pg_catalog.pg_statistic"), append(append([]string{}, keyTables...), sealedTables...))
 }

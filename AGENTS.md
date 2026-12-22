@@ -116,8 +116,10 @@ because it must remain SQL-enforceable. The mechanism was settled 2026-12-22 (`d
 unkeyed hash of the content, so they count as content too. Each now has a sealed copy beside it
 (the `_enc` columns, written through `internal/store/sealed.go`). `apiserver` seals older rows
 when it starts, and refuses to start if a copy does not match its readable column. Nothing else
-reads the copies yet. Name a new sealed column `*_enc` and give it `SET STATISTICS 0`, or
-`ANALYZE` keeps copies of its values; a test looks for columns of that name without it. Finishing this (issue #85) gates the real embedder: no
+reads the copies yet. Name a new sealed column `*_enc`, give it `SET STATISTICS 0`, or `ANALYZE`
+keeps copies of its values, and add it to `eachSealedValue` (`internal/store/replace_keys.go`), or
+`vault replace-keys` would lose what is in it. A new table goes into `sealedTables`
+(`internal/db/rewrite_keys.go`) too. Tests look for columns of that name that lack any of these. Finishing this (issue #85) gates the real embedder: no
 real model's vectors may be stored before the readable columns are gone.
 Operationally, starting now:
 

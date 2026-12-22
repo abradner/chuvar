@@ -178,7 +178,9 @@ func TestSealOlderRows_FindsEveryCopyThatDoesNotMatch(t *testing.T) {
 func TestSealOlderRows_CountsAllButShowsFew(t *testing.T) {
 	old, pool := testStore(t)
 	addRows(t, old, 3)
-	_, err := NewSealed(pool, testKeys(t)).SealOlderRows(context.Background())
+	keys := testKeys(t)
+	registerKeys(t, pool, keys)
+	_, err := NewSealed(pool, keys).SealOlderRows(context.Background())
 	require.ErrorIs(t, err, ErrSealedCopyWrong)
 	require.ErrorContains(t, err, "13 wrong") // 3 facts with 2 summaries and 2 embeddings, 3 proposals, 3 requests
 	require.Less(t, len(err.Error()), 700)
@@ -222,6 +224,6 @@ func TestSealOlderRows_NeedsTheVaultKey(t *testing.T) {
 	addRows(t, s, 1)
 	unseal(t, pool)
 	_, err := New(pool).SealOlderRows(context.Background())
-	require.ErrorContains(t, err, "without the vault key")
+	require.ErrorContains(t, err, `without the "vault" data key`)
 	require.Equal(t, 3, unsealedRows(t, pool))
 }

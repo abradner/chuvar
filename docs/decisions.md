@@ -27,6 +27,54 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — After a theft, every key is replaced at once, in one transaction
+
+**`vault replace-keys` replaces the custody key, the recovery phrase, the root key
+and both data keys, and seals every value again. All of it is one transaction. A
+write that seals something first checks that its data key is still the current one.**
+
+**Context.** Whoever has an enrolled key and an old copy of the database also has the
+root key and the data keys in it. Retiring the key leaves those in use, so any later
+copy opens too (point 9 of the sealed-vault entry below, and issue #166).
+
+**What was decided.**
+- *All keys, always.* A new data key wrapped by the old root key is open to the thief,
+  and so is a new root key wrapped by the stolen custody key. The command does not
+  ask which key was stolen, and refuses a new one that already opens the vault. It
+  cannot recognise a key that once did, so once every key was replaced it runs again
+  only with `-again`: someone unsure repeats it, and with half-moved settings the "new"
+  key would be the stolen one.
+- *One transaction.* Whatever stops it, the vault is as it was before. Before it
+  commits, it opens the vault afresh with the new keys and reads every value back.
+- *Each data key has an id.* A process that unlocked the vault earlier still holds the
+  old key, and nobody could open what it went on to seal. So a write holds the row of
+  its data key until it commits, and is refused if the id has changed. There is one way
+  to seal a value for a write, and it goes through that check.
+
+**Rejected alternatives.**
+- *Sealing in batches, each value naming its key*, which issue #166 expected. It could
+  carry on after an interruption, but until it finished part of the vault would still
+  open for the thief, and every reader would have to handle two keys. Worth another
+  look if a vault grows too large for one transaction.
+- *Trusting the operator to stop `apiserver` first.* They are told to. Forgetting
+  would lose data without an error. It is still all that protects against an
+  `apiserver` built before this, which does not check.
+
+**Accepted costs.**
+- Nothing can be proposed or approved while it runs, and an interrupted run starts from
+  the beginning.
+- It needs free disk space for a second copy of every sealed value.
+- Other enrolled custody keys are retired too, and have to be added again.
+- The replaced bytes stay in Postgres's files until the owner rewrites the tables,
+  which `chuvar_app` has no right to do. Sealed columns and locked keys are kept out
+  of the planner's statistics, where copies would outlast that. Older backups open with the old keys for as
+  long as they exist.
+- It cannot be undone, except by restoring a backup together with the stolen key.
+
+**Status:** standing. Tracked in issue #166.
+
+---
+
 ## 2026-12-22 — Tripwires: what stops chuvar, and what it will not notice
 
 **While `apiserver` is unlocked, any connection to its database that is not one of

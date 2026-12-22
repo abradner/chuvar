@@ -29,8 +29,15 @@ var (
 // up a running chuvar.
 var rewriteLockTimeout = 2 * time.Second
 
-// keyTables hold locked keys, or did hold copies of them. They are small.
-var keyTables = []string{"public.kek_wrappings", "public.data_keys", "pg_catalog.pg_statistic"}
+// ErrOthersConnected means RewriteSealedTables would have held up someone else.
+var ErrOthersConnected = errors.New("db: something else is connected to the database")
+
+var (
+	// keyTables hold locked keys, or did hold copies of them. They are small.
+	keyTables = []string{"public.kek_wrappings", "public.data_keys", "pg_catalog.pg_statistic"}
+	// sealedTables hold encrypted content, and can take a while.
+	sealedTables = []string{"public.facts", "public.staged_diffs", "public.grant_requests", "public.reviewer_tokens"}
+)
 
 // RewriteKeyTables removes what an update or a delete leaves in the files of the
 // tables that hold the vault's locked keys, and of the planner's statistics. Until
@@ -43,6 +50,17 @@ var keyTables = []string{"public.kek_wrappings", "public.data_keys", "pg_catalog
 //
 // It needs the owner's rights, which only cmd/migrate has.
 func RewriteKeyTables(ctx context.Context, databaseURL string) error {
+	return rewrite(ctx, databaseURL, keyTables, false)
+}
+
+// RewriteSealedTables does the same for every table with a sealed column too, for
+// after the vault's keys were replaced. That locks them for as long as it takes, so
+// it refuses while anything else is connected.
+func RewriteSealedTables(ctx context.Context, databaseURL string) error {
+	return rewrite(ctx, databaseURL, append(append([]string{}, keyTables...), sealedTables...), true)
+}
+
+func rewrite(ctx context.Context, databaseURL string, tables []string, alone bool) error {
 	if err := checkAddress(databaseURL); err != nil {
 		return err
 	}
@@ -61,8 +79,13 @@ func RewriteKeyTables(ctx context.Context, databaseURL string) error {
 	if _, err := conn.Exec(ctx, fmt.Sprintf(`SET lock_timeout = %d`, rewriteLockTimeout.Milliseconds())); err != nil {
 		return fmt.Errorf("db: set lock timeout: %w", err)
 	}
+	if alone {
+		if err := requireAlone(ctx, conn); err != nil {
+			return err
+		}
+	}
 	var kept error
-	for _, table := range keyTables {
+	for _, table := range tables {
 		report = vacuumReport{}
 		_, err := conn.Exec(ctx, `VACUUM (FULL, VERBOSE) `+table)
 		if err == nil {
@@ -73,7 +96,7 @@ func RewriteKeyTables(ctx context.Context, databaseURL string) error {
 			err = fmt.Errorf("db: rewrite %s: %w", table, err)
 		}
 		if errors.Is(err, ErrOldRowsKept) {
-			kept = err // the other tables may still work
+			kept = errors.Join(kept, err) // the other tables may still work
 			continue
 		}
 		if err != nil {
@@ -141,4 +164,22 @@ func explain(err error) error {
 		return fmt.Errorf("%w. If this stays when there are none, the database may be damaged: %w", ErrOldRowsKept, err)
 	}
 	return err
+}
+
+// requireAlone allows a connection that was just closed, such as the one that
+// migrated, a moment to go away.
+func requireAlone(ctx context.Context, conn *pgx.Conn) error {
+	for deadline := time.Now().Add(rewriteLockTimeout); ; time.Sleep(50 * time.Millisecond) {
+		var others int
+		if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid() AND usename IS NOT NULL`).Scan(&others); err != nil {
+			return fmt.Errorf("db: look for other connections: %w", err)
+		}
+		if others == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w (%d connections)", ErrOthersConnected, others)
+		}
+	}
 }

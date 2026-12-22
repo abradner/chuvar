@@ -103,11 +103,21 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, err
 	}
-	contentEnc, err := s.seal(sealedDiffContent, id, []byte(content))
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	qtx := s.q.WithTx(tx)
+	sl, err := s.sealer(ctx, qtx, DataKeyPurposeVault)
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, err
 	}
-	row, err := s.q.InsertStagedDiff(ctx, sqlcgen.InsertStagedDiffParams{
+	contentEnc, err := sl.seal(sealedDiffContent, id, []byte(content))
+	if err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, err
+	}
+	row, err := qtx.InsertStagedDiff(ctx, sqlcgen.InsertStagedDiffParams{
 		ID:                    id,
 		Subject:               subject,
 		Content:               content,
@@ -119,6 +129,9 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 	})
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: insert staged diff: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: commit tx: %w", err)
 	}
 
 	// Only ID/Status/CreatedAt come back from the database; the rest is what we
@@ -441,6 +454,10 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
 
+	sl, err := s.sealer(ctx, qtx, DataKeyPurposeVault)
+	if err != nil {
+		return Fact{}, err
+	}
 	diff, err := qtx.LoadStagedDiffForUpdate(ctx, diffID)
 	if err != nil {
 		return Fact{}, fmt.Errorf("store: load staged diff %s: %w", diffID, err)
@@ -486,7 +503,7 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 	if err != nil {
 		return Fact{}, err
 	}
-	sealed, err := s.sealFact(factID, diff.Content, summary, embedding)
+	sealed, err := sl.sealFact(factID, diff.Content, summary, embedding)
 	if err != nil {
 		return Fact{}, err
 	}

@@ -16,7 +16,7 @@ SELECT totp_secret_enc FROM reviewer_tokens WHERE id = $1;
 SELECT id, label, totp_secret_enc FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL ORDER BY created_at;
 
 -- name: ReplaceReviewerTOTPSecret :execrows
--- Only for sealing the same secret again (Store.InitVault).
+-- Only for sealing the same secret again (Store.InitVault, Store.ReplaceKeys).
 UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1;
 
 -- name: TouchReviewerToken :exec

@@ -95,13 +95,13 @@ func TestWithoutTheVaultKeyNothingIsWritten(t *testing.T) {
 	pending, _, err := sealed.ProposeDiff(ctx, "agent", "already proposed", scopes, nil, nil, nil)
 	require.NoError(t, err)
 
-	s := NewSealed(pool, Keys{Secrets: testSecretKey(t)})
+	s := NewSealed(pool, Keys{Secrets: testDataKey(t)})
 	_, _, err = s.ProposeDiff(ctx, "agent", "x", scopes, nil, nil, nil)
-	require.ErrorContains(t, err, "without the vault key")
+	require.ErrorContains(t, err, `without the "vault" data key`)
 	_, err = s.CommitDiff(ctx, pending.ID, "reviewer", nil, "")
-	require.ErrorContains(t, err, "without the vault key")
+	require.ErrorContains(t, err, `without the "vault" data key`)
 	_, err = s.RequestGrant(ctx, "agent", scopes, "", "facts", nil, "x")
-	require.ErrorContains(t, err, "without the vault key")
+	require.ErrorContains(t, err, `without the "vault" data key`)
 
 	var diffs, facts, requests int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM staged_diffs), (SELECT count(*) FROM facts), (SELECT count(*) FROM grant_requests)`).Scan(&diffs, &facts, &requests))
@@ -130,7 +130,7 @@ func TestSealedFormatIsStable(t *testing.T) {
 	key, err := custody.NewKey(bytes.Repeat([]byte{7}, 32))
 	require.NoError(t, err)
 	defer key.Destroy()
-	s := NewSealed(nil, Keys{Vault: key})
+	s := NewSealed(nil, Keys{Vault: DataKey{Key: key}})
 	for column, stored := range map[sealedColumn]string{
 		sealedFactContent:   "12cd886a081a74895ae17536aacce376911a79dbe1956b8790c97047f19e4b8e4ad245dc8a006dff46e1e667aa209885a24fe448bda0318b9fd22b8e94f233d777af09e7ef2ab72ee6c96e045b3699507a4bf652c34f2ce966354fba",
 		sealedFactSummary:   "a53e3dd40751d3231b0468f533109c543787f08a493aef4ddff486eb1ba7c5b6b439ed3289f8ff9622c981d1409ee499c224685d41180d203e74b0b6ace508a73cd6b810c795077a92384d261c3ba32f04681243a2dd0f7319a03335",
@@ -161,7 +161,7 @@ var goldenVector = []float32{1, -0.5, 0.1, 3e-9}
 
 // A vault that an older version initialised lacks the newer data keys.
 func TestAddMissingDataKeys(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	custodyKey := testSecretKey(t)
 	initVault(t, s, custodyKey, nil)

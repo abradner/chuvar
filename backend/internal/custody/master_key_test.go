@@ -1,6 +1,8 @@
 package custody
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -60,5 +62,23 @@ func TestMasterKeyBackend_AcceptsASealedBackend(t *testing.T) {
 	}
 	if b.Name() != "1password" || !b.Sealed() {
 		t.Errorf("backend = %s, sealed %v; want 1password, true", b.Name(), b.Sealed())
+	}
+}
+
+// vault replace-keys warns about a key that was there already, so it must not take one
+// for new.
+func TestHasKey(t *testing.T) {
+	missing, there := filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "there")
+	if err := os.WriteFile(there, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for backend, want := range map[Backend]bool{
+		&FileBackend{Path: missing}: false, &FileBackend{Path: there}: true,
+		&AgeBackend{Path: missing}: false, &AgeBackend{Path: there}: true,
+		&OnePasswordBackend{}: true,
+	} {
+		if got := hasKey(backend); got != want {
+			t.Errorf("hasKey(%#v) = %v, want %v", backend, got, want)
+		}
 	}
 }

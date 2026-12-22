@@ -212,7 +212,7 @@ const (
 	// MasterKeyPrefix names the settings of the custody key that opens the vault.
 	MasterKeyPrefix = "CHUVAR_CUSTODY"
 	// NewMasterKeyPrefix names the settings of its replacement, read only while
-	// `vault add-key` runs.
+	// `vault add-key` or `vault replace-keys` runs.
 	NewMasterKeyPrefix = "CHUVAR_CUSTODY_NEW"
 )
 
@@ -244,19 +244,42 @@ func MasterKeyBackend(prefix string) (Backend, error) {
 // prefix say it lives. The caller must Destroy the key. A missing key file is
 // ErrNoKeyFile.
 func OpenMasterKey(ctx context.Context, prefix string) (*Key, Backend, error) {
+	key, backend, _, err := OpenOrCreateMasterKey(ctx, prefix)
+	return key, backend, err
+}
+
+// OpenOrCreateMasterKey is OpenMasterKey for callers that need to know whether the key
+// was made just now.
+func OpenOrCreateMasterKey(ctx context.Context, prefix string) (key *Key, _ Backend, created bool, err error) {
 	backend, err := MasterKeyBackend(prefix)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
+	created = !hasKey(backend)
 	raw, err := backend.Unseal(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	key, err := NewKey(raw)
+	key, err = NewKey(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return key, backend, nil
+	return key, backend, created, nil
+}
+
+// hasKey reports whether the backend's key exists already. 1Password never makes one.
+func hasKey(backend Backend) bool {
+	var path string
+	switch b := backend.(type) {
+	case *FileBackend:
+		path, _ = b.path()
+	case *AgeBackend:
+		path = b.Path
+	default:
+		return true
+	}
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // PromptHidden asks for a secret on the controlling terminal without showing

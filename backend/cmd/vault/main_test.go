@@ -171,7 +171,11 @@ func TestRecover_WithTheShownPhrase(t *testing.T) {
 	require.NoFileExists(t, replacement, "a wrong phrase left a new key behind")
 
 	s.answer = func(string) string { return strings.ToLower(phrase) }
-	s.mustRun("recover")
+	out := s.mustRun("recover")
+	theft, otherwise, found := strings.Cut(out, "Otherwise:")
+	require.True(t, found)
+	require.Contains(t, theft, "do not start apiserver. Go on with\n\"If a key was stolen\"")
+	require.Contains(t, otherwise, "start apiserver")
 	require.NoError(t, s.opens())
 	require.Contains(t, s.mustRun("recover"), "The recovery phrase works")
 }
@@ -295,7 +299,7 @@ func TestAddKey_RefusesTheKeyInUse(t *testing.T) {
 func TestShowNewPhrase_OnlyOnATerminal(t *testing.T) {
 	s := newSession(t, nil)
 	s.terminal = false
-	_, err := s.showNewPhrase()
+	_, err := s.showNewPhrase(checkPhrases)
 	require.ErrorContains(t, err, "only shown on a terminal")
 	require.Empty(t, s.out.String())
 }
@@ -310,7 +314,7 @@ func TestShowNewPhrase_MustBeTypedBack(t *testing.T) {
 			}
 			return strings.ReplaceAll(shown, "-", " ")
 		}
-		key, err := s.showNewPhrase()
+		key, err := s.showNewPhrase(checkPhrases)
 		require.NoError(t, err)
 		key.Destroy()
 	})
@@ -323,7 +327,7 @@ func TestShowNewPhrase_MustBeTypedBack(t *testing.T) {
 			}
 			return phrasePattern.FindString(s.out.String()), nil
 		}
-		key, err := s.showNewPhrase()
+		key, err := s.showNewPhrase(checkPhrases)
 		require.NoError(t, err)
 		key.Destroy()
 	})
@@ -332,13 +336,13 @@ func TestShowNewPhrase_MustBeTypedBack(t *testing.T) {
 		other, err := custody.NewRecoveryPhrase()
 		require.NoError(t, err)
 		s.answer = func(string) string { return other }
-		_, err = s.showNewPhrase()
+		_, err = s.showNewPhrase(checkPhrases)
 		require.ErrorContains(t, err, "nothing was changed")
 	})
 	t.Run("no terminal to type on", func(t *testing.T) {
 		s := newSession(t, nil)
 		s.ask = func(string) (string, error) { return "", errors.New("no terminal") }
-		_, err := s.showNewPhrase()
+		_, err := s.showNewPhrase(checkPhrases)
 		require.ErrorContains(t, err, "no terminal")
 		require.ErrorContains(t, err, "throw it away")
 	})
@@ -509,7 +513,7 @@ func TestCommandsThatNeedTheCurrentKeyNeverMakeOne(t *testing.T) {
 	s := newSession(t, st)
 	s.useKey(custody.MasterKeyPrefix, "real.key", true)
 	s.mustRun("init")
-	for _, args := range [][]string{{"add-key"}, {"retire", "x"}, {"new-recovery-phrase"}, {"upgrade"}} {
+	for _, args := range [][]string{{"add-key"}, {"retire", "x"}, {"new-recovery-phrase"}, {"upgrade"}, {"replace-keys"}} {
 		t.Run(args[0], func(t *testing.T) {
 			newPath := s.useKey(custody.NewMasterKeyPrefix, "new.key", true)
 			path := s.useKey(custody.MasterKeyPrefix, "missing.key", true)

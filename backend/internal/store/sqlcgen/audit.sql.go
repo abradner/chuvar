@@ -38,3 +38,16 @@ func (q *Queries) InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) 
 	)
 	return err
 }
+
+const keysReplacedWith = `-- name: KeysReplacedWith :one
+SELECT EXISTS (SELECT 1 FROM audit_log
+    WHERE event_type = 'vault_keys_replaced' AND detail->>'custody_key' = $1::text)
+`
+
+// For Store.KeysReplacedWith.
+func (q *Queries) KeysReplacedWith(ctx context.Context, custodyKey string) (bool, error) {
+	row := q.db.QueryRow(ctx, keysReplacedWith, custodyKey)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}

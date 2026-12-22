@@ -51,6 +51,7 @@ type DataKey struct {
 	WrappedKey []byte
 	CreatedAt  time.Time
 	RotatedAt  *time.Time
+	ID         string
 }
 
 type EnrollmentLatch struct {

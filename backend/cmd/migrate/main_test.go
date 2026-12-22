@@ -26,7 +26,7 @@ func TestRun_SaysWhetherOldCopiesAreGone(t *testing.T) {
 	normal := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 	defer slog.SetDefault(normal)
-	require.NoError(t, run())
+	require.NoError(t, run(false))
 
 	pool, err := db.Open(ctx, url)
 	require.NoError(t, err)
@@ -48,13 +48,29 @@ func TestRun_SaysWhetherOldCopiesAreGone(t *testing.T) {
 	require.NoError(t, err)
 
 	log.Reset()
-	require.NoError(t, run())
+	require.NoError(t, run(false))
 	require.Contains(t, log.String(), kept)
 	require.NotContains(t, log.String(), gone)
 
 	require.NoError(t, tx.Rollback(ctx))
 	require.Eventually(t, func() bool { // autovacuum can have a transaction open
 		log.Reset()
-		return run() == nil && bytes.Contains(log.Bytes(), []byte(gone)) && !bytes.Contains(log.Bytes(), []byte(kept))
+		return run(false) == nil && bytes.Contains(log.Bytes(), []byte(gone)) && !bytes.Contains(log.Bytes(), []byte(kept))
 	}, 10*time.Second, 200*time.Millisecond)
+}
+
+// Unlike the clean-up above, the operator asked for this one, so it fails unless done.
+func TestRun_RewriteSealedNeedsTheDatabaseToItself(t *testing.T) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set; skipping migrate integration tests")
+	}
+	require.NoError(t, run(false))
+	pool, err := db.Open(context.Background(), url)
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, pool.Ping(context.Background()))
+	require.ErrorIs(t, run(true), db.ErrOthersConnected)
+	pool.Close()
+	require.Eventually(t, func() bool { return run(true) == nil }, 10*time.Second, 200*time.Millisecond)
 }

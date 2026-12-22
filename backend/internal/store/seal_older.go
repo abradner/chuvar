@@ -76,7 +76,7 @@ func eachPage[T any](list func(after *string) ([]T, error), id func(T) string, d
 
 // sealPages runs seal, in one transaction per page, for the rows list returns.
 // seal returns how many rows it changed.
-func sealPages[T any](ctx context.Context, s *Store, table string, list func(after *string) ([]T, error), id func(T) string, seal func(*sqlcgen.Queries, T) (int64, error)) (int, error) {
+func sealPages[T any](ctx context.Context, s *Store, table string, list func(after *string) ([]T, error), id func(T) string, seal func(*sqlcgen.Queries, sealer, T) (int64, error)) (int, error) {
 	total := 0
 	err := eachPage(list, id, func(rows []T) error {
 		tx, err := s.pool.Begin(ctx)
@@ -85,9 +85,13 @@ func sealPages[T any](ctx context.Context, s *Store, table string, list func(aft
 		}
 		defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 		q := s.q.WithTx(tx)
+		sl, err := s.sealer(ctx, q, DataKeyPurposeVault)
+		if err != nil {
+			return err
+		}
 		sealed := 0
 		for _, row := range rows {
-			n, err := seal(q, row)
+			n, err := seal(q, sl, row)
 			if err != nil {
 				return fmt.Errorf("row %s: %w", id(row), err)
 			}
@@ -111,8 +115,8 @@ func (s *Store) sealOlderFacts(ctx context.Context, pageSize int32) (int, error)
 			return s.q.ListUnsealedFacts(ctx, sqlcgen.ListUnsealedFactsParams{After: after, Lim: pageSize})
 		},
 		func(r sqlcgen.ListUnsealedFactsRow) string { return r.ID },
-		func(q *sqlcgen.Queries, r sqlcgen.ListUnsealedFactsRow) (int64, error) {
-			sealed, err := s.sealFact(r.ID, r.Content, deref(r.Summary), vectorSlice(r.Embedding))
+		func(q *sqlcgen.Queries, sl sealer, r sqlcgen.ListUnsealedFactsRow) (int64, error) {
+			sealed, err := sl.sealFact(r.ID, r.Content, deref(r.Summary), vectorSlice(r.Embedding))
 			if err != nil {
 				return 0, err
 			}
@@ -128,8 +132,8 @@ func (s *Store) sealOlderDiffs(ctx context.Context, pageSize int32) (int, error)
 			return s.q.ListUnsealedDiffs(ctx, sqlcgen.ListUnsealedDiffsParams{After: after, Lim: pageSize})
 		},
 		func(r sqlcgen.ListUnsealedDiffsRow) string { return r.ID },
-		func(q *sqlcgen.Queries, r sqlcgen.ListUnsealedDiffsRow) (int64, error) {
-			sealed, err := s.seal(sealedDiffContent, r.ID, []byte(r.Content))
+		func(q *sqlcgen.Queries, sl sealer, r sqlcgen.ListUnsealedDiffsRow) (int64, error) {
+			sealed, err := sl.seal(sealedDiffContent, r.ID, []byte(r.Content))
 			if err != nil {
 				return 0, err
 			}
@@ -143,8 +147,8 @@ func (s *Store) sealOlderGrantRequests(ctx context.Context, pageSize int32) (int
 			return s.q.ListUnsealedGrantRequests(ctx, sqlcgen.ListUnsealedGrantRequestsParams{After: after, Lim: pageSize})
 		},
 		func(r sqlcgen.ListUnsealedGrantRequestsRow) string { return r.ID },
-		func(q *sqlcgen.Queries, r sqlcgen.ListUnsealedGrantRequestsRow) (int64, error) {
-			sealed, err := s.seal(sealedJustification, r.ID, []byte(r.Justification))
+		func(q *sqlcgen.Queries, sl sealer, r sqlcgen.ListUnsealedGrantRequestsRow) (int64, error) {
+			sealed, err := sl.seal(sealedJustification, r.ID, []byte(r.Justification))
 			if err != nil {
 				return 0, err
 			}
