@@ -260,7 +260,7 @@ func TestFileBackendRejectsMalformedKeyFile(t *testing.T) {
 		{"not base64", "!!!! not base64 !!!!", "decode key file"},
 		{"too short", base64.StdEncoding.EncodeToString(make([]byte, KeyLen-1)), "want 32"},
 		{"too long", base64.StdEncoding.EncodeToString(make([]byte, KeyLen+1)), "want 32"},
-		{"empty", "", "want 32"},
+		{"empty, as an interrupted creation leaves it", "", "delete it and run the same command again"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

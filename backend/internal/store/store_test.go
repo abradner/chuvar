@@ -49,14 +49,21 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	// (internal/broker does, on its own), so they're always empty when
 	// this runs; listed for the TRUNCATE, not because any test here
 	// exercises them.
-	_, err = pool.Exec(ctx, `TRUNCATE facts, fact_scopes, grants, grant_scopes, staged_diffs, audit_log, reviewer_tokens, agent_tokens, grant_requests, data_keys, propose_write_rate_limits, capability_grant_identities, capability_grant_tokens, signing_policies, webauthn_credentials, webauthn_challenges, enrollment_latch`)
+	_, err = pool.Exec(ctx, `TRUNCATE facts, fact_scopes, grants, grant_scopes, staged_diffs, audit_log, reviewer_tokens, agent_tokens, grant_requests, data_keys, propose_write_rate_limits, capability_grant_identities, capability_grant_tokens, signing_policies, webauthn_credentials, webauthn_challenges, enrollment_latch, kek_wrappings`)
 	if err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
+	// Afterwards too: the kek_wrappings down migration refuses to run while the
+	// table has rows, and internal/db's tests step it back.
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, `TRUNCATE kek_wrappings`); err != nil {
+			t.Errorf("clearing kek_wrappings: %v", err)
+		}
+	})
 
 	// Sealed by default: enrolling a TOTP secret needs a key, and a test Store
 	// that couldn't do it would just be a different Store from the real one.
-	// The unsealed case has its own coverage in data_keys_test.go.
+	// The unsealed case has its own coverage in vault_keys_test.go.
 	return NewSealed(pool, testSecretKey(t)), pool
 }
 

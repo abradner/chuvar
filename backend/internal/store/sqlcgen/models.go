@@ -108,6 +108,15 @@ type GrantScope struct {
 	Scope   string
 }
 
+type KekWrapping struct {
+	ID         string
+	Kind       string
+	Label      string
+	WrappedKey []byte
+	CreatedAt  time.Time
+	RetiredAt  *time.Time
+}
+
 type ProposeWriteRateLimit struct {
 	Subject     string
 	WindowStart time.Time

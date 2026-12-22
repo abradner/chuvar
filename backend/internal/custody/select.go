@@ -1,6 +1,7 @@
 package custody
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -150,14 +151,23 @@ var (
 	errNoTerminal         = errors.New("stdin is not an interactive terminal, so there is no one to prompt")
 )
 
+// ErrNothingTyped means a hidden prompt was answered with an empty line.
+var ErrNothingTyped = errors.New("nothing was typed")
+
 // prompt is promptPassphrase except in tests, which have no terminal.
 var prompt = promptPassphrase
 
 // agePassphrase asks for the passphrase of the age file at path: once to open
-// an existing file, twice when this boot is going to create it.
+// an existing file, twice when this boot is going to create it, and not at all
+// when there is neither.
 func agePassphrase(path string, create bool) (string, error) {
 	_, statErr := os.Stat(path)
-	if !create || !errors.Is(statErr, fs.ErrNotExist) {
+	missing := errors.Is(statErr, fs.ErrNotExist)
+	if missing && !create {
+		// Nothing to open, so nobody should be asked to open it.
+		return "", fmt.Errorf("%w at %s", ErrNoKeyFile, path)
+	}
+	if !missing {
 		return prompt(fmt.Sprintf("passphrase to unseal %s: ", path))
 	}
 	first, err := prompt(fmt.Sprintf("new passphrase for %s: ", path))
@@ -193,7 +203,62 @@ func promptPassphrase(text string) (string, error) {
 		return "", fmt.Errorf("reading passphrase from terminal: %w", err)
 	}
 	if len(b) == 0 {
-		return "", fmt.Errorf("empty passphrase")
+		return "", ErrNothingTyped
 	}
 	return string(b), nil
 }
+
+const (
+	// MasterKeyPrefix names the settings of the custody key that opens the vault.
+	MasterKeyPrefix = "CHUVAR_CUSTODY"
+	// NewMasterKeyPrefix names the settings of its replacement, read only while
+	// `vault add-key` runs.
+	NewMasterKeyPrefix = "CHUVAR_CUSTODY_NEW"
+)
+
+// MasterKeyBackend picks where a vault custody key comes from, for the two
+// binaries that open the vault: cmd/apiserver and cmd/vault. brokerd's signing
+// key has settings of its own, because the two keys protect different things (see
+// cmd/brokerd's loadSigningKey).
+func MasterKeyBackend(prefix string) (Backend, error) {
+	// The old name, from when a plaintext file was the only choice. Ignoring it
+	// would leave an operator's setting silently without effect, and with
+	// CHUVAR_CUSTODY_CREATE=1 mint a second key in the default place.
+	if os.Getenv(MasterKeyPrefix+"_KEY_FILE") != "" {
+		return nil, fmt.Errorf("custody: %[1]s_KEY_FILE is no longer read; set %[1]s_BACKEND and %[1]s_FILE "+
+			"instead (docs/operations.md, \"The master key\")", MasterKeyPrefix)
+	}
+	// No default path is passed: the file backend has its own, and the age
+	// backend must not inherit it, because that is where a plaintext key lives.
+	return BackendFromEnv(
+		prefix,
+		MasterKeyPrefix+"_ALLOW_UNSEALED",
+		"any process running as this user, every agent included, could read the master key and, with a copy "+
+			"of the database, open everything sealed under it, starting with the second-factor secrets that "+
+			"approve grants",
+		"",
+	)
+}
+
+// OpenMasterKey takes the vault custody key from wherever the settings under
+// prefix say it lives. The caller must Destroy the key. A missing key file is
+// ErrNoKeyFile.
+func OpenMasterKey(ctx context.Context, prefix string) (*Key, Backend, error) {
+	backend, err := MasterKeyBackend(prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := backend.Unseal(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := NewKey(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, backend, nil
+}
+
+// PromptHidden asks for a secret on the controlling terminal without showing
+// what is typed. It fails if there is no terminal.
+func PromptHidden(text string) (string, error) { return promptPassphrase(text) }

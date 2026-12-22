@@ -574,7 +574,9 @@ remain open, so capability grants stay
 blocked on those, not on this one anymore. *(Update 2026-12-22: `apiserver` now refuses an
 unsealed master key unless a development override is set. The second item is met on a deployment
 that runs without the override and whose key was never in a plaintext file; nothing checks the
-latter. See `docs/operations.md`, "The master key". The custody-held database password remains open.)* See `docs/operations.md`'s "Minting and deploying an
+latter. See `docs/operations.md`, "The master key". A key that was in one can now be replaced (`vault add-key`,
+then `vault retire`), though it still opens older copies of the database. The custody-held
+database password remains open.)* See `docs/operations.md`'s "Minting and deploying an
 agent token" for the operational procedure, and `docs/decisions.md`'s 2026-08-13 entry for the
 rejected alternatives and accepted costs behind the specific shape this took (separate table,
 separate listener, unconditional strong factor on mint).

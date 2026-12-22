@@ -39,9 +39,16 @@ func testStore(t *testing.T) *store.Store {
 	// meant to survive a factor reset — see the enrollment_latch migration),
 	// so a prior test's enrollment would otherwise leak into this one via a
 	// row TRUNCATE never used to touch.
-	if _, err := pool.Exec(ctx, `TRUNCATE reviewer_tokens, webauthn_credentials, webauthn_challenges, data_keys, enrollment_latch`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE reviewer_tokens, webauthn_credentials, webauthn_challenges, data_keys, enrollment_latch, kek_wrappings`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
+	// Afterwards too: the kek_wrappings down migration refuses to run while the
+	// table has rows, and internal/db's tests step it back.
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, `TRUNCATE kek_wrappings`); err != nil {
+			t.Errorf("clearing kek_wrappings: %v", err)
+		}
+	})
 	return testSealedStore(t, pool)
 }
 
@@ -308,59 +315,8 @@ func clearCustodyEnv(t *testing.T) {
 	}
 }
 
-func TestMasterKeyBackend_RefusesWhatItShould(t *testing.T) {
-	tests := []struct {
-		name string
-		env  map[string]string
-		want string
-	}{
-		{"nothing configured", nil, "CHUVAR_CUSTODY_BACKEND is not set"},
-		{"plaintext file without the override", map[string]string{
-			"CHUVAR_CUSTODY_BACKEND": "file",
-		}, "set CHUVAR_CUSTODY_ALLOW_UNSEALED=1"},
-		{"passphrase stored beside the key", map[string]string{
-			"CHUVAR_CUSTODY_BACKEND":         "age",
-			"CHUVAR_CUSTODY_FILE":            "/nonexistent/master.age",
-			"CHUVAR_CUSTODY_PASSPHRASE_FILE": "/nonexistent/passphrase",
-		}, "set CHUVAR_CUSTODY_ALLOW_UNSEALED=1"},
-		{"age must not fall back to the plaintext key's path", map[string]string{
-			"CHUVAR_CUSTODY_BACKEND": "age",
-		}, "requires CHUVAR_CUSTODY_FILE"},
-		{"the old variable is refused, not ignored", map[string]string{
-			"CHUVAR_CUSTODY_BACKEND":        "file",
-			"CHUVAR_CUSTODY_ALLOW_UNSEALED": "1",
-			"CHUVAR_CUSTODY_KEY_FILE":       "/somewhere/master.key",
-		}, "CHUVAR_CUSTODY_KEY_FILE is no longer read"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			clearCustodyEnv(t)
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
-			_, err := masterKeyBackend()
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("masterKeyBackend() error = %v, want it to contain %q", err, tt.want)
-			}
-		})
-	}
-}
-
-func TestMasterKeyBackend_AcceptsASealedBackend(t *testing.T) {
-	clearCustodyEnv(t)
-	t.Setenv("CHUVAR_CUSTODY_BACKEND", "1password")
-	t.Setenv("CHUVAR_CUSTODY_1PASSWORD_REFERENCE", "op://vault/item/field")
-	b, err := masterKeyBackend()
-	if err != nil {
-		t.Fatalf("masterKeyBackend() error = %v", err)
-	}
-	if b.Name() != "1password" || !b.Sealed() {
-		t.Errorf("backend = %s, sealed %v; want 1password, true", b.Name(), b.Sealed())
-	}
-}
-
-// openSealedStore must go through masterKeyBackend, or the refusals above guard
-// nothing. Both cases stop before the database is touched.
+// openSealedStore must go through custody.MasterKeyBackend, or its refusals guard
+// nothing. These cases stop before the database is touched.
 func TestOpenSealedStore_UsesTheConfiguredBackend(t *testing.T) {
 	clearCustodyEnv(t)
 	if _, err := openSealedStore(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_BACKEND is not set") {
@@ -370,7 +326,69 @@ func TestOpenSealedStore_UsesTheConfiguredBackend(t *testing.T) {
 	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
 	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
 	t.Setenv("CHUVAR_CUSTODY_FILE", filepath.Join(t.TempDir(), "missing.key"))
-	if _, err := openSealedStore(context.Background(), nil); !errors.Is(err, custody.ErrNoKeyFile) || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_CREATE=1") {
-		t.Errorf("missing file: error = %v, want ErrNoKeyFile and how to create one", err)
+	if _, err := openSealedStore(context.Background(), nil); !errors.Is(err, custody.ErrNoKeyFile) || !strings.Contains(err.Error(), "vault init") {
+		t.Errorf("missing file: error = %v, want ErrNoKeyFile and what to run", err)
+	}
+
+	// A key created here would open nothing and be left lying where the real one
+	// belongs.
+	t.Setenv("CHUVAR_CUSTODY_CREATE", "1")
+	if _, err := openSealedStore(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "unset CHUVAR_CUSTODY_CREATE") {
+		t.Errorf("create: error = %v, want a refusal", err)
+	}
+	if _, err := os.Stat(os.Getenv("CHUVAR_CUSTODY_FILE")); err == nil {
+		t.Error("a key file was created")
+	}
+}
+
+// The whole path at boot: refuse until the vault exists, open it with the
+// enrolled key, and say something useful about any other key.
+func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("db.Open() error = %v", err)
+	}
+	defer pool.Close()
+
+	dir := t.TempDir()
+	useKeyFile := func(name string) *custody.Key {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		raw, err := (&custody.FileBackend{Path: path, AllowCreate: true}).Unseal(ctx)
+		if err != nil {
+			t.Fatalf("Unseal(%s) error = %v", name, err)
+		}
+		key, err := custody.NewKey(raw)
+		if err != nil {
+			t.Fatalf("NewKey() error = %v", err)
+		}
+		t.Cleanup(key.Destroy)
+		t.Setenv("CHUVAR_CUSTODY_FILE", path)
+		return key
+	}
+	clearCustodyEnv(t)
+	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
+	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
+	enrolled := useKeyFile("enrolled.key")
+
+	if _, err := openSealedStore(ctx, pool); !errors.Is(err, store.ErrVaultNotInitialised) || !strings.Contains(err.Error(), "vault init") {
+		t.Fatalf("before init: error = %v, want ErrVaultNotInitialised and what to run", err)
+	}
+	if err := st.InitVault(ctx, enrolled, "file", nil); err != nil {
+		t.Fatalf("InitVault() error = %v", err)
+	}
+	sealed, err := openSealedStore(ctx, pool)
+	if err != nil {
+		t.Fatalf("after init: error = %v", err)
+	}
+	if _, err := sealed.CreateReviewerToken(ctx, "device", "plaintext-token", "JBSWY3DPEHPK3PXP"); err != nil {
+		t.Errorf("CreateReviewerToken() on the opened store: %v", err)
+	}
+
+	useKeyFile("other.key")
+	if _, err := openSealedStore(ctx, pool); !errors.Is(err, store.ErrFactorNotEnrolled) || !strings.Contains(err.Error(), "vault status") {
+		t.Errorf("other key: error = %v, want ErrFactorNotEnrolled and what to run", err)
 	}
 }

@@ -140,6 +140,10 @@ func (b *FileBackend) Unseal(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 
+	if info.Size() == 0 {
+		return nil, emptyKeyFileError(path)
+	}
+
 	raw, err := os.ReadFile(path)
 	// The encoded key is the key. Decoded from the slice itself, because a
 	// string copy could not be cleared.
@@ -163,6 +167,14 @@ func (b *FileBackend) Unseal(ctx context.Context) ([]byte, error) {
 
 	b.warnUnsealed(path)
 	return key, nil
+}
+
+// emptyKeyFileError explains the one state an interrupted creation can leave: a
+// file made but not yet written. Nothing was sealed under it, because the key was
+// never returned.
+func emptyKeyFileError(path string) error {
+	return fmt.Errorf("custody: the key file %s is empty. If creating it was interrupted, delete it and run "+
+		"the same command again; if it once held a key, restore it from your copy", path)
 }
 
 func (b *FileBackend) create(path string) ([]byte, error) {

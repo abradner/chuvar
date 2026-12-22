@@ -25,11 +25,8 @@ func (q *Queries) GetDataKey(ctx context.Context, purpose string) (DataKey, erro
 	return i, err
 }
 
-const insertDataKey = `-- name: InsertDataKey :one
-INSERT INTO data_keys (purpose, wrapped_key)
-VALUES ($1, $2)
-ON CONFLICT (purpose) DO NOTHING
-RETURNING purpose, wrapped_key, created_at, rotated_at
+const insertDataKey = `-- name: InsertDataKey :exec
+INSERT INTO data_keys (purpose, wrapped_key) VALUES ($1, $2)
 `
 
 type InsertDataKeyParams struct {
@@ -37,21 +34,41 @@ type InsertDataKeyParams struct {
 	WrappedKey []byte
 }
 
-// ON CONFLICT DO NOTHING rather than an upsert: two processes booting at once
-// must not each mint a DEK and have the second overwrite the first, because
-// anything the loser sealed in between would become unopenable. The conflicting
-// caller gets no row back and re-reads the winner's key instead — see
-// LoadOrCreateDataKey.
-func (q *Queries) InsertDataKey(ctx context.Context, arg InsertDataKeyParams) (DataKey, error) {
-	row := q.db.QueryRow(ctx, insertDataKey, arg.Purpose, arg.WrappedKey)
-	var i DataKey
-	err := row.Scan(
-		&i.Purpose,
-		&i.WrappedKey,
-		&i.CreatedAt,
-		&i.RotatedAt,
-	)
-	return i, err
+// No ON CONFLICT: the caller holds the lock on kek_wrappings (see
+// Store.vaultTx), so a conflict means something bypassed it, and overwriting or
+// ignoring the existing key would make whatever it sealed unopenable.
+func (q *Queries) InsertDataKey(ctx context.Context, arg InsertDataKeyParams) error {
+	_, err := q.db.Exec(ctx, insertDataKey, arg.Purpose, arg.WrappedKey)
+	return err
+}
+
+const listDataKeys = `-- name: ListDataKeys :many
+SELECT purpose, wrapped_key, created_at, rotated_at FROM data_keys ORDER BY purpose
+`
+
+func (q *Queries) ListDataKeys(ctx context.Context) ([]DataKey, error) {
+	rows, err := q.db.Query(ctx, listDataKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataKey
+	for rows.Next() {
+		var i DataKey
+		if err := rows.Scan(
+			&i.Purpose,
+			&i.WrappedKey,
+			&i.CreatedAt,
+			&i.RotatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const rewrapDataKey = `-- name: RewrapDataKey :execrows
@@ -63,9 +80,8 @@ type RewrapDataKeyParams struct {
 	WrappedKey []byte
 }
 
-// Master-key rotation: replaces the wrapping without touching anything sealed
-// under the DEK itself. The DEK's plaintext bytes are unchanged by definition,
-// so no data is re-encrypted.
+// Replaces the wrapping without touching anything sealed under the data key.
+// The data key itself is unchanged, so no data is re-encrypted.
 func (q *Queries) RewrapDataKey(ctx context.Context, arg RewrapDataKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, rewrapDataKey, arg.Purpose, arg.WrappedKey)
 	if err != nil {

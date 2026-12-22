@@ -131,6 +131,11 @@ and credential metadata.
 Scope filtering stays in SQL and stays first: the database returns the ids a
 grant permits, and the in-memory ranker is handed only those.
 
+Two details settled while building decisions 1 and 9: the recovery phrase is 160
+random bits and is not put through a slow hash, which only helps secrets that can
+be guessed; and there is no command that replaces the root key alone, because the
+data keys under it would be unchanged and anyone who could open them still could.
+
 **Rejected alternatives.**
 - *Encrypting in the database (pgcrypto)*: keys would pass through SQL, logs
   and `pg_stat_activity` (AGENTS.md §3.5).
@@ -162,8 +167,10 @@ grant permits, and the in-memory ranker is handed only those.
 
 **Status:** standing; supersedes the 2026-08-01 entry's timing and its "no
 plaintext debt" assumption, not its commitment. Shipped so far: the design,
-binding values to their place (not yet used by any column), keys in locked
-memory, and a choice of custody backend for `apiserver`. Tracked in issue #85.
+binding values to their place (used so far for the wrapped keys), keys in locked
+memory, a choice of custody backend for `apiserver`, and the root key with its
+wrappings, recovery phrase and `vault` command, covering the reviewer secrets.
+Fact content is still readable. Tracked in issue #85.
 
 ---
 

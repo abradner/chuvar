@@ -1,13 +1,12 @@
 // Package custody holds chuvar's root key material and the AEAD primitive that
 // seals secrets under it.
 //
-// The shape is an envelope: a Backend supplies the master key (KEK) at service
-// boot; that key wraps a data-encryption key (DEK) stored alongside the data it
-// protects. Rotating the master key rewraps the DEK — it does not re-encrypt
-// the data. That property is why the envelope exists at all, and it's what
-// makes the eventual multi-factor story (passphrase, cold-stored recovery
-// phrase, hardware token — each wrapping the same DEK independently) additive
-// rather than a migration.
+// The shape is an envelope. A Backend supplies the custody key at service boot;
+// that key, or a recovery phrase, unwraps the root key; the root key wraps the
+// data keys, which seal the data. Everything but the custody key and the phrase
+// is stored, wrapped, beside the data it protects. Replacing a custody key
+// therefore wraps the root key once more and re-encrypts nothing. This package
+// holds the primitives; internal/store/vault_keys.go puts them together.
 //
 // Threat model: this package defends the at-rest case — an attacker who reads
 // `pgdata` bytes, a stolen backup, or a process holding DB credentials but not

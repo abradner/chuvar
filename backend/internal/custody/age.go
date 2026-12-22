@@ -163,6 +163,10 @@ func (b *AgeBackend) Unseal(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 
+	if info.Size() == 0 {
+		return nil, emptyKeyFileError(b.Path)
+	}
+
 	f, err := os.Open(b.Path)
 	if err != nil {
 		return nil, fmt.Errorf("custody: open age key file: %w", err)
