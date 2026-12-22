@@ -63,17 +63,17 @@ $function$
 		SELECT oid FROM owner WHERE rolname NOT IN (SELECT name FROM service)
 	)`
 
-	// The last part is for a service that may become the owner, and for whoever uses the owner's rights without
-	// that (INHERIT but not SET). Those can add things too, though no grant on public names them.
-	//
-	// makers are the roles that make chuvar's tables. A service's role is none, whatever defaults it gives itself. The
-	// company that hosts the database may have defaults for a superuser of its own, which nobody else can change and
-	// which do not touch those tables.
-	whoCanPlant = trusted + `, makers (oid) AS (
+	// makers are the roles that make chuvar's tables, if they are trusted too. The company that hosts the database may
+	// have default rights for a superuser of its own, which nobody else can change and which do not touch those tables.
+	makers = `, makers (oid) AS (
 		SELECT datdba FROM pg_database WHERE datname = current_database()
 		UNION SELECT oid FROM pg_roles WHERE rolname IN (session_user, current_user)
 		UNION SELECT relowner FROM pg_class WHERE oid = to_regclass('public.schema_migrations')
-	), granted AS (
+	)`
+
+	// The last part is for a service that may become the owner, and for whoever uses the owner's rights without
+	// that (INHERIT but not SET). Those can add things too, though no grant on public names them.
+	whoCanPlant = trusted + makers + `, granted AS (
 		SELECT grantee, 'can create things in public' AS what FROM pg_namespace, aclexplode(coalesce(nspacl, acldefault('n', nspowner)))
 		WHERE nspname = 'public' AND privilege_type = 'CREATE'
 		UNION SELECT grantee, 'can put triggers on ' || (pg_identify_object('pg_class'::regclass, oid, 0)).identity FROM pg_class, aclexplode(relacl)

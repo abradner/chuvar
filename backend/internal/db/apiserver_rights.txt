@@ -1,0 +1,79 @@
+DELETE on all tables still to be made in schema public
+DELETE on table public.agent_tokens
+DELETE on table public.capability_grant_identities
+DELETE on table public.capability_grant_tokens
+DELETE on table public.fact_scopes
+DELETE on table public.facts
+DELETE on table public.grant_requests
+DELETE on table public.grant_scopes
+DELETE on table public.grants
+DELETE on table public.propose_write_rate_limits
+DELETE on table public.signing_policies
+DELETE on table public.staged_diffs
+DELETE on table public.webauthn_challenges
+INSERT (detail) on table public.tripwire_events
+INSERT (signal) on table public.tripwire_events
+INSERT on all tables still to be made in schema public
+INSERT on table public.agent_tokens
+INSERT on table public.audit_log
+INSERT on table public.capability_grant_identities
+INSERT on table public.capability_grant_tokens
+INSERT on table public.data_keys
+INSERT on table public.enrollment_latch
+INSERT on table public.fact_scopes
+INSERT on table public.facts
+INSERT on table public.grant_requests
+INSERT on table public.grant_scopes
+INSERT on table public.grants
+INSERT on table public.kek_wrappings
+INSERT on table public.propose_write_rate_limits
+INSERT on table public.reviewer_tokens
+INSERT on table public.signing_policies
+INSERT on table public.staged_diffs
+INSERT on table public.webauthn_challenges
+INSERT on table public.webauthn_credentials
+SELECT on all sequences still to be made in schema public
+SELECT on all tables still to be made in schema public
+SELECT on table public.agent_tokens
+SELECT on table public.audit_log
+SELECT on table public.capability_grant_identities
+SELECT on table public.capability_grant_tokens
+SELECT on table public.data_keys
+SELECT on table public.enrollment_latch
+SELECT on table public.fact_scopes
+SELECT on table public.facts
+SELECT on table public.grant_requests
+SELECT on table public.grant_scopes
+SELECT on table public.grants
+SELECT on table public.kek_wrappings
+SELECT on table public.propose_write_rate_limits
+SELECT on table public.reviewer_tokens
+SELECT on table public.schema_migrations
+SELECT on table public.signing_policies
+SELECT on table public.staged_diffs
+SELECT on table public.tripwire_events
+SELECT on table public.webauthn_challenges
+SELECT on table public.webauthn_credentials
+UPDATE (clone_warning_at) on table public.webauthn_credentials
+UPDATE (last_used_at) on table public.reviewer_tokens
+UPDATE (last_used_at) on table public.webauthn_credentials
+UPDATE (revoked_at) on table public.reviewer_tokens
+UPDATE (revoked_at) on table public.webauthn_credentials
+UPDATE (sign_count) on table public.webauthn_credentials
+UPDATE (totp_secret_enc) on table public.reviewer_tokens
+UPDATE on all tables still to be made in schema public
+UPDATE on table public.agent_tokens
+UPDATE on table public.capability_grant_identities
+UPDATE on table public.capability_grant_tokens
+UPDATE on table public.data_keys
+UPDATE on table public.fact_scopes
+UPDATE on table public.facts
+UPDATE on table public.grant_requests
+UPDATE on table public.grant_scopes
+UPDATE on table public.grants
+UPDATE on table public.kek_wrappings
+UPDATE on table public.propose_write_rate_limits
+UPDATE on table public.signing_policies
+UPDATE on table public.staged_diffs
+UPDATE on table public.webauthn_challenges
+USAGE on all sequences still to be made in schema public

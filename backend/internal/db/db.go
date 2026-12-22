@@ -282,6 +282,14 @@ func WarnIfOverprivileged(ctx context.Context, pool *pgxpool.Pool, service strin
 		return
 	}
 
+	// A login of the operator's own may switch to the owner without having its rights yet.
+	var owner bool
+	if err := pool.QueryRow(ctx, trusted+` SELECT EXISTS (SELECT FROM pg_roles JOIN trusted USING (oid) WHERE rolname IN (current_user, session_user))`).Scan(&owner); err == nil && owner {
+		slog.Warn("db: connected as the owner of the database, or as a role that may become the owner or a superuser. Whoever has its password can do "+
+			`everything (docs/operations.md, "Least-privilege database roles")`, "service", service, "role", role)
+		return
+	}
+
 	// Not superuser, but can it still create tables? That is the DDL half, and
 	// it is worth naming separately: a role can be non-super and still own the
 	// schema.

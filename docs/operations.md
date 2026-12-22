@@ -61,7 +61,7 @@ cluster.
 
 The migration creates both roles `NOLOGIN` and passwordless on purpose: a credential belongs
 to a deployment, not to a repository. Until you do this, every service keeps connecting as
-the owner and logs a `SUPERUSER` warning on each start.
+the owner and logs a warning on each start: that it connects as a `SUPERUSER`, or as the owner of the database.
 
 ```sh
 docker compose exec postgres psql -U chuvar -d chuvar
@@ -136,7 +136,8 @@ can change its own password and settings again. So first nobody gets in, and onl
   and nothing below stops them.
 - *They could read files as your user:* they have every password, key and token in those files, `.env` included. If `brokerd`'s
   signing key was among them, see step 7 of "If a key was stolen", below, before you start `brokerd`.
-- *You never set `CHUVAR_DB_PASSWORD`, or `apiserver` warned at the start that it connects as a `SUPERUSER`:* count the owner's
+- *You never set `CHUVAR_DB_PASSWORD`, or `apiserver` warned at the start that it connects as a `SUPERUSER`, as the owner of the database,
+  or as a role that may become one of them:* count the owner's
   password as known. This is not about you if nobody had anything, for instance after a restore of an old dump, or if this is already the new
   server with new passwords.
 - *They may have had the owner's password, or another superuser's:* this section is not enough, because they could have changed anything, the
@@ -1159,32 +1160,12 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    doesn't remove. Do this too if the message speaks of something cancelled, timed out or read-only, or says that others have
    had a transaction open for a while. Leave out nothing there, also not the new passwords, nor "Take back what a thief gave themselves".
    If you came from "When chuvar refuses because of the schema public", you have done this already.
-2. **If the message says that `chuvar_app` could acknowledge events**, the role has more rights on this table than it
-   should have, or belongs to a role that has. If you have just restored a dump, first check that you did it as "Restoring a dump on another server", above, says,
-   and if not, restore it again that way.
-   Then, in `psql` as the owner, look at the roles that `chuvar_app` belongs to, and at the rights on the table:
-
-   ```
-   \drg chuvar_app
-   \dp public.tripwire_events
-   ```
-
-   It should belong to no role: take each away, for example with `REVOKE pg_write_all_data FROM chuvar_app;`. If that only
-   warns, another role gave the membership: add `GRANTED BY` and the name in the last column, and if Postgres refuses that, ask the company that hosts it. If it speaks of dependent privileges, `chuvar_app` has
-   passed the membership on: add `CASCADE` at the end, and look again.
-
-   Then set the rights on the table right. If `chuvar_agent` or `chuvar_broker` does not exist on this server, leave it out:
-
-   ```sql
-   REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app, chuvar_agent, chuvar_broker CASCADE;
-   GRANT SELECT, INSERT (signal, detail) ON public.tripwire_events TO chuvar_app;
-   ```
-
-   Run the second line of the first block again. It should now show nobody but the owner and `chuvar_app`. If it shows another role, take its rights away in the same way:
-   `apiserver` does not check what other roles can do to this table, and one that can change or delete events can hide them.
-
-   Until now, whoever had `apiserver`'s password could have deleted events without a trace. If you can't rule that out, do
-   step 1 too. Then go on with step 5.
+2. **If the message says that `chuvar_app` could acknowledge events**, follow "When
+   apiserver has too many rights" below. Setting the record aside does not help with that. Until now, whoever had `apiserver`'s password could have deleted
+   events without a trace. If you can't rule that out, do step 1 too. When that section tells you to start `apiserver`, come back here.
+   Then look at `\dp public.tripwire_events`, in `psql` as the owner. `apiserver` does not check what other roles can do to this table, and one that can change or delete
+   events can hide them. If it shows a role other than the owner and `chuvar_app`, take its rights away: `REVOKE ALL ON public.tripwire_events FROM that_role CASCADE;`. Go on
+   with step 5.
 
    **If it says that the role `chuvar_app` does not
    exist**, chuvar's roles are missing on this server: see "Restoring a dump on another server" above, also if you have restored it already.
@@ -1239,6 +1220,102 @@ you don't trust it, don't rely on the old one as evidence.
 
 A table that was damaged on the disk is a reason to check the disk and the rest of the
 database, and `pg_dump` may fail on it. Once you have looked at an old table, you can drop it.
+
+## When apiserver has too many rights
+
+At each start `apiserver` compares what its database role can do with what the migrations let it
+do (`backend/internal/db/apiserver_rights.txt`), and does not start if it can do more. It names each
+right, and who has it:
+
+    the database gives apiserver rights that chuvar's migrations do not …:
+    chuvar_app: DELETE on table public.audit_log; PUBLIC: SELECT on table public.data_keys
+
+`PUBLIC` means every role, so `chuvar_app` too, and `brokerd`'s. If you connect `apiserver` as a role of your own,
+that role is compared as well. It may be a member of `chuvar_app`, and of nothing else.
+
+If the message speaks of the schema `public` instead, follow "When chuvar refuses because of the schema public" above first. That check comes
+before this one, also for the command below.
+
+1. **Find out where the right came from.** The usual causes are harmless:
+   - A dump restored over a database that was already migrated. The tables then get chuvar's
+     default for new tables, which is every right to read and write.
+   - A table that you made yourself in the schema `public`, such as a copy, or an extension that
+     you added there. They get that default too. Use another schema for your own things.
+   - A `GRANT` of your own, or a function of your own with `SECURITY DEFINER`: everyone may call a new function.
+   - Something that the company that hosts your Postgres set up.
+   - An `apiserver` that is older than the database, for instance after you went back a version. A later migration can have given it that right, and the old one can't know.
+     Look for the line in `backend/internal/db/apiserver_rights.txt` of the newer version. If it's there, use that version, and take nothing away.
+
+   If it is none of these, someone probably has a database password. "The owner" here is the owner of the database, a superuser, or a role that may become one of them.
+   - *The line names a role other than the owner* (after `granted by`, `it belongs to` or `with the rights of`), *or says that `chuvar_app` is the `owner of`
+     something,* **and you had once given that role a right that explains this very line**: `CREATE` on that schema or on the database, or the same right to hand on. Then it was
+     probably that role. So it was if `chuvar_app` is a `member of` a role that you don't know, and you had given it `CREATEROLE`.
+     Follow "Shut everyone else out", under "Least-privilege database roles" above. Steps 2 to 5 here are the work that its step 5 speaks of.
+   - *Anything else, or you aren't sure:* chuvar's roles can't bring this about by themselves, so it was probably someone with the owner's password. Follow "After
+     someone had the owner's password", above, instead of the steps here.
+
+   Don't trust `audit_log` in either case. Whoever had `apiserver`'s password while the rights were wrong could change it.
+2. **After a restore, restore once more, but only if nothing was stored since**: as the owner, into an empty database, and without
+   `--no-acl`. Then every role has its rights back, `brokerd`'s too. **Don't drop the present database:** rename and close it, as step 3 of "If a key was stolen", above,
+   shows, but call it `chuvar_kept` in both lines. Then go on with step 6. If anything was stored since, or if you aren't sure, go on with step 3.
+3. **Otherwise, put the rights right**, with the owner's address:
+
+   ```bash
+   DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate -reset-rights
+   ```
+
+   It gives `chuvar_app` what the migrations do, takes away the rest on tables, and lists what
+   it took. Keep that list: it shows who had what, and a second run no longer does. It touches no data. What it takes from `PUBLIC`, others lose too, and so do those to whom
+   `chuvar_app` had handed something on. It doesn't put `brokerd`'s rights right, nor those of a role of
+   your own: if `apiserver` still names such a role afterwards, do step 4 for it.
+
+   If it says that `tripwire_events` does not exist, first follow step 3 of "When the record of events cannot be used", above. If the command there says that `chuvar_app` could
+   acknowledge events, `chuvar_app` is a member of another role: take that away first, as step 4 here shows.
+4. **Take away by hand what it leaves.** It lists that too. Look at each line first. Then type the statement yourself, in `psql` as the owner, and run the command again:
+
+   | The line | The statement |
+   |---|---|
+   | `chuvar_app: CREATE on schema other` | `REVOKE CREATE ON SCHEMA other FROM chuvar_app;` |
+   | any other with `on`, except the next | the same: `REVOKE`, the line, `FROM` and the role or `PUBLIC` |
+   | `chuvar_app: TRUNCATE on all tables still to be made in schema public (when chuvar makes them)` | `ALTER DEFAULT PRIVILEGES FOR ROLE chuvar IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM chuvar_app;` Leave out `IN SCHEMA` if the line names none. |
+   | `chuvar_app: member of the role x` | `REVOKE x FROM chuvar_app;` |
+   | `my_login: member of the role chuvar_app WITH ADMIN OPTION` | `REVOKE ADMIN OPTION FOR chuvar_app FROM my_login;` Without the first words, `apiserver` could no longer use the database. |
+   | `chuvar_app: CREATEROLE`, or another single word | `ALTER ROLE chuvar_app NOCREATEROLE;` |
+   | `chuvar_app: owner of` something | step 5 |
+
+   Leave out `WITH GRANT OPTION` and `WITH ADMIN OPTION`, and what is in brackets at the end. If Postgres says that dependent privileges exist, add `CASCADE` to the `REVOKE`: that takes the
+   right from those to whom it was handed on. Someone else may have chosen a name, so don't paste a line that you don't understand. A `?` in a name can stand for a hidden character, and
+   then the name can't be typed. Someone with a password did that on purpose, so see step 1. `SELECT oid, quote_ident(rolname) FROM pg_roles;` finds such a role, and
+   `SELECT format('REVOKE %I FROM chuvar_app', rolname) FROM pg_roles WHERE oid = 12345 \gexec` takes it away by its number.
+
+   If the line stays, or Postgres refuses, another role gave the right or has to take it away. The line names it, unless it is a superuser: then `\dp`, `\df+`
+   or `\dn+` shows it. Use `SET ROLE that_role;`, the same statement, and then
+   `RESET ROLE;`. Without a superuser, first run `GRANT that_role TO CURRENT_USER WITH SET TRUE;`. If Postgres refuses that too, ask the company that hosts it. If they can't
+   take the right away, chuvar can't use that database: give it a Postgres of its own.
+5. **For something that `chuvar_app` owns:**
+   - *You didn't make it:* see step 1, then drop it, for example with `DROP FUNCTION other.f(text);`. **Never add `CASCADE`**, although Postgres suggests it: that can
+     delete chuvar's own tables. Don't read from a table or view that you don't know: that can run its owner's code. Without a superuser, become `chuvar_app` for it, as in step 4.
+   - *You made it, and nobody else had `apiserver`'s password:* copy it as yourself, for example with `CREATE TABLE other.copy AS SELECT * FROM other.t;`, and drop the old one.
+
+   **Never hand it to another role** with `REASSIGN OWNED` or
+   `OWNER TO`: a function can be made so that it runs with its owner's rights, and it
+   would then run with yours.
+6. **Start `apiserver`**, with step 6 of "Shut everyone else out" if you followed that.
+
+The same command helps when `apiserver` says `permission denied for table schema_migrations`. That is
+what a dump restored with `--no-acl` into an empty database leads to: `chuvar_app` has no rights at all. `brokerd`'s role has none then either, and the command does not
+change that. If you use `brokerd`, restore again as in step 2.
+
+What this does not see:
+
+- It looks once, at the start. A right that someone adds later shows at the next start.
+- While `apiserver` connects as the owner, or as a role that may become the owner, it can do everything anyway. That only logs a warning
+  ("Provisioning" above).
+- It does not judge what else the owner may have set up: triggers, functions in C or another language that Postgres does not trust, an extension's functions that
+  run with their owner's rights, things added to an extension, a table that inherits from one of chuvar's, or settings on the role such as `session_replication_role`, which turns triggers off.
+- It leaves out types and languages, and what any role can make by itself, such as large objects and temporary tables. It also leaves out the default rights on what a role makes that is not
+  chuvar's owner, such as a superuser of the company that hosts your Postgres. It does see the rights on what that role has made.
+- It sees only this database. Give chuvar a Postgres of its own.
 
 ## brokerd's signing key
 

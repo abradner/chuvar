@@ -18,6 +18,9 @@
 //
 // -acknowledge does neither of these. It lets apiserver start again after a tripwire,
 // and is here because apiserver's own database role must not be able to do that.
+//
+// -reset-rights takes back what apiserver's database role should not have, for instance
+// after a restore.
 package main
 
 import (
@@ -26,6 +29,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 
@@ -37,15 +41,18 @@ func main() {
 	rewriteSealed := flag.Bool("rewrite-sealed", false, "also remove old encrypted values from Postgres's files; stop chuvar first")
 	acknowledge := flag.String("acknowledge", "", "say that a person has looked into this tripwire event, by its id, so that apiserver "+
 		"can start again; \"all\" sets the whole record of events aside, also when it is damaged")
+	resetRights := flag.Bool("reset-rights", false, "give apiserver's database role the rights on tables that the migrations do, and no other")
 	flag.Parse()
 	var err error
 	switch {
 	case flag.NArg() > 0:
 		err = fmt.Errorf("unexpected argument %q", flag.Arg(0))
-	case given("acknowledge") && *rewriteSealed:
-		err = errors.New("-acknowledge and -rewrite-sealed do not go together")
+	case given("acknowledge") && (*rewriteSealed || *resetRights) || *rewriteSealed && *resetRights:
+		err = errors.New("one flag at a time")
 	case given("acknowledge"):
 		err = acknowledgeTripwire(*acknowledge, os.Stdout, askAtTerminal)
+	case *resetRights:
+		err = resetApiserverRights(os.Stdout)
 	default:
 		err = run(*rewriteSealed)
 	}
@@ -109,5 +116,31 @@ func cleanUp(databaseURL string, rewriteSealed bool) error {
 		return nil
 	}
 	slog.Info("migrate: no copy of a retired key is left in the files of the key tables")
+	return nil
+}
+
+func resetApiserverRights(out io.Writer) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	taken, left, err := db.ResetRights(context.Background(), cfg.DatabaseURL)
+	did := "Taken away from"
+	if errors.Is(err, db.ErrOutcomeUnknown) {
+		did = "Perhaps taken away from"
+	}
+	for _, right := range taken {
+		fmt.Fprintln(out, did, right)
+	}
+	for i, right := range left {
+		if i == 0 {
+			fmt.Fprintln(out, "\nLeft for you to judge, and to take away by hand:")
+		}
+		fmt.Fprintln(out, right)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Done. %d rights taken away. chuvar_app has the rights that the migrations give it, and no others.\n", len(taken))
 	return nil
 }

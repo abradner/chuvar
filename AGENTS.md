@@ -141,7 +141,7 @@ adding a binary or moving work between them, place it on this table:
 |---|---|---|---|---|
 | `cmd/apiserver` | operator | `chuvar_app` — DML, no DDL | **no** — `db.CheckSchema` only | **yes** — only service that verifies TOTP |
 | `cmd/vault` | operator, by hand, then exits | `chuvar_app` | **no** — `db.CheckSchema` only | **yes** — creates and replaces the keys that open sealed columns |
-| `cmd/migrate` | operator | owner — the only role with DDL | yes; also whatever else takes the owner's rights: cleaning up after retired keys, acknowledging a tripwire event | no |
+| `cmd/migrate` | operator | owner — the only role with DDL | yes; also whatever else takes the owner's rights: cleaning up after retired keys, acknowledging a tripwire event, taking back rights that `apiserver`'s role should not have | no |
 | `cmd/mcpserver` | **an agent host** | none — `CHUVAR_AGENT_TOKEN` only | **no** — it has no database | no |
 | `cmd/brokerd` | operator | `chuvar_broker` — narrow (see below) | **no** — `db.CheckSchema` only | **yes** — holds a decrypted git-signing key in guarded process memory (`internal/broker/keyring`) |
 | `cmd/approver`, `cmd/pushbridge` | operator | none — `CHUVAR_API_TOKEN` only | no | no |
@@ -207,6 +207,10 @@ more. Nor can `chuvar_app` clear `enrollment_latch` or delete reviewer devices, 
 only the columns its queries use on `reviewer_tokens` and `webauthn_credentials`: a new `UPDATE`
 there needs a `GRANT` in the same change. A table that needs limits like these needs its own
 `REVOKE`, because the default below gives `chuvar_app` everything.
+
+`internal/db/apiserver_rights.txt` lists every right that `chuvar_app` has. `apiserver` does not start if
+it has more (`db.CheckRights`), and a test fails if a migration changes them and the file does not.
+Read that part of the diff as what it is: a change to what `apiserver` may do.
 
 New tables are granted to `chuvar_app` automatically (`ALTER DEFAULT PRIVILEGES`) and to
 `chuvar_agent`/`chuvar_broker` **never** — widening either role's view is always a

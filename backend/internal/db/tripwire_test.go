@@ -398,6 +398,15 @@ func TestAcknowledgeTripwire_NeedsTheOwnerAndTheRightEvent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = AcknowledgeTripwire(ctx, url, id, func(string) error { t.Fatal("asked about an event that is done"); return nil })
 	require.ErrorIs(t, err, ErrNoSuchEvent)
+
+	_, err = admin.Exec(ctx, `ALTER TABLE tripwire_events RENAME TO tripwire_events_away`)
+	require.NoError(t, err)
+	_, err = AcknowledgeTripwire(ctx, url, id, yes)
+	require.ErrorIs(t, err, ErrTripwireRecord, "its text names the guide")
+
+	_, err = AcknowledgeTripwire(ctx, strings.Replace(url, "/"+admin.Config().ConnConfig.Database, "/no_such_database", 1), id, yes)
+	require.ErrorContains(t, err, "no_such_database")
+	require.NotErrorIs(t, err, ErrTripwireRecord, "nothing is known about the record")
 }
 
 // A damaged table can hold two events with one id. The one that was not shown stays open.
@@ -431,7 +440,7 @@ func TestAsOwner_SeesWhatIsNew(t *testing.T) {
 	database := pgx.Identifier{admin.Config().ConnConfig.Database}.Sanitize()
 	execAll(t, admin, `ALTER DATABASE `+database+` SET default_transaction_isolation = 'repeatable read'`)
 	t.Cleanup(func() { execAll(t, admin, `ALTER DATABASE `+database+` RESET default_transaction_isolation`) })
-	require.NoError(t, asOwner(ctx, testDatabaseURL(t), func(tx pgx.Tx) error {
+	require.NoError(t, asOwner(ctx, testDatabaseURL(t), "test", func(tx pgx.Tx) error {
 		open, err := unacknowledged(ctx, tx, "tripwire_events")
 		require.NoError(t, err)
 		require.Nil(t, open)
@@ -448,7 +457,7 @@ func TestAcknowledgeTripwire_AnswerLost(t *testing.T) {
 	admin := tripwireDB(t)
 	id := trip(t, admin, "test")
 	var asked atomic.Bool // the look at the database before that commits too
-	_, err := AcknowledgeTripwire(context.Background(), losesCommitAnswer(t, &asked), id, func(string) error {
+	_, err := AcknowledgeTripwire(context.Background(), losesCommitAnswer(t, func([]byte) bool { return asked.Load() }), id, func(string) error {
 		asked.Store(true)
 		return nil
 	})
@@ -462,8 +471,8 @@ func TestAcknowledgeTripwire_AnswerLost(t *testing.T) {
 }
 
 // losesCommitAnswer returns the address of a way to the test database that passes COMMIT
-// on and then hangs up, once armed. The way itself has no TLS.
-func losesCommitAnswer(t *testing.T, armed *atomic.Bool) string {
+// on and then hangs up, once armed says so. That sees everything that is sent. The way itself has no TLS.
+func losesCommitAnswer(t *testing.T, armed func(sent []byte) bool) string {
 	t.Helper()
 	cfg, err := pgx.ParseConfig(testDatabaseURL(t))
 	require.NoError(t, err)
@@ -497,7 +506,7 @@ func losesCommitAnswer(t *testing.T, armed *atomic.Bool) string {
 					if err != nil {
 						return
 					}
-					commit := armed.Load() && bytes.Contains(buf[:n], []byte("commit\x00"))
+					commit := armed(buf[:n]) && bytes.Contains(buf[:n], []byte("commit\x00"))
 					if commit {
 						_ = client.Close() // first, so that no answer gets through
 					}
@@ -516,7 +525,7 @@ func losesCommitAnswer(t *testing.T, armed *atomic.Bool) string {
 
 // Here the database does answer: it refuses the COMMIT.
 func TestAsOwner_CommitRefused(t *testing.T) {
-	err := asOwner(context.Background(), testDatabaseURL(t), func(tx pgx.Tx) error {
+	err := asOwner(context.Background(), testDatabaseURL(t), "test", func(tx pgx.Tx) error {
 		_, err := tx.Exec(context.Background(), `CREATE TEMP TABLE late (i int UNIQUE DEFERRABLE INITIALLY DEFERRED);
 			INSERT INTO late VALUES (1), (1)`)
 		return err

@@ -24,6 +24,8 @@ var (
 	// written, apiserver's role could acknowledge its own, or the table is one that loses rows
 	// after a crash or shares them with another.
 	ErrTripwireRecord = errors.New("the record of tripwire events cannot be used (" + tripwireGuide + ")")
+	// ErrOutcomeUnknown means that a change may have been saved or not.
+	ErrOutcomeUnknown = errors.New("the database did not say whether the change was saved")
 	// ErrNoSuchEvent means the id is not that of an event still to be acknowledged.
 	ErrNoSuchEvent = errors.New("no unacknowledged event has that id")
 )
@@ -251,7 +253,7 @@ func (e *TrippedError) asError() error {
 // can still refuse. left is a *TrippedError if other events remain.
 func AcknowledgeTripwire(ctx context.Context, databaseURL, id string, confirm func(shown string) error) (left, err error) {
 	var open *TrippedError
-	err = asOwner(ctx, databaseURL, func(tx pgx.Tx) error {
+	err = changeRecord(ctx, databaseURL, func(tx pgx.Tx) error {
 		var e TripwireEvent
 		if err := requireOurs(ctx, tx, "tripwire_events"); err != nil {
 			return fmt.Errorf("%w: %w", ErrTripwireRecord, err)
@@ -301,7 +303,7 @@ func AcknowledgeTripwire(ctx context.Context, databaseURL, id string, confirm fu
 // operator locked out. confirm is shown what is unacknowledged, or why that cannot be
 // told, and can still refuse.
 func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm func(shown string) error) error {
-	return asOwner(ctx, databaseURL, func(tx pgx.Tx) error {
+	return changeRecord(ctx, databaseURL, func(tx pgx.Tx) error {
 		if err := requireRole(ctx, tx); err != nil {
 			return err
 		}
@@ -457,8 +459,21 @@ func whatIsOpen(ctx context.Context, tx pgx.Tx, table string) string {
 	}
 }
 
-// asOwner runs one change to the record in one transaction.
-func asOwner(ctx context.Context, databaseURL string, change func(pgx.Tx) error) error {
+// changeRecord runs one change to the record in one transaction.
+func changeRecord(ctx context.Context, databaseURL string, change func(pgx.Tx) error) error {
+	return asOwner(ctx, databaseURL, "tripwire events", func(tx pgx.Tx) error {
+		err := change(tx)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code != pgerrcode.InsufficientPrivilege && pgErr.Code != pgerrcode.LockNotAvailable {
+			return fmt.Errorf("%w: %w", ErrTripwireRecord, err)
+		}
+		return err
+	})
+}
+
+// asOwner runs one change in one transaction, and does not wait for a lock without end. Its error
+// names what it was for and says whether anything was changed.
+func asOwner(ctx context.Context, databaseURL, what string, change func(pgx.Tx) error) error {
 	pool, err := Open(ctx, databaseURL)
 	if err != nil {
 		return err
@@ -482,8 +497,8 @@ func asOwner(ctx context.Context, databaseURL string, change func(pgx.Tx) error)
 	answered := errors.As(err, &pgErr)
 	refused := answered && pgErr.SeverityUnlocalized == "ERROR" || errors.Is(err, pgx.ErrTxCommitRollback)
 	if committing && !refused {
-		return fmt.Errorf("db: tripwire events: the database did not say whether the change was saved. When you start apiserver, "+
-			"it says whether anything still keeps it down. If so, run the same command again: %w", err)
+		return fmt.Errorf("db: %s: %w. When you start apiserver, "+
+			"it says whether anything still keeps it down. If so, run the same command again: %w", what, ErrOutcomeUnknown, err)
 	}
 	if answered {
 		switch pgErr.Code {
@@ -491,9 +506,7 @@ func asOwner(ctx context.Context, databaseURL string, change func(pgx.Tx) error)
 			err = fmt.Errorf("%w: %w", ErrNotOwner, err)
 		case pgerrcode.LockNotAvailable:
 			err = fmt.Errorf("something else has the table open; stop chuvar and end every other connection to the database: %w", err)
-		default:
-			err = fmt.Errorf("%w: %w", ErrTripwireRecord, err)
 		}
 	}
-	return fmt.Errorf("db: tripwire events: nothing was changed: %w", err)
+	return fmt.Errorf("db: %s: nothing was changed: %w", what, err)
 }
