@@ -246,7 +246,8 @@ func newWebAuthn(allowedOrigin string) (*webauthn.WebAuthn, error) {
 }
 
 // openSealedStore opens the vault with the custody key and returns a Store that
-// can read and write sealed columns.
+// can read and write sealed columns. Before that it seals the rows it finds
+// without a sealed copy, and checks every copy it finds.
 //
 // Note which binary this lives in. apiserver is the only long-running process
 // that verifies TOTP codes and writes facts, so it is the only one that needs the
@@ -286,7 +287,26 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	}
 
 	slog.Info("apiserver: vault unlocked", "custody_backend", backend.Name(), "sealed_at_rest", backend.Sealed())
-	return store.NewSealed(pool, keys), nil
+	st := store.NewSealed(pool, keys)
+	if err := sealOlderRows(ctx, st); err != nil {
+		keys.Destroy()
+		return nil, err
+	}
+	return st, nil
+}
+
+// sealOlderRows runs before anything is served. The counts are all it logs.
+func sealOlderRows(ctx context.Context, st *store.Store) error {
+	start := time.Now()
+	report, err := st.SealOlderRows(ctx)
+	if err != nil {
+		// What was sealed stays sealed, so the next start would not mention it.
+		slog.Warn("apiserver: sealing or checking older rows failed", "sealed_now", report.Sealed, "checked", report.Checked)
+		return fmt.Errorf("apiserver: %w", err)
+	}
+	slog.Info("apiserver: sealed copies checked, all match", "sealed_now", report.Sealed,
+		"checked", report.Checked, "took", time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 // bootstrapReviewerToken ensures there is always at least one way in. Reviewer

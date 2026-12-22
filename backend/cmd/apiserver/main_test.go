@@ -375,3 +375,53 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 		t.Errorf("other key: error = %v, want ErrFactorNotEnrolled and what to run", err)
 	}
 }
+
+// Nothing may be served while a row has no sealed copy, or a wrong one.
+func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("db.Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+	clearCustodyEnv(t)
+	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
+	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
+	path := filepath.Join(t.TempDir(), "master.key")
+	t.Setenv("CHUVAR_CUSTODY_FILE", path)
+	raw, err := (&custody.FileBackend{Path: path, AllowCreate: true}).Unseal(ctx)
+	if err != nil {
+		t.Fatalf("Unseal() error = %v", err)
+	}
+	key, err := custody.NewKey(raw)
+	if err != nil {
+		t.Fatalf("NewKey() error = %v", err)
+	}
+	defer key.Destroy()
+	if err := st.InitVault(ctx, key, "file", nil); err != nil {
+		t.Fatalf("InitVault() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, `TRUNCATE staged_diffs CASCADE`); err != nil {
+			t.Errorf("clearing staged_diffs: %v", err)
+		}
+	})
+	if _, err := pool.Exec(ctx, `INSERT INTO staged_diffs (subject, content, proposed_scopes) VALUES ('a', 'from an older version', '{home}')`); err != nil {
+		t.Fatalf("inserting: %v", err)
+	}
+
+	if _, err := openSealedStore(ctx, pool); err != nil {
+		t.Fatalf("with an older row: error = %v", err)
+	}
+	var sealed bool
+	if err := pool.QueryRow(ctx, `SELECT content_enc IS NOT NULL FROM staged_diffs`).Scan(&sealed); err != nil || !sealed {
+		t.Fatalf("sealed = %v, error = %v; want the older row sealed", sealed, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE staged_diffs SET content = 'edited'`); err != nil {
+		t.Fatalf("updating: %v", err)
+	}
+	if st, err := openSealedStore(ctx, pool); st != nil || !errors.Is(err, store.ErrSealedCopyWrong) {
+		t.Fatalf("with a wrong copy: store = %v, error = %v; want ErrSealedCopyWrong", st, err)
+	}
+}
