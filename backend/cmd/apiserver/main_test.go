@@ -11,11 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 )
 
 func testStore(t *testing.T) *store.Store {
@@ -39,7 +38,7 @@ func testStore(t *testing.T) *store.Store {
 	// meant to survive a factor reset — see the enrollment_latch migration),
 	// so a prior test's enrollment would otherwise leak into this one via a
 	// row TRUNCATE never used to touch.
-	if _, err := pool.Exec(ctx, `TRUNCATE reviewer_tokens, webauthn_credentials, webauthn_challenges, data_keys, enrollment_latch, kek_wrappings`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE reviewer_tokens, webauthn_credentials, webauthn_challenges, data_keys, enrollment_latch, kek_wrappings, facts, staged_diffs, grant_requests CASCADE`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 	// Afterwards too: the kek_wrappings down migration refuses to run while the
@@ -49,7 +48,7 @@ func testStore(t *testing.T) *store.Store {
 			t.Errorf("clearing kek_wrappings: %v", err)
 		}
 	})
-	return testSealedStore(t, pool)
+	return storetest.Sealed(t, pool)
 }
 
 // clearAllFactors runs the documented break-glass recovery's factor-clearing
@@ -266,22 +265,6 @@ func TestNewWebAuthn_OriginWithNoHostIsABootError(t *testing.T) {
 	if _, err := newWebAuthn("not-a-url-at-all"); err == nil {
 		t.Fatal("newWebAuthn() with an origin that has no host: want an error, got nil")
 	}
-}
-
-// testSealedStore returns a Store whose sealing key lives only for this test.
-// Enrolling a TOTP secret requires one — CreateReviewerToken refuses to write a
-// secret in the clear — so tests that seed an enrolled reviewer go through here.
-func testSealedStore(t *testing.T, pool *pgxpool.Pool) *store.Store {
-	t.Helper()
-	raw, err := (&custody.Ephemeral{}).Unseal(context.Background())
-	if err != nil {
-		t.Fatalf("custody.Ephemeral.Unseal() error = %v", err)
-	}
-	key, err := custody.NewKey(raw)
-	if err != nil {
-		t.Fatalf("custody.NewKey() error = %v", err)
-	}
-	return store.NewSealed(pool, key)
 }
 
 // run must protect the process before it reads anything, so that holds even on a

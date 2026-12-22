@@ -81,10 +81,8 @@ func (s *session) opens() error {
 	key, _, err := openCustodyKey(context.Background(), custody.MasterKeyPrefix, true)
 	require.NoError(s.t, err)
 	defer key.Destroy()
-	dek, err := s.st.UnlockDataKey(context.Background(), key, store.DataKeyPurposeSecrets)
-	if err == nil {
-		dek.Destroy()
-	}
+	keys, err := s.st.Unlock(context.Background(), key)
+	keys.Destroy()
 	return err
 }
 
@@ -100,7 +98,7 @@ func testStore(t *testing.T) (*store.Store, *pgxpool.Pool) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	clearKeys := func() {
-		_, err := pool.Exec(ctx, `TRUNCATE kek_wrappings, data_keys, reviewer_tokens CASCADE`)
+		_, err := pool.Exec(ctx, `TRUNCATE kek_wrappings, data_keys, reviewer_tokens, facts, staged_diffs, grant_requests CASCADE`)
 		require.NoError(t, err)
 	}
 	clearKeys()
@@ -249,6 +247,35 @@ func TestInit_WillNotMakeAKeyWhenTheDataKeyIsLost(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrDataKeyMissing)
 	require.NotRegexp(t, phrasePattern, out)
 	require.NoFileExists(t, path)
+}
+
+// The same for the key that sealed content.
+func TestInit_WillNotMakeAKeyWhenTheContentKeyIsLost(t *testing.T) {
+	st, pool := testStore(t)
+	_, err := pool.Exec(context.Background(), `INSERT INTO staged_diffs (subject, content, content_enc, proposed_scopes) VALUES ('a', 'x', '\x00', '{home}')`)
+	require.NoError(t, err)
+	s := newSession(t, st)
+	path := s.useKey(custody.MasterKeyPrefix, "master.key", true)
+	out, err := s.run("init")
+	require.ErrorIs(t, err, store.ErrDataKeyMissing)
+	require.NotRegexp(t, phrasePattern, out)
+	require.NoFileExists(t, path)
+}
+
+// A vault that an older version initialised has no key for content.
+func TestUpgrade_AddsTheKeyAnOlderVaultLacks(t *testing.T) {
+	st, pool := testStore(t)
+	s := newSession(t, st)
+	s.useKey(custody.MasterKeyPrefix, "master.key", true)
+	s.mustRun("init")
+	s.useKey(custody.MasterKeyPrefix, "master.key", false)
+	require.Contains(t, s.mustRun("upgrade"), "already has every key")
+
+	_, err := pool.Exec(context.Background(), `DELETE FROM data_keys WHERE purpose = $1`, store.DataKeyPurposeVault)
+	require.NoError(t, err)
+	require.ErrorContains(t, s.opens(), "vault upgrade")
+	require.Contains(t, s.mustRun("upgrade"), "Added: vault.")
+	require.NoError(t, s.opens())
 }
 
 func TestAddKey_RefusesTheKeyInUse(t *testing.T) {
@@ -480,7 +507,7 @@ func TestCommandsThatNeedTheCurrentKeyNeverMakeOne(t *testing.T) {
 	s := newSession(t, st)
 	s.useKey(custody.MasterKeyPrefix, "real.key", true)
 	s.mustRun("init")
-	for _, args := range [][]string{{"add-key"}, {"retire", "x"}, {"new-recovery-phrase"}} {
+	for _, args := range [][]string{{"add-key"}, {"retire", "x"}, {"new-recovery-phrase"}, {"upgrade"}} {
 		t.Run(args[0], func(t *testing.T) {
 			newPath := s.useKey(custody.NewMasterKeyPrefix, "new.key", true)
 			path := s.useKey(custody.MasterKeyPrefix, "missing.key", true)

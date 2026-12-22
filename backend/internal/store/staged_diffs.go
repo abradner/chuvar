@@ -99,9 +99,19 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 	}
 	verdictStr := string(verdict)
 
+	id, err := newRowID()
+	if err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, err
+	}
+	contentEnc, err := s.seal(sealedDiffContent, id, []byte(content))
+	if err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, err
+	}
 	row, err := s.q.InsertStagedDiff(ctx, sqlcgen.InsertStagedDiffParams{
+		ID:                    id,
 		Subject:               subject,
 		Content:               content,
+		ContentEnc:            contentEnc,
 		ProposedScopes:        scopes,
 		TargetFactID:          targetFactID,
 		DedupeVerdict:         &verdictStr,
@@ -472,6 +482,14 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 	if summary != "" {
 		summaryParam = &summary
 	}
+	factID, err := newRowID()
+	if err != nil {
+		return Fact{}, err
+	}
+	sealed, err := s.sealFact(factID, diff.Content, summary, embedding)
+	if err != nil {
+		return Fact{}, err
+	}
 
 	// The fact-creation chokepoint for the untargeted-memory-scope invariant
 	// (see ProposeDiff and scope.ValidateMemory). ProposeDiff already rejects
@@ -485,9 +503,13 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 	}
 
 	factRow, err := qtx.InsertFact(ctx, sqlcgen.InsertFactParams{
+		ID:                 factID,
 		Content:            diff.Content,
+		ContentEnc:         sealed.content,
 		Summary:            summaryParam,
+		SummaryEnc:         sealed.summary,
 		Embedding:          embParam,
+		EmbeddingEnc:       sealed.embedding,
 		SourceStagedDiffID: diffID,
 	})
 	if err != nil {

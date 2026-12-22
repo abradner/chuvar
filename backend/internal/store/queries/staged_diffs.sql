@@ -43,13 +43,15 @@ LIMIT 1;
 -- wide RETURNING forced a table-wide SELECT grant for cmd/mcpserver, letting an
 -- agent enumerate every other subject's proposed content. Narrow here, and the
 -- grant narrows with it (see the least_privilege_roles migration).
-INSERT INTO staged_diffs (subject, content, proposed_scopes, target_fact_id, dedupe_verdict, dedupe_candidate_fact_id)
-VALUES ($1, $2, $3, $4, $5, $6)
+--
+-- The caller supplies the id, because content_enc is sealed for this row.
+INSERT INTO staged_diffs (id, subject, content, content_enc, proposed_scopes, target_fact_id, dedupe_verdict, dedupe_candidate_fact_id)
+VALUES (@id, @subject, @content, @content_enc, @proposed_scopes, @target_fact_id, @dedupe_verdict, @dedupe_candidate_fact_id)
 RETURNING id, status, created_at;
 
 -- name: GetStagedDiff :one
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs WHERE id = $1;
 
 -- name: ListStagedDiffsPage :many
@@ -70,7 +72,7 @@ FROM staged_diffs WHERE id = $1;
 -- ListStagedDiffsPage) — fetching one extra row is how that caller answers
 -- "does another page exist" without a second query.
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs
 WHERE status = @status
   AND (sqlc.narg(cursor_created_at)::timestamptz IS NULL
@@ -87,7 +89,7 @@ LIMIT @lim;
 -- fixed-cadence poll into an unbounded-cost one. Same shape/rationale as
 -- ListGrantsNearingExpiry (grants.sql), bounded for the identical reason.
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs
 WHERE status = @status
 ORDER BY created_at ASC
@@ -113,8 +115,9 @@ SELECT EXISTS (
 ) AS has_duplicate;
 
 -- name: InsertFact :one
-INSERT INTO facts (content, summary, embedding, source_staged_diff_id)
-VALUES ($1, $2, $3, $4)
+-- The caller supplies the id, because the _enc columns are sealed for this row.
+INSERT INTO facts (id, content, content_enc, summary, summary_enc, embedding, embedding_enc, source_staged_diff_id)
+VALUES (@id, @content, @content_enc, @summary, @summary_enc, @embedding, @embedding_enc, @source_staged_diff_id)
 RETURNING id, content, summary, created_at, valid_at;
 
 -- name: InsertFactScope :exec

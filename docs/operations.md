@@ -289,9 +289,14 @@ layered, so that the one you hold can be replaced without re-encrypting anything
 - Either one opens a random root key, stored in the database only in locked form.
   The root key opens the data keys, and the data keys open the secrets.
 
-Someone who reaches Postgres without a custody key or the phrase reads
-ciphertext. That is the attacker this closes: one holding `DATABASE_URL` who could
+Someone who reaches Postgres without a custody key or the phrase reads those
+secrets as ciphertext. That is the attacker this closes: one holding `DATABASE_URL` who could
 otherwise read a secret, mint a valid code, and approve its own grant request.
+
+**Facts, proposals and the reasons agents give for wanting access are still
+readable in the database.** New ones are stored encrypted as well, in preparation
+for removing the readable copies (issue #85), and until then the encrypted copy
+protects nothing.
 
 Only `apiserver` and the `vault` command need these keys. `mcpserver` — the
 process an agent host spawns — never receives them, which is the point.
@@ -392,6 +397,18 @@ were enrolled by then are refused.
 Use a passkey to add a device again, or follow "Recovery: every enrolled device is
 lost" below.
 
+### When `apiserver` says a data key is missing
+
+A newer version of chuvar can need a key that did not exist when you ran `vault
+init`. This adds it, using the custody key you already have:
+
+```sh
+go run ./cmd/vault upgrade
+```
+
+It refuses if the database holds anything encrypted with the missing key. Then the
+key existed and was lost, and only a database backup has it.
+
 ### Replacing the custody key
 
 Do this to move from a plaintext file to `age` or 1Password, or whenever the key
@@ -456,11 +473,23 @@ Without the phrase, sealed secrets are unrecoverable — that is what sealing me
 Nothing in the database can open them, and no procedure here can either. What
 remains is to start the vault again, in this order:
 
-1. Stop `apiserver`. A device enrolled while it still runs would be sealed under a
-   key that step 3 deletes.
+1. Stop `apiserver`. Anything it still writes, whether a device, a fact, a proposal
+   or a request, would be sealed under a key that step 3 deletes, without an error.
 2. Do steps 1 and 2 of "Recovery: every enrolled device is lost", below, but do
    not start `apiserver` yet.
-3. As the database owner, run `TRUNCATE kek_wrappings, data_keys;`.
+3. As the database owner, delete the keys and everything only they could open. For
+   now facts, proposals and justifications are also stored readable, so this loses
+   none of them:
+
+   ```sql
+   BEGIN;
+   TRUNCATE kek_wrappings, data_keys;
+   UPDATE facts SET content_enc = NULL, summary_enc = NULL, embedding_enc = NULL;
+   UPDATE staged_diffs SET content_enc = NULL;
+   UPDATE grant_requests SET justification_enc = NULL;
+   COMMIT;
+   ```
+
 4. Run `vault init` with a new custody key.
 5. Start `apiserver`, and enrol a device at once.
 

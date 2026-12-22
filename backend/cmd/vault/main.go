@@ -42,6 +42,7 @@ const usage = `usage: vault <command>
                          (-without-recovery-phrase <id>: the vault has none)
   new-recovery-phrase    replace the recovery phrase
   recover                enrol a new custody key using the recovery phrase
+  upgrade                add the keys that a newer version of chuvar needs
 
 The key in use is described by CHUVAR_CUSTODY_*. See docs/operations.md,
 "The master key".
@@ -134,6 +135,8 @@ func (a *app) dispatch(ctx context.Context, command string, args []string) error
 		return a.newRecoveryPhrase(ctx)
 	case "recover":
 		return a.recover(ctx)
+	case "upgrade":
+		return a.upgrade(ctx)
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", command, usage)
 	}
@@ -278,6 +281,24 @@ func (a *app) retire(ctx context.Context, id string, withoutPhrase bool) error {
 	fmt.Fprintln(a.out, "Retired. That key no longer opens this database. It still opens any copy made before now, and may be\n"+
 		"the only thing that does: make a new backup, and keep the old key until every older backup is gone.")
 	return a.showActiveKeys(ctx)
+}
+
+func (a *app) upgrade(ctx context.Context) error {
+	key, err := openCurrentKey(ctx)
+	if err != nil {
+		return err
+	}
+	defer key.Destroy()
+	added, err := a.st.AddMissingDataKeys(ctx, key)
+	if err != nil {
+		return err
+	}
+	if len(added) == 0 {
+		fmt.Fprintln(a.out, "The vault already has every key it needs.")
+		return nil
+	}
+	fmt.Fprintf(a.out, "Added: %s. Custody keys and the recovery phrase are unchanged. Make a new backup.\n", strings.Join(added, ", "))
+	return nil
 }
 
 func (a *app) hasRecoveryPhrase(ctx context.Context) (bool, error) {

@@ -12,6 +12,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/scope"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 )
 
 // fakeClassifier lets tests control what Classify returns without depending on
@@ -87,7 +88,7 @@ func integrationStore(t *testing.T) *store.Store {
 	if _, err := pool.Exec(ctx, `TRUNCATE facts, fact_scopes, grants, grant_scopes, staged_diffs, audit_log, grant_requests, data_keys, propose_write_rate_limits, capability_grant_identities, capability_grant_tokens`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
-	return store.New(pool)
+	return storetest.Sealed(t, pool)
 }
 
 func TestProposeWrite_NoScopesIsError(t *testing.T) {
@@ -214,7 +215,7 @@ func TestProposeWrite_ClassifierOverridesProposedScopes(t *testing.T) {
 	// (bouncer.go's `if len(classified) > 0 { scopes = classified }`) was
 	// previously never exercised by any test.
 	classifierScopes := []scope.Scope{"identity.professional"}
-	b := New(store.New(pool), embed.Stub{}, fakeClassifier{scopes: classifierScopes})
+	b := New(storetest.Sealed(t, pool), embed.Stub{}, fakeClassifier{scopes: classifierScopes})
 
 	diff, _, err := b.ProposeWrite(ctx, "agent-a", "user works as a software engineer",
 		[]scope.Scope{"preferences.coffee"}, nil) // caller proposes the "wrong" scope
@@ -247,7 +248,7 @@ func TestProposeWrite_DuplicateScopesDedupedSoCommitSucceeds(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := store.New(pool)
+	st := storetest.Sealed(t, pool)
 	b := New(st, embed.Stub{}, PassthroughClassifier{})
 
 	diff, _, err := b.ProposeWrite(ctx, "agent-a", "user's favorite tea is earl grey",
@@ -285,7 +286,7 @@ func TestProposeWrite_TargetOutsideSubjectGrantsRejected(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := store.New(pool)
+	st := storetest.Sealed(t, pool)
 	b := New(st, embed.Stub{}, PassthroughClassifier{})
 
 	// agent-a proposes and commits a fact under a scope agent-b has no grant for.
@@ -340,7 +341,7 @@ func TestProposeWrite_EndToEnd(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	b := New(store.New(pool), embed.Stub{}, PassthroughClassifier{})
+	b := New(storetest.Sealed(t, pool), embed.Stub{}, PassthroughClassifier{})
 
 	diff, _, err := b.ProposeWrite(ctx, "agent-a", "user prefers dark roast coffee", []scope.Scope{"preferences.coffee"}, nil)
 	if err != nil {
@@ -397,7 +398,7 @@ func TestProposeWrite_RateLimitExceededIsDistinguishable(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	b := New(store.New(pool), embed.Stub{}, PassthroughClassifier{})
+	b := New(storetest.Sealed(t, pool), embed.Stub{}, PassthroughClassifier{})
 	b.RateLimit = 1
 	b.RateLimitWindow = time.Hour
 

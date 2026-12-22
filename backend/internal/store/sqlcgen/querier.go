@@ -12,6 +12,7 @@ import (
 )
 
 type Querier interface {
+	AnySealedContent(ctx context.Context) (bool, error)
 	AnySealedSecret(ctx context.Context) (bool, error)
 	ApproveGrantRequest(ctx context.Context, arg ApproveGrantRequestParams) (int64, error)
 	// DELETE ... RETURNING makes single-use atomic: two concurrent finish calls
@@ -98,6 +99,7 @@ type Querier interface {
 	// Store.vaultTx), so a conflict means something bypassed it, and overwriting or
 	// ignoring the existing key would make whatever it sealed unopenable.
 	InsertDataKey(ctx context.Context, arg InsertDataKeyParams) error
+	// The caller supplies the id, because the _enc columns are sealed for this row.
 	InsertFact(ctx context.Context, arg InsertFactParams) (InsertFactRow, error)
 	InsertFactScope(ctx context.Context, arg InsertFactScopeParams) error
 	InsertGrant(ctx context.Context, arg InsertGrantParams) (Grant, error)
@@ -105,6 +107,8 @@ type Querier interface {
 	// the caller's own input, and returning `justification` in particular meant the
 	// agent role needed SELECT over every subject's stated reasons for wanting a
 	// grant.
+	//
+	// The caller supplies the id, because justification_enc is sealed for this row.
 	InsertGrantRequest(ctx context.Context, arg InsertGrantRequestParams) (InsertGrantRequestRow, error)
 	InsertGrantScope(ctx context.Context, arg InsertGrantScopeParams) error
 	InsertKEKWrapping(ctx context.Context, arg InsertKEKWrappingParams) (KekWrapping, error)
@@ -117,6 +121,8 @@ type Querier interface {
 	// wide RETURNING forced a table-wide SELECT grant for cmd/mcpserver, letting an
 	// agent enumerate every other subject's proposed content. Narrow here, and the
 	// grant narrows with it (see the least_privilege_roles migration).
+	//
+	// The caller supplies the id, because content_enc is sealed for this row.
 	InsertStagedDiff(ctx context.Context, arg InsertStagedDiffParams) (InsertStagedDiffRow, error)
 	InsertWebAuthnCredential(ctx context.Context, arg InsertWebAuthnCredentialParams) (WebauthnCredential, error)
 	ListAgentTokens(ctx context.Context) ([]ListAgentTokensRow, error)

@@ -69,7 +69,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	//
 	// The Store connects with the rights apiserver really has; the returned pool is
 	// the owner's, for setting up and inspecting.
-	return NewSealed(serviceRolePool(t), testSecretKey(t)), pool
+	return NewSealed(serviceRolePool(t), testKeys(t)), pool
 }
 
 // serviceRolePool connects with the rights apiserver and vault really have.
@@ -87,6 +87,11 @@ func serviceRolePool(t *testing.T) *pgxpool.Pool {
 	require.NoError(t, pool.QueryRow(context.Background(), `SELECT current_user`).Scan(&role))
 	require.Equal(t, "chuvar_app", role)
 	return pool
+}
+
+// testKeys mints data keys scoped to a single test.
+func testKeys(t *testing.T) Keys {
+	return Keys{Secrets: testSecretKey(t), Vault: testSecretKey(t)}
 }
 
 // testSecretKey mints a data-encryption key scoped to a single test.

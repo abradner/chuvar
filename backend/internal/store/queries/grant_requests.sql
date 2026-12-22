@@ -3,16 +3,18 @@
 -- the caller's own input, and returning `justification` in particular meant the
 -- agent role needed SELECT over every subject's stated reasons for wanting a
 -- grant.
-INSERT INTO grant_requests (subject, requested_scopes, kind, depth, requested_ttl_seconds, justification)
-VALUES ($1, $2, $3, $4, $5, $6)
+--
+-- The caller supplies the id, because justification_enc is sealed for this row.
+INSERT INTO grant_requests (id, subject, requested_scopes, kind, depth, requested_ttl_seconds, justification, justification_enc)
+VALUES (@id, @subject, @requested_scopes, @kind, @depth, @requested_ttl_seconds, @justification, @justification_enc)
 RETURNING id, status, created_at;
 
 -- name: GetGrantRequest :one
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE id = $1;
 
 -- name: ListGrantRequests :many
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE status = $1 ORDER BY created_at ASC;
 
 -- name: ListGrantRequestsBounded :many
@@ -22,7 +24,7 @@ FROM grant_requests WHERE status = $1 ORDER BY created_at ASC;
 -- keeps calling the plain ListGrantRequests above unchanged — pagination for
 -- that endpoint isn't this ticket's scope (a separate ticket in the same
 -- batch); only its poll-loop caller needed a bound here.
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE status = @status ORDER BY created_at ASC LIMIT @lim;
 
 -- name: LoadGrantRequestForUpdate :one

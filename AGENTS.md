@@ -111,8 +111,10 @@ diffs become **ciphertext at rest**; the consent plane (grants, scopes, audit) s
 because it must remain SQL-enforceable. The mechanism was settled 2026-12-22 (`docs/decisions.md`).
 **Stated, not enforced yet:** `facts.content`, `facts.summary`, `content_tsv`,
 `staged_diffs.content` and `grant_requests.justification` are readable columns today, and `embed.Stub{}` vectors are derived from an
-unkeyed hash of the content, so they count as content too. Sealing them (issue #85) gates the
-real embedder: no real model's vectors may be stored before it lands.
+unkeyed hash of the content, so they count as content too. Each now has a sealed copy beside it
+(the `_enc` columns, written through `internal/store/sealed.go`), but nothing reads the copies
+and rows written before them have none. Finishing this (issue #85) gates the real embedder: no
+real model's vectors may be stored before the readable columns are gone.
 Operationally, starting now:
 
 - **Never add a new plaintext-content or plaintext-secret surface** (a new column, table, export,

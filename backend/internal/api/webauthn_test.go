@@ -18,6 +18,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
@@ -45,7 +46,7 @@ func webauthnTestServer(t *testing.T) (*httptest.Server, *store.Store, *pgxpool.
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
@@ -635,7 +636,7 @@ func webauthnBootstrapTestServer(t *testing.T) (*httptest.Server, *store.Store, 
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	const bootstrapToken = "bootstrap-token-do-not-use-in-prod"
 	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, ""); err != nil {
 		t.Fatalf("seeding bootstrap token: %v", err)

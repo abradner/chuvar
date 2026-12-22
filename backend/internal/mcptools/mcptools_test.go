@@ -22,6 +22,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
@@ -97,7 +98,7 @@ type testHarness struct {
 func newTestHarness(t *testing.T, emb embed.Embedder) *testHarness {
 	t.Helper()
 	pool := testPool(t)
-	st := store.New(pool)
+	st := storetest.Sealed(t, pool)
 	if emb == nil {
 		emb = embed.Stub{}
 	}

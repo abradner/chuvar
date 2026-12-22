@@ -27,6 +27,43 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — Sealed copies are written beside the readable columns first
+
+**Every new fact, proposal and grant-request justification is stored twice: readable,
+as before, and sealed. Nothing reads the sealed copy yet.**
+
+**Context.** Search still runs in SQL over the readable columns. Sealing has to
+be in place before search can move into memory, and older rows still have to be
+sealed before the readable columns can go.
+
+**What was decided.**
+- *One sealed column per readable one*, each bound to its table, column and row.
+  Embeddings are sealed like text, the stand-in ones included.
+- *`apiserver` chooses the id of a row it seals*, because the value is sealed for
+  that id. It used to be the database's default.
+- *Without the vault key a write fails.* It never falls back to the readable
+  column alone, which would look like an older row still waiting to be sealed.
+- *`vault upgrade` adds a data key that is newer than the vault*, and refuses if
+  anything is already sealed under it. `apiserver` never creates one.
+- *Before the readable columns go, every sealed value is opened and compared with
+  its readable one.* That it is present is not enough: an `apiserver` left running
+  while the vault is started again seals under a key that no longer exists.
+
+**Rejected alternative.** One sealed value per row, holding text, summary and
+embedding together. It would hide whether a fact has a summary, but changing the
+embedding model would mean rewriting the text as well, and point 5 of the sealed-vault entry
+below already settled on columns.
+
+**Accepted costs.**
+- Until the readable columns are dropped, the sealed copy protects nothing.
+- Storage for this content roughly doubles in the meantime.
+- Someone reading the database can see whether a fact has a summary or an
+  embedding.
+
+**Status:** standing. Tracked in issue #85.
+
+---
+
 ## 2026-12-22 — Only the owner can undo device enrolment, and a TOTP secret works only for its own device
 
 **`chuvar_app` can no longer clear the enrolment latch, delete a reviewer device or
@@ -206,8 +243,8 @@ plaintext debt" assumption, not its commitment. Shipped so far: the design,
 binding values to their place (used so far for the wrapped keys and the reviewer
 secrets), keys in locked memory, a choice of custody backend for `apiserver`,
 and the root key with its wrappings, recovery phrase and `vault` command,
-covering the reviewer secrets.
-Fact content is still readable. Tracked in issue #85.
+covering the reviewer secrets, and sealed copies of new content beside the
+readable columns. Fact content is still readable. Tracked in issue #85.
 
 ---
 

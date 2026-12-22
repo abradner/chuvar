@@ -15,16 +15,14 @@ import (
 
 	"github.com/pquerna/otp/totp"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/abradner/chuvar/backend/internal/bouncer"
-	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
@@ -103,7 +101,7 @@ func testServer(t *testing.T) (*httptest.Server, *store.Store) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
@@ -138,7 +136,7 @@ func testServerWithBootstrapToken(t *testing.T) (*httptest.Server, string) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	const bootstrapToken = "bootstrap-token-do-not-use-in-prod"
 	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, ""); err != nil {
 		t.Fatalf("seeding bootstrap token: %v", err)
@@ -1077,7 +1075,7 @@ func TestWithRequestTimeout_CancelsSlowHandlerContext(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
@@ -1486,20 +1484,4 @@ func TestGrantRequestActions_RealDBErrorIsNotMaskedAs404(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("POST approve with a malformed ID: status = %d, want 500", resp.StatusCode)
 	}
-}
-
-// testSealedStore returns a Store whose sealing key lives only for this test.
-// Enrolling a TOTP secret requires one — CreateReviewerToken refuses to write a
-// secret in the clear — so tests that seed an enrolled reviewer go through here.
-func testSealedStore(t *testing.T, pool *pgxpool.Pool) *store.Store {
-	t.Helper()
-	raw, err := (&custody.Ephemeral{}).Unseal(context.Background())
-	if err != nil {
-		t.Fatalf("custody.Ephemeral.Unseal() error = %v", err)
-	}
-	key, err := custody.NewKey(raw)
-	if err != nil {
-		t.Fatalf("custody.NewKey() error = %v", err)
-	}
-	return store.NewSealed(pool, key)
 }

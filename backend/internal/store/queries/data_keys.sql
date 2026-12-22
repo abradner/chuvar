@@ -17,3 +17,8 @@ UPDATE data_keys SET wrapped_key = $2, rotated_at = now() WHERE purpose = $1;
 
 -- name: AnySealedSecret :one
 SELECT EXISTS (SELECT 1 FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL);
+
+-- name: AnySealedContent :one
+SELECT (EXISTS (SELECT 1 FROM facts WHERE content_enc IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM staged_diffs WHERE content_enc IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM grant_requests WHERE justification_enc IS NOT NULL))::boolean;

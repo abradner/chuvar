@@ -30,16 +30,20 @@ import (
 // Every stored key is sealed for its own row (custody.Binding), so someone who
 // can write to the database cannot pass one row's key off as another's.
 
-// DataKeyPurposeSecrets is the data key that seals short secret values stored in
-// ordinary columns — reviewer TOTP secrets today. The sealed-vault pass adds a
-// separate purpose for fact content rather than reusing this one, so that the
-// two can be replaced independently.
-const DataKeyPurposeSecrets = "secrets"
+// There is one data key per kind of content, so that each can be replaced
+// without the other.
+const (
+	// DataKeyPurposeSecrets seals reviewer TOTP secrets.
+	DataKeyPurposeSecrets = "secrets"
+	// DataKeyPurposeVault seals facts, proposals and justifications.
+	DataKeyPurposeVault = "vault"
+)
 
-// dataKeyPurposes are the data keys every vault has from the start. They are made
-// by InitVault and nowhere else, so a missing one is always an error: making a
-// replacement would hide that whatever it sealed is lost.
-var dataKeyPurposes = []string{DataKeyPurposeSecrets}
+// dataKeyPurposes are the data keys every vault has. InitVault makes them, and
+// AddMissingDataKeys the ones that are newer than the vault. Nothing else does,
+// and a missing one is an error everywhere: making a replacement would hide that
+// whatever it sealed is lost.
+var dataKeyPurposes = []string{DataKeyPurposeSecrets, DataKeyPurposeVault}
 
 // The kinds of factor. They differ in how the operator holds them, not in what
 // they open.
@@ -231,22 +235,30 @@ func (s *Store) HasDataKeys(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("store: list data keys: %w", err)
 	}
 	if len(rows) == 0 {
-		return false, refuseLostSecrets(ctx, s.q)
+		for _, purpose := range dataKeyPurposes {
+			if err := refuseLostKey(ctx, s.q, purpose); err != nil {
+				return false, err
+			}
+		}
 	}
-	return true, nil
+	return len(rows) > 0, nil
 }
 
-// refuseLostSecrets is for a vault without the data key for TOTP secrets. If there
-// are any, the key existed and was lost, and a new one would hide that until
-// someone's code is refused.
-func refuseLostSecrets(ctx context.Context, q *sqlcgen.Queries) error {
-	lost, err := q.AnySealedSecret(ctx)
+// refuseLostKey is for a vault without the data key for purpose. If anything is
+// sealed under it, the key existed and was lost, and a new one would hide that
+// until something fails to open.
+func refuseLostKey(ctx context.Context, q *sqlcgen.Queries, purpose string) error {
+	inUse := map[string]func(context.Context) (bool, error){
+		DataKeyPurposeSecrets: q.AnySealedSecret,
+		DataKeyPurposeVault:   q.AnySealedContent,
+	}
+	lost, err := inUse[purpose](ctx)
 	if err != nil {
-		return fmt.Errorf("store: look for sealed secrets: %w", err)
+		return fmt.Errorf("store: look for values sealed under %q: %w", purpose, err)
 	}
 	if lost {
-		return fmt.Errorf("%w: %q, and devices are enrolled whose secrets need it. Restore data_keys from a "+
-			"backup, or follow \"Recovery: every enrolled device is lost\" in docs/operations.md", ErrDataKeyMissing, DataKeyPurposeSecrets)
+		return fmt.Errorf("%w: %q, and the database holds values sealed with it. Restore data_keys from a "+
+			"backup, or follow \"If the custody key is lost\" in docs/operations.md", ErrDataKeyMissing, purpose)
 	}
 	return nil
 }
@@ -296,20 +308,9 @@ func (s *Store) InitVault(ctx context.Context, custodyKey *custody.Key, label st
 		for _, dk := range dataKeys {
 			moved[dk.Purpose] = true
 		}
-		for _, purpose := range dataKeyPurposes {
-			if moved[purpose] {
-				continue
-			}
-			if purpose == DataKeyPurposeSecrets {
-				if err := refuseLostSecrets(ctx, q); err != nil {
-					return err
-				}
-			}
-			if err := createDataKey(ctx, q, root, purpose); err != nil {
-				return err
-			}
+		if _, err := createMissingDataKeys(ctx, q, root, moved); err != nil {
+			return err
 		}
-
 		if moved[DataKeyPurposeSecrets] {
 			if err := bindTOTPSecrets(ctx, q, root); err != nil {
 				return err
@@ -397,6 +398,59 @@ func bindTOTPSecrets(ctx context.Context, q *sqlcgen.Queries, root *custody.Key)
 	return nil
 }
 
+// Unlock opens the vault with factor and returns every data key a Store needs.
+func (s *Store) Unlock(ctx context.Context, factor *custody.Key) (keys Keys, err error) {
+	defer func() {
+		if err != nil {
+			keys.Destroy()
+			keys = Keys{}
+		}
+	}()
+	if keys.Secrets, err = s.UnlockDataKey(ctx, factor, DataKeyPurposeSecrets); err != nil {
+		return keys, err
+	}
+	keys.Vault, err = s.UnlockDataKey(ctx, factor, DataKeyPurposeVault)
+	return keys, err
+}
+
+// AddMissingDataKeys creates the data keys that this version has and the one that
+// initialised the vault did not, and returns their purposes.
+func (s *Store) AddMissingDataKeys(ctx context.Context, opener *custody.Key) ([]string, error) {
+	var added []string
+	err := s.vaultTx(ctx, func(q *sqlcgen.Queries) error {
+		rootRaw, by, err := openRoot(ctx, q, opener)
+		if err != nil {
+			return err
+		}
+		root, err := custody.NewKey(rootRaw)
+		if err != nil {
+			return err
+		}
+		defer root.Destroy()
+		rows, err := q.ListDataKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("store: list data keys: %w", err)
+		}
+		present := map[string]bool{}
+		for _, row := range rows {
+			present[row.Purpose] = true
+		}
+		if added, err = createMissingDataKeys(ctx, q, root, present); err != nil {
+			return err
+		}
+		for _, purpose := range added {
+			if err := logVaultEvent(ctx, q, "vault_data_key_added", by.ID, map[string]string{"purpose": purpose}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
 // UnlockDataKey opens the vault with factor and returns the data key for purpose.
 func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose string) (*custody.Key, error) {
 	// One snapshot, so the root key and the data key belong together. No lock:
@@ -420,7 +474,8 @@ func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose 
 
 	row, err := q.GetDataKey(ctx, purpose)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("%w: %q. Restore data_keys from a backup made after `vault init`", ErrDataKeyMissing, purpose)
+		return nil, fmt.Errorf("%w: %q. If an older version initialised this vault, run `vault upgrade`, which "+
+			"adds it only if nothing was sealed with it; otherwise restore data_keys from a backup", ErrDataKeyMissing, purpose)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: get data key %q: %w", purpose, err)
@@ -440,6 +495,25 @@ func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose 
 		return nil, fmt.Errorf("store: record vault unlock: %w", err)
 	}
 	return dataKey, nil
+}
+
+// createMissingDataKeys creates a data key for every purpose not in present,
+// unless one of them was lost.
+func createMissingDataKeys(ctx context.Context, q *sqlcgen.Queries, root *custody.Key, present map[string]bool) ([]string, error) {
+	var created []string
+	for _, purpose := range dataKeyPurposes {
+		if present[purpose] {
+			continue
+		}
+		if err := refuseLostKey(ctx, q, purpose); err != nil {
+			return nil, err
+		}
+		if err := createDataKey(ctx, q, root, purpose); err != nil {
+			return nil, err
+		}
+		created = append(created, purpose)
+	}
+	return created, nil
 }
 
 func createDataKey(ctx context.Context, q *sqlcgen.Queries, root *custody.Key, purpose string) error {
@@ -624,7 +698,7 @@ func proveDataKeys(ctx context.Context, q *sqlcgen.Queries, rootRaw []byte) erro
 	}
 	for _, purpose := range dataKeyPurposes {
 		if !present[purpose] {
-			return fmt.Errorf("%w: %q, so nothing was retired", ErrDataKeyMissing, purpose)
+			return fmt.Errorf("%w: %q, so nothing was retired; `vault upgrade` adds a key that is newer than the vault", ErrDataKeyMissing, purpose)
 		}
 	}
 	return nil

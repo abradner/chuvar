@@ -71,6 +71,9 @@ type Fact struct {
 	InvalidAt          *time.Time
 	ExpiredAt          *time.Time
 	Summary            *string
+	ContentEnc         []byte
+	SummaryEnc         []byte
+	EmbeddingEnc       []byte
 }
 
 type FactScope struct {
@@ -101,6 +104,7 @@ type GrantRequest struct {
 	DecidedBy           *string
 	ResultingGrantID    *string
 	Kind                string
+	JustificationEnc    []byte
 }
 
 type GrantScope struct {
@@ -153,6 +157,7 @@ type StagedDiff struct {
 	CreatedAt             time.Time
 	DecidedAt             *time.Time
 	DecidedBy             *string
+	ContentEnc            []byte
 }
 
 type WebauthnChallenge struct {

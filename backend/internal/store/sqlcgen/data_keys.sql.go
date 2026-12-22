@@ -9,6 +9,19 @@ import (
 	"context"
 )
 
+const anySealedContent = `-- name: AnySealedContent :one
+SELECT (EXISTS (SELECT 1 FROM facts WHERE content_enc IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM staged_diffs WHERE content_enc IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM grant_requests WHERE justification_enc IS NOT NULL))::boolean
+`
+
+func (q *Queries) AnySealedContent(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, anySealedContent)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const anySealedSecret = `-- name: AnySealedSecret :one
 SELECT EXISTS (SELECT 1 FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL)
 `
