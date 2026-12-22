@@ -129,7 +129,8 @@ adding a binary or moving work between them, place it on this table:
 
 | Binary | Launched by | DB role | Migrates? | Master key? |
 |---|---|---|---|---|
-| `cmd/apiserver` | operator | `chuvar_app` — DML, no DDL | **no** — `db.CheckSchema` only | **yes** — only process that verifies TOTP |
+| `cmd/apiserver` | operator | `chuvar_app` — DML, no DDL | **no** — `db.CheckSchema` only | **yes** — only service that verifies TOTP |
+| `cmd/vault` | operator, by hand, then exits | `chuvar_app` | **no** — `db.CheckSchema` only | **yes** — creates and replaces the keys that open sealed columns |
 | `cmd/migrate` | operator | owner — the only role with DDL | yes (that's its whole job) | no |
 | `cmd/mcpserver` | **an agent host** | none — `CHUVAR_AGENT_TOKEN` only | **no** — it has no database | no |
 | `cmd/brokerd` | operator | `chuvar_broker` — narrow (see below) | **no** — `db.CheckSchema` only | **yes** — holds a decrypted git-signing key in guarded process memory (`internal/broker/keyring`) |
@@ -222,12 +223,13 @@ entirely. Never reintroduce a literal credential into a tracked file.
   ./cmd/apiserver` (REST API for the approval UI, separate process). `mcpserver`
   and `apiserver` both verify the schema and never migrate (§3.6) — on a fresh database run
   `go run ./cmd/migrate` first; nothing else will apply migrations for you. `apiserver`
-  needs a custody master key to seal reviewer TOTP secrets, and `CHUVAR_CUSTODY_BACKEND`
-  to say where it lives — for a first development run pass `CHUVAR_CUSTODY_BACKEND=file
-  CHUVAR_CUSTODY_ALLOW_UNSEALED=1 CHUVAR_CUSTODY_CREATE=1` (see `docs/operations.md`, "The
-  master key", for the sealed backends real use needs). Creation is opt-in so a later start
-  with a missing key fails loudly instead of minting a replacement that opens nothing. Tests: `go
-  test -p 1 ./...` with `DATABASE_URL` set to run the full suite including
+  needs the vault's keys to seal reviewer TOTP secrets, and `CHUVAR_CUSTODY_BACKEND` to say
+  where the custody key lives. On a fresh development database, `export
+  CHUVAR_CUSTODY_BACKEND=file CHUVAR_CUSTODY_ALLOW_UNSEALED=1`, then
+  `CHUVAR_CUSTODY_CREATE=1 go run ./cmd/vault init -without-recovery-phrase` once (see
+  `docs/operations.md`, "The master key", for the sealed backends real use needs).
+  `apiserver` itself never creates a key: one made at the wrong moment opens nothing.
+  Tests: `go test -p 1 ./...` with `DATABASE_URL` set to run the full suite including
   integration tests, or without it to run only the DB-free ones (they skip
   cleanly). **The `-p 1` matters**: most tests are integration tests against the
   real docker-compose Postgres, each truncating the same tables at setup — without

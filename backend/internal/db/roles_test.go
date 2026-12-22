@@ -82,7 +82,7 @@ func TestAgentRoleCannotReadSecretTables(t *testing.T) {
 	agent := connectAs(t, admin, "chuvar_agent")
 	ctx := context.Background()
 
-	for _, table := range []string{"reviewer_tokens", "data_keys"} {
+	for _, table := range []string{"reviewer_tokens", "data_keys", "kek_wrappings"} {
 		t.Run(table, func(t *testing.T) {
 			var n int
 			err := agent.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n)
@@ -467,7 +467,7 @@ func TestBrokerRoleCannotReadFactsOrSecretTables(t *testing.T) {
 	broker := connectAs(t, admin, "chuvar_broker")
 	ctx := context.Background()
 
-	for _, table := range []string{"facts", "fact_scopes", "staged_diffs", "grant_requests", "reviewer_tokens", "data_keys"} {
+	for _, table := range []string{"facts", "fact_scopes", "staged_diffs", "grant_requests", "reviewer_tokens", "data_keys", "kek_wrappings"} {
 		t.Run(table, func(t *testing.T) {
 			var n int
 			err := broker.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n)
@@ -592,4 +592,25 @@ func TestNoServiceRoleCanRewriteAuditLog(t *testing.T) {
 		_, err := app.Exec(ctx, stmt)
 		require.ErrorContains(t, err, "permission denied", "%s", stmt)
 	}
+}
+
+// Old vault keys are retired, never deleted, and apiserver's role is held to
+// that. It must still be able to take the lock every key change starts with.
+func TestAppRoleCannotDeleteVaultKeys(t *testing.T) {
+	admin := adminPool(t)
+	app := connectAs(t, admin, "chuvar_app")
+	ctx := context.Background()
+
+	for _, table := range []string{"kek_wrappings", "data_keys"} {
+		_, err := app.Exec(ctx, "DELETE FROM "+table)
+		require.ErrorContains(t, err, "permission denied", "%s", table)
+		_, err = app.Exec(ctx, "TRUNCATE "+table)
+		require.ErrorContains(t, err, "permission denied", "%s", table)
+	}
+
+	tx, err := app.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck // nothing to keep
+	_, err = tx.Exec(ctx, `LOCK TABLE kek_wrappings IN SHARE ROW EXCLUSIVE MODE`)
+	require.NoError(t, err, "the app role cannot lock the vault keys, so no vault command could change them")
 }

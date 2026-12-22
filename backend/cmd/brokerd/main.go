@@ -154,11 +154,11 @@ func loadSigningKey(ctx context.Context) (*keyring.SigningKey, error) {
 			"exactly what this broker exists to prevent",
 		defaultPath,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("brokerd: selecting signing-key custody backend: %w", err)
+	// Either step can be the one that finds no key file.
+	var raw []byte
+	if err == nil {
+		raw, err = backend.Unseal(ctx)
 	}
-
-	raw, err := backend.Unseal(ctx)
 	if errors.Is(err, custody.ErrNoKeyFile) {
 		return nil, fmt.Errorf("brokerd: unsealing the signing key: %w "+
 			"(set CHUVAR_BROKER_SIGNING_KEY_CREATE=1 on a first run to mint one)", err)

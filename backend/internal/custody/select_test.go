@@ -225,7 +225,8 @@ func TestBackendFromEnv_AgeAsksTwiceOnlyWhenCreating(t *testing.T) {
 	}{
 		{"open an existing file", existing, "", []string{"a"}, nil},
 		{"existing file with create left on", existing, "1", []string{"a"}, nil},
-		{"missing file without create", missing, "", []string{"a"}, nil},
+		// Asking would send the operator looking for a typo, not a missing file.
+		{"missing file without create", missing, "", nil, ErrNoKeyFile},
 		{"create, answers match", missing, "1", []string{"a", "a"}, nil},
 		{"create, answers differ", missing, "1", []string{"a", "b"}, errPassphraseMismatch},
 	}
@@ -250,7 +251,9 @@ func TestBackendFromEnv_AgeAsksTwiceOnlyWhenCreating(t *testing.T) {
 // other failure that advice would steer the operator to the unsealed mode.
 func TestBackendFromEnv_AgePromptFailureIsNotMistakenForNoTerminal(t *testing.T) {
 	t.Setenv("TESTPFX_EMPTY_BACKEND", "age")
-	t.Setenv("TESTPFX_EMPTY_FILE", "/nonexistent/key.age")
+	path := filepath.Join(t.TempDir(), "key.age")
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+	t.Setenv("TESTPFX_EMPTY_FILE", path)
 	prev := prompt
 	t.Cleanup(func() { prompt = prev })
 

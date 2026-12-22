@@ -280,15 +280,21 @@ unambiguous at a glance.
 
 ## The master key
 
-Reviewer TOTP secrets are encrypted at rest. `apiserver` seals them under a
-data-encryption key which is itself wrapped by a **master key** held outside the
-database — so a caller who reaches Postgres but not the key file reads
-ciphertext. That is the specific attacker this closes: one holding
-`DATABASE_URL` who could otherwise read a secret, mint a valid code, and approve
-its own grant request.
+Reviewer TOTP secrets are encrypted in the database. The keys that open them are
+layered, so that the one you hold can be replaced without re-encrypting anything:
 
-Only `apiserver` needs the master key. `mcpserver` — the process an agent host
-spawns — never receives it, which is the point.
+- A **custody key**, kept outside the database. This is "the master key" in the
+  settings below. `apiserver` needs it at every start.
+- A **recovery phrase**, for the day the custody key is lost.
+- Either one opens a random root key, stored in the database only in locked form.
+  The root key opens the data keys, and the data keys open the secrets.
+
+Someone who reaches Postgres without a custody key or the phrase reads
+ciphertext. That is the attacker this closes: one holding `DATABASE_URL` who could
+otherwise read a secret, mint a valid code, and approve its own grant request.
+
+Only `apiserver` and the `vault` command need these keys. `mcpserver` — the
+process an agent host spawns — never receives them, which is the point.
 
 ### Choosing where the key lives — required, no default
 
@@ -316,7 +322,7 @@ but nobody has tried it under a launcher yet.
 |---|---|---|
 | `CHUVAR_CUSTODY_BACKEND` | all | `file`, `age` or `1password`. Required. |
 | `CHUVAR_CUSTODY_FILE` | `file`, `age` | Path of the key file, with no group or other access (`0600` or `0400`). Required for `age`. For `file` it defaults to `$XDG_STATE_HOME/chuvar/master.key`, else `~/.local/state/chuvar/master.key`. |
-| `CHUVAR_CUSTODY_CREATE` | `file`, `age` | `1` makes a new key if the file does not exist. Use it once. |
+| `CHUVAR_CUSTODY_CREATE` | `file`, `age` | `1` lets `vault init` and `vault recover` make a new key if the file does not exist. `apiserver` refuses to start while it is set. |
 | `CHUVAR_CUSTODY_PASSPHRASE_FILE` | `age` | A file holding the passphrase. Leave it unset to be asked at start. |
 | `CHUVAR_CUSTODY_1PASSWORD_REFERENCE` | `1password` | `op://vault/item/field`. The field holds 32 random bytes in base64. |
 | `CHUVAR_CUSTODY_ALLOW_UNSEALED` | all | `1` allows the two "No" rows above. Development only; `apiserver` warns on every start. |
@@ -326,67 +332,130 @@ refuses to start while it is set, so that it is never silently ignored.
 
 ### First start
 
+Run these from `backend/`, after `go run ./cmd/migrate`. `vault init` makes the
+keys, shows the recovery phrase once, and asks you to type it back.
+
 With a passphrase you type:
 
 ```sh
-cd backend && \
-CHUVAR_CUSTODY_BACKEND=age \
-CHUVAR_CUSTODY_FILE=~/.local/state/chuvar/master.age \
-CHUVAR_CUSTODY_CREATE=1 \
+export CHUVAR_CUSTODY_BACKEND=age CHUVAR_CUSTODY_FILE=~/.local/state/chuvar/master.age
+```
+
+```sh
+CHUVAR_CUSTODY_CREATE=1 go run ./cmd/vault init
+```
+
+```sh
 go run ./cmd/apiserver
 ```
 
-It asks for the new passphrase twice. Later starts drop
-`CHUVAR_CUSTODY_CREATE` and ask once.
-
-With 1Password, `apiserver` does not create the key. This puts a new one on the
+With 1Password, chuvar does not create the key. This puts a new one on the
 clipboard without showing it; paste it into a password field in the 1Password
-app. On Linux, use `wl-copy` or `xclip -selection clipboard` in place of
-`pbcopy`. Copy something else over it afterwards, and turn off clipboard history
-and clipboard sharing with other devices first: both keep a copy.
+app, set `CHUVAR_CUSTODY_BACKEND=1password` and
+`CHUVAR_CUSTODY_1PASSWORD_REFERENCE`, and run `vault init` without
+`CHUVAR_CUSTODY_CREATE`. On Linux, use `wl-copy` or `xclip -selection clipboard`
+in place of `pbcopy`. Copy something else over it afterwards, and turn off
+clipboard history and clipboard sharing with other devices first: both keep a
+copy.
 
 ```sh
 openssl rand -base64 32 | tr -d '\n' | pbcopy
 ```
 
-For development only, with the key in a plain file:
+For development only, with the key in a plain file and no recovery phrase:
 
 ```sh
-cd backend && \
-CHUVAR_CUSTODY_BACKEND=file \
-CHUVAR_CUSTODY_CREATE=1 \
-CHUVAR_CUSTODY_ALLOW_UNSEALED=1 \
-go run ./cmd/apiserver
+export CHUVAR_CUSTODY_BACKEND=file CHUVAR_CUSTODY_ALLOW_UNSEALED=1
 ```
 
-Whichever you choose, **keep a copy of the key outside this machine before
-enrolling anything**: the key file and its passphrase, or the 1Password item.
-Creation is opt-in so that a later start with a missing key fails loudly instead
-of quietly making a replacement that opens nothing.
+```sh
+CHUVAR_CUSTODY_CREATE=1 go run ./cmd/vault init -without-recovery-phrase
+```
 
-### If your master key is in a plaintext file today
+**Keep the phrase somewhere that survives losing this machine and your custody
+key.** Kept in the same 1Password account as the custody key, it is lost with it.
 
-Keep using it with `CHUVAR_CUSTODY_BACKEND=file` and
-`CHUVAR_CUSTODY_ALLOW_UNSEALED=1`. There is no supported way yet to replace it,
-and copying the same key into `age` or 1Password is not worth the risk: anyone
-who copied the plaintext file, or holds a backup of it, would still have the key.
-Replacing it with a new one is issue #88.
+### A database from before `vault init` existed
 
-### Rotating the master key
+`apiserver` will not start until you run `vault init` once, with
+`CHUVAR_CUSTODY_*` describing the key you already use and `CHUVAR_CUSTODY_CREATE`
+unset. For a plaintext key file that is `CHUVAR_CUSTODY_BACKEND=file` and
+`CHUVAR_CUSTODY_ALLOW_UNSEALED=1`. Enrolled devices keep working.
 
-**There is no operator command for this yet.** The envelope supports it — rotating
-rewraps the data key and re-encrypts nothing — and `store.RewrapDataKey`
-implements it, but no binary calls it. Rotation still needs to answer where the
-replacement key comes from and what happens if the process dies mid-rewrap.
-Until that exists, treat the master key as fixed for the life of the deployment.
+Take a database backup first. An older `apiserver` cannot open the database
+afterwards, and restoring that backup is the only way back.
 
-### If the master key is lost
+### Replacing the custody key
 
-Sealed secrets are unrecoverable — that is what sealing means. Nothing in the
-database can open them, and no procedure here can either. Recovery is the
-break-glass path below: clear every secret and re-enrol. Bearer tokens are
-unaffected (they are hashed, not sealed), so API access survives; only the
-second factor is lost.
+Do this to move from a plaintext file to `age` or 1Password, or whenever the key
+may have been seen. Something works at every step, so you can stop anywhere and
+run the same command again.
+
+1. Describe the new key with `CHUVAR_CUSTODY_NEW_BACKEND`,
+   `CHUVAR_CUSTODY_NEW_FILE` and the rest: the same settings as above, with `NEW_`
+   in the middle. Leave `CHUVAR_CUSTODY_*` on the current key. Then:
+
+   ```sh
+   CHUVAR_CUSTODY_NEW_CREATE=1 go run ./cmd/vault add-key
+   ```
+
+2. Move the new settings to `CHUVAR_CUSTODY_*`, restart `apiserver`, and check
+   that it starts.
+3. Run the `vault retire <id>` command that step 1 printed. It asks for the
+   recovery phrase, because retiring cannot be undone: it goes ahead only after
+   the new key and the phrase have each opened the vault. If the vault has no
+   phrase, `retire` refuses; make one first with `vault new-recovery-phrase`, or
+   put `-without-recovery-phrase` before the id.
+4. Make a new database backup. **Keep the old key, offline, until every backup
+   made before step 3 is gone**: those open only with the old key or with the
+   recovery phrase of that time. A backup made before the first `vault init` opens
+   only with the custody key of that time, never with a phrase.
+
+`vault status` lists every key and which are still active. Look for any you do not
+recognise: someone who once held a key could have added one of their own.
+`vault retire` refuses the key you are using, so a working key always remains.
+
+**This does not undo a theft.** Someone who has the old key *and* a copy of the
+database from before you retired it can still open that copy, and the data keys in
+it are the ones still in use, so they could open any later copy they get as well.
+There is no command to replace a data key yet (issue #166). If you think both were taken, stop
+them reaching the database (its password, its backups) and then re-enrol every
+device ("Recovery: every enrolled device is lost", below), so that the secrets
+they hold no longer approve anything. Someone who can write to the database as
+`chuvar_app` or its owner can also put a saved copy of a retired key's row back.
+
+### Replacing the recovery phrase
+
+```sh
+go run ./cmd/vault new-recovery-phrase
+```
+
+The earlier phrase stops working at the same moment, except on older backups. Keep
+it until those are gone. To check that you still have a working phrase, run
+`vault recover` with your current custody key configured: it answers "The recovery
+phrase works".
+
+### If the custody key is lost
+
+With the recovery phrase, point `CHUVAR_CUSTODY_*` at a new key and run:
+
+```sh
+CHUVAR_CUSTODY_CREATE=1 go run ./cmd/vault recover
+```
+
+It asks for the phrase, enrols the new key, and prints what to do next.
+
+Without the phrase, sealed secrets are unrecoverable — that is what sealing means.
+Nothing in the database can open them, and no procedure here can either. What
+remains is to start the vault again, in this order:
+
+1. Stop `apiserver`. A device enrolled while it still runs would be sealed under a
+   key that step 3 deletes.
+2. Do steps 1 and 2 of "Recovery: every enrolled device is lost", below, but do
+   not start `apiserver` yet.
+3. As the database owner, run `TRUNCATE kek_wrappings, data_keys;`.
+4. Run `vault init` with a new custody key.
+5. Start `apiserver`, and enrol a device at once.
 
 ### Migrating to sealed TOTP secrets
 
@@ -410,14 +479,14 @@ To proceed, re-enrolment must be a decision rather than a side effect:
 
 ### Keys in memory
 
-`apiserver` and `brokerd` switch off core files at boot and, on Linux, mark
+`apiserver`, `brokerd` and `vault` switch off core files at start and, on Linux, mark
 themselves non-dumpable, so another process of the same user cannot attach a
 debugger or read their memory and environment through `/proc`. To debug one of
 them on Linux you need root, or a build without that call. If either protection
 fails to apply, the process does not start.
 
-**On macOS there is no equivalent wired up.** `apiserver` logs a warning at boot
-and runs anyway: use macOS for development only.
+**On macOS there is no equivalent wired up.** `apiserver` and `vault` log a warning
+and run anyway: use macOS for development only.
 
 Each key has one copy in a locked page that does not reach swap. Other copies
 can: the ones Go makes while encrypting, the signer `brokerd` keeps for its whole

@@ -93,12 +93,10 @@ type Querier interface {
 	IncrementProposeWriteRateLimit(ctx context.Context, arg IncrementProposeWriteRateLimitParams) (int32, error)
 	InsertAgentToken(ctx context.Context, arg InsertAgentTokenParams) (InsertAgentTokenRow, error)
 	InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) error
-	// ON CONFLICT DO NOTHING rather than an upsert: two processes booting at once
-	// must not each mint a DEK and have the second overwrite the first, because
-	// anything the loser sealed in between would become unopenable. The conflicting
-	// caller gets no row back and re-reads the winner's key instead — see
-	// LoadOrCreateDataKey.
-	InsertDataKey(ctx context.Context, arg InsertDataKeyParams) (DataKey, error)
+	// No ON CONFLICT: the caller holds the lock on kek_wrappings (see
+	// Store.vaultTx), so a conflict means something bypassed it, and overwriting or
+	// ignoring the existing key would make whatever it sealed unopenable.
+	InsertDataKey(ctx context.Context, arg InsertDataKeyParams) error
 	InsertFact(ctx context.Context, arg InsertFactParams) (InsertFactRow, error)
 	InsertFactScope(ctx context.Context, arg InsertFactScopeParams) error
 	InsertGrant(ctx context.Context, arg InsertGrantParams) (Grant, error)
@@ -108,6 +106,7 @@ type Querier interface {
 	// grant.
 	InsertGrantRequest(ctx context.Context, arg InsertGrantRequestParams) (InsertGrantRequestRow, error)
 	InsertGrantScope(ctx context.Context, arg InsertGrantScopeParams) error
+	InsertKEKWrapping(ctx context.Context, arg InsertKEKWrappingParams) (KekWrapping, error)
 	InsertReviewerToken(ctx context.Context, arg InsertReviewerTokenParams) (InsertReviewerTokenRow, error)
 	// Returns only the columns the database generates. Everything else in the row
 	// is the caller's own input, so echoing it back is redundant — and it is not
@@ -118,6 +117,7 @@ type Querier interface {
 	InsertStagedDiff(ctx context.Context, arg InsertStagedDiffParams) (InsertStagedDiffRow, error)
 	InsertWebAuthnCredential(ctx context.Context, arg InsertWebAuthnCredentialParams) (WebauthnCredential, error)
 	ListAgentTokens(ctx context.Context) ([]ListAgentTokensRow, error)
+	ListDataKeys(ctx context.Context) ([]DataKey, error)
 	ListGrantRequests(ctx context.Context, status string) ([]GrantRequest, error)
 	// Explicit-bound variant of ListGrantRequests for the /api/events SSE poll
 	// loop, same rationale as staged_diffs.sql's ListStagedDiffsBounded. The REST
@@ -158,6 +158,7 @@ type Querier interface {
 	// Scopes use the same array_agg subquery as ListGrants above, for the same
 	// N+1 reason.
 	ListGrantsPage(ctx context.Context, arg ListGrantsPageParams) ([]ListGrantsPageRow, error)
+	ListKEKWrappings(ctx context.Context) ([]KekWrapping, error)
 	ListReviewerTokens(ctx context.Context) ([]ListReviewerTokensRow, error)
 	// Explicit-bound (not paginated) listing for the /api/events SSE poll loop
 	// (internal/api/events.go's streamEvents): that loop re-runs a status query
@@ -214,6 +215,8 @@ type Querier interface {
 	// today (both API and MCP hardcode kind='memory'), so this filter is a latch
 	// closed before the door exists, not a live fix.
 	RenewGrant(ctx context.Context, arg RenewGrantParams) (Grant, error)
+	// Clears the wrapped key and keeps the row.
+	RetireKEKWrapping(ctx context.Context, id string) (int64, error)
 	ReviewerHasActiveWebAuthnCredential(ctx context.Context, reviewerTokenID string) (bool, error)
 	// Per-reviewer, not the deployment-wide CountEverEnrolledReviewerTokens: this
 	// answers "does *this* token have a factor to demand", not "has anything ever
@@ -223,9 +226,8 @@ type Querier interface {
 	RevokeGrant(ctx context.Context, id string) (int64, error)
 	RevokeReviewerToken(ctx context.Context, id string) (int64, error)
 	RevokeWebAuthnCredential(ctx context.Context, arg RevokeWebAuthnCredentialParams) (int64, error)
-	// Master-key rotation: replaces the wrapping without touching anything sealed
-	// under the DEK itself. The DEK's plaintext bytes are unchanged by definition,
-	// so no data is re-encrypted.
+	// Replaces the wrapping without touching anything sealed under the data key.
+	// The data key itself is unchanged, so no data is re-encrypted.
 	RewrapDataKey(ctx context.Context, arg RewrapDataKeyParams) (int64, error)
 	// LEFT JOIN, not JOIN: source_staged_diff_id is NOT NULL and FK-enforced today,
 	// so this always matches, but a provenance projection shouldn't be able to drop

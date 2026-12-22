@@ -32,7 +32,7 @@ func New(pool *pgxpool.Pool) *Store {
 }
 
 // NewSealed returns a Store that can seal and open secret columns under the
-// given data-encryption key, which callers obtain from LoadOrCreateDataKey.
+// given data-encryption key, which callers obtain from UnlockDataKey.
 func NewSealed(pool *pgxpool.Pool, secrets *custody.Key) *Store {
 	s := New(pool)
 	s.secrets = secrets
