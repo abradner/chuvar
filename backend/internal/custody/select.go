@@ -1,7 +1,9 @@
 package custody
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 
@@ -54,6 +56,11 @@ import (
 // over a bare env var. A caller with no controlling terminal (a systemd
 // unit, a CI job) gets a clear boot-time error instead of an indefinite
 // hang — see promptPassphrase.
+//
+// When the boot is about to create the age file ("<prefix>_CREATE" is "1" and
+// no file exists), it asks twice and refuses if the answers differ. A typo at
+// that moment would otherwise surface at the next restart, with everything
+// sealed in between under a passphrase nobody knows.
 func BackendFromEnv(prefix, allowUnsealedVar, consequence, defaultFile string) (Backend, error) {
 	backendVar := prefix + "_BACKEND"
 	fileVar := prefix + "_FILE"
@@ -114,7 +121,10 @@ func buildBackend(kind, fileVar, createVar, agePassphraseFileVar, onePasswordRef
 			age.PassphrasePath = pp
 			return age, nil
 		}
-		passphrase, err := promptPassphrase(fmt.Sprintf("passphrase to unseal %s: ", path))
+		passphrase, err := agePassphrase(path, create)
+		if err != nil && !errors.Is(err, errNoTerminal) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("has no passphrase source — set %s to a co-located file (NOT "+
 				"sealed against a same-user reader) or run interactively so this can prompt: %w",
@@ -135,6 +145,35 @@ func buildBackend(kind, fileVar, createVar, agePassphraseFileVar, onePasswordRef
 	}
 }
 
+var (
+	errPassphraseMismatch = errors.New("the two passphrases do not match; nothing was created")
+	errNoTerminal         = errors.New("stdin is not an interactive terminal, so there is no one to prompt")
+)
+
+// prompt is promptPassphrase except in tests, which have no terminal.
+var prompt = promptPassphrase
+
+// agePassphrase asks for the passphrase of the age file at path: once to open
+// an existing file, twice when this boot is going to create it.
+func agePassphrase(path string, create bool) (string, error) {
+	_, statErr := os.Stat(path)
+	if !create || !errors.Is(statErr, fs.ErrNotExist) {
+		return prompt(fmt.Sprintf("passphrase to unseal %s: ", path))
+	}
+	first, err := prompt(fmt.Sprintf("new passphrase for %s: ", path))
+	if err != nil {
+		return "", err
+	}
+	second, err := prompt("the same passphrase again: ")
+	if err != nil {
+		return "", err
+	}
+	if first != second {
+		return "", errPassphraseMismatch
+	}
+	return first, nil
+}
+
 // promptPassphrase reads a passphrase from the controlling terminal without
 // echoing it — the human-present ceremony AgeBackend.Passphrase's doc
 // comment describes, and the one age-backend configuration that actually
@@ -142,12 +181,12 @@ func buildBackend(kind, fileVar, createVar, agePassphraseFileVar, onePasswordRef
 // It refuses outright, rather than blocking forever, when stdin isn't a
 // real terminal: a systemd unit or a CI job has no ceremony to perform and
 // should get a clear boot-time error instead of a hang.
-func promptPassphrase(prompt string) (string, error) {
+func promptPassphrase(text string) (string, error) {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return "", fmt.Errorf("stdin is not an interactive terminal, so there is no one to prompt")
+		return "", errNoTerminal
 	}
-	fmt.Fprint(os.Stderr, prompt)
+	fmt.Fprint(os.Stderr, text)
 	b, err := term.ReadPassword(fd)
 	fmt.Fprintln(os.Stderr)
 	if err != nil {

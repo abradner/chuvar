@@ -218,10 +218,11 @@ entirely. Never reintroduce a literal credential into a tracked file.
   ./cmd/apiserver` (REST API for the approval UI, separate process). `mcpserver`
   and `apiserver` both verify the schema and never migrate (§3.6) — on a fresh database run
   `go run ./cmd/migrate` first; nothing else will apply migrations for you. `apiserver`
-  needs a custody master key to seal reviewer TOTP secrets — on a first run pass
-  `CHUVAR_CUSTODY_CREATE=1` to mint one (see `docs/operations.md`, "The master
-  key"). It is opt-in so a later start with a missing key fails loudly instead of
-  minting a replacement that opens nothing. Tests: `go
+  needs a custody master key to seal reviewer TOTP secrets, and `CHUVAR_CUSTODY_BACKEND`
+  to say where it lives — for a first development run pass `CHUVAR_CUSTODY_BACKEND=file
+  CHUVAR_CUSTODY_ALLOW_UNSEALED=1 CHUVAR_CUSTODY_CREATE=1` (see `docs/operations.md`, "The
+  master key", for the sealed backends real use needs). Creation is opt-in so a later start
+  with a missing key fails loudly instead of minting a replacement that opens nothing. Tests: `go
   test -p 1 ./...` with `DATABASE_URL` set to run the full suite including
   integration tests, or without it to run only the DB-free ones (they skip
   cleanly). **The `-p 1` matters**: most tests are integration tests against the

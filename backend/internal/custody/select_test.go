@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -191,4 +192,74 @@ func TestBackendFromEnv_SealedOnePasswordBackendBootsWithoutEscapeHatch(t *testi
 
 	require.False(t, strings.Contains(buf.String(), "UNSEALED"),
 		"a sealed backend must not trigger the unsealed-backend warning")
+}
+
+// answerPrompts replaces the terminal with fixed answers and returns how many
+// were asked for.
+func answerPrompts(t *testing.T, answers ...string) *int {
+	t.Helper()
+	asked := 0
+	prev := prompt
+	t.Cleanup(func() { prompt = prev })
+	prompt = func(string) (string, error) {
+		require.Less(t, asked, len(answers), "asked more often than expected")
+		asked++
+		return answers[asked-1], nil
+	}
+	return &asked
+}
+
+// A mistyped passphrase must be caught while nothing is sealed under it yet.
+func TestBackendFromEnv_AgeAsksTwiceOnlyWhenCreating(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "new.age")
+	existing := filepath.Join(dir, "old.age")
+	require.NoError(t, os.WriteFile(existing, []byte("x"), 0o600))
+
+	tests := []struct {
+		name    string
+		path    string
+		create  string
+		answers []string
+		wantErr error
+	}{
+		{"open an existing file", existing, "", []string{"a"}, nil},
+		{"existing file with create left on", existing, "1", []string{"a"}, nil},
+		{"missing file without create", missing, "", []string{"a"}, nil},
+		{"create, answers match", missing, "1", []string{"a", "a"}, nil},
+		{"create, answers differ", missing, "1", []string{"a", "b"}, errPassphraseMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TESTPFX_ASK_BACKEND", "age")
+			t.Setenv("TESTPFX_ASK_FILE", tt.path)
+			t.Setenv("TESTPFX_ASK_CREATE", tt.create)
+			asked := answerPrompts(t, tt.answers...)
+			b, err := BackendFromEnv("TESTPFX_ASK", "TESTPFX_ASK_ALLOW_UNSEALED", "consequence", "")
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, len(tt.answers), *asked)
+			if tt.wantErr == nil {
+				require.True(t, b.Sealed())
+				require.Equal(t, "a", b.(*AgeBackend).Passphrase)
+			}
+		})
+	}
+}
+
+// Only a missing terminal is a reason to mention the passphrase file: for any
+// other failure that advice would steer the operator to the unsealed mode.
+func TestBackendFromEnv_AgePromptFailureIsNotMistakenForNoTerminal(t *testing.T) {
+	t.Setenv("TESTPFX_EMPTY_BACKEND", "age")
+	t.Setenv("TESTPFX_EMPTY_FILE", "/nonexistent/key.age")
+	prev := prompt
+	t.Cleanup(func() { prompt = prev })
+
+	prompt = func(string) (string, error) { return "", errors.New("empty passphrase") }
+	_, err := BackendFromEnv("TESTPFX_EMPTY", "X", "consequence", "")
+	require.ErrorContains(t, err, "empty passphrase")
+	require.NotContains(t, err.Error(), "PASSPHRASE_FILE")
+
+	prompt = func(string) (string, error) { return "", errNoTerminal }
+	_, err = BackendFromEnv("TESTPFX_EMPTY", "X", "consequence", "")
+	require.ErrorContains(t, err, "PASSPHRASE_FILE")
 }

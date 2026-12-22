@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -115,9 +116,8 @@ func run() error {
 //
 // Deliberately its own env vars, all under the CHUVAR_BROKER_SIGNING_KEY_
 // prefix (see custody.BackendFromEnv) — not shared with apiserver's
-// CHUVAR_CUSTODY_KEY_FILE / CHUVAR_CUSTODY_CREATE / CHUVAR_CUSTODY_CREATE,
-// same reasoning as apiserver's CORS_ALLOWED_ORIGIN comment: specific to
-// this binary. Sharing the vault master key file with the signing key
+// CHUVAR_CUSTODY_ prefix, same reasoning as apiserver's CORS_ALLOWED_ORIGIN
+// comment: specific to this binary. Sharing the vault master key file with the signing key
 // would also be a category error: they wrap different things (the master
 // key wraps a DEK for sealed *columns*; this key signs *commits*), and
 // "one mechanism, not two" (the 2026-08-01 decision this reuses) means one
@@ -136,12 +136,8 @@ func run() error {
 // co-located passphrase file) unless CHUVAR_BROKER_ALLOW_UNSEALED_KEY=1 is
 // set explicitly — the same door-wedged-open posture custody.FileBackend
 // itself documents, now opt-in rather than the only door that exists.
-//
-// apiserver's own master-key loading (openSealedStore, cmd/apiserver/
-// main.go) still hardcodes FileBackend — that is a separately tracked,
-// deliberately disclosed gap (issue #85 / ticket E7), not touched here.
-// It could adopt custody.BackendFromEnv("CHUVAR_CUSTODY", ...) the same
-// way, later, as its own two-way door; doing so is not part of this fix.
+// apiserver loads its master key through the same function, under its own
+// prefix.
 func loadSigningKey(ctx context.Context) (*keyring.SigningKey, error) {
 	defaultPath, err := defaultSigningKeyPath()
 	if err != nil {
@@ -163,9 +159,12 @@ func loadSigningKey(ctx context.Context) (*keyring.SigningKey, error) {
 	}
 
 	raw, err := backend.Unseal(ctx)
-	if err != nil {
+	if errors.Is(err, custody.ErrNoKeyFile) {
 		return nil, fmt.Errorf("brokerd: unsealing the signing key: %w "+
 			"(set CHUVAR_BROKER_SIGNING_KEY_CREATE=1 on a first run to mint one)", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("brokerd: unsealing the signing key: %w", err)
 	}
 	// Unseal returns the decoded seed in an ordinary Go heap slice; keyring.Load
 	// COPIES it into guarded (mlock'd, non-dumpable) memory but does not clear

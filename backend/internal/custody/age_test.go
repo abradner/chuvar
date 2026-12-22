@@ -99,7 +99,7 @@ func TestAgeBackendRefusesToCreateByDefault(t *testing.T) {
 	b := &AgeBackend{Path: path, Passphrase: "correct horse battery staple"}
 
 	_, err := b.Unseal(context.Background())
-	require.ErrorContains(t, err, "no age key file")
+	require.ErrorIs(t, err, ErrNoKeyFile)
 	require.NoFileExists(t, path, "a refusal left a key file behind")
 }
 

@@ -290,32 +290,87 @@ its own grant request.
 Only `apiserver` needs the master key. `mcpserver` — the process an agent host
 spawns — never receives it, which is the point.
 
-| Setting | Value |
-|---|---|
-| Default location | `$XDG_STATE_HOME/chuvar/master.key`, else `~/.local/state/chuvar/master.key` |
-| Override | `CHUVAR_CUSTODY_KEY_FILE` |
-| Mint on first run | `CHUVAR_CUSTODY_CREATE=1` |
-| Permissions | no group or other access (`0600` or `0400`); `apiserver` refuses to start otherwise |
+### Choosing where the key lives — required, no default
+
+`CHUVAR_CUSTODY_BACKEND` must be `file`, `age` or `1password`. Without it
+`apiserver` refuses to start.
+
+| Backend | Protects the key from someone who can read files as your user? | Can restart without you? |
+|---|---|---|
+| `1password` | **Yes**, as long as 1Password itself asks you before releasing it. | No |
+| `age`, passphrase typed at start | **Yes**, as far as the passphrase is hard to guess. Nothing checks its strength. | No |
+| `age` with `CHUVAR_CUSTODY_PASSPHRASE_FILE` | **No.** The same reader opens both files. | Yes |
+| `file` | **No.** The key is in the file, unencrypted. | Yes |
+
+All four protect against someone who has only the database or a backup of it.
+None protects against root, or against someone who can already read
+`apiserver`'s memory. Every agent runs as your user, so for real use choose one
+of the first two.
+
+Under a launcher with no terminal (systemd, launchd) nobody can type a
+passphrase, and `apiserver` refuses to start rather than wait. `1password` is
+meant for that case, with the desktop app running to show its approval prompt,
+but nobody has tried it under a launcher yet.
+
+| Setting | Applies to | Value |
+|---|---|---|
+| `CHUVAR_CUSTODY_BACKEND` | all | `file`, `age` or `1password`. Required. |
+| `CHUVAR_CUSTODY_FILE` | `file`, `age` | Path of the key file, with no group or other access (`0600` or `0400`). Required for `age`. For `file` it defaults to `$XDG_STATE_HOME/chuvar/master.key`, else `~/.local/state/chuvar/master.key`. |
+| `CHUVAR_CUSTODY_CREATE` | `file`, `age` | `1` makes a new key if the file does not exist. Use it once. |
+| `CHUVAR_CUSTODY_PASSPHRASE_FILE` | `age` | A file holding the passphrase. Leave it unset to be asked at start. |
+| `CHUVAR_CUSTODY_1PASSWORD_REFERENCE` | `1password` | `op://vault/item/field`. The field holds 32 random bytes in base64. |
+| `CHUVAR_CUSTODY_ALLOW_UNSEALED` | all | `1` allows the two "No" rows above. Development only; `apiserver` warns on every start. |
+
+`CHUVAR_CUSTODY_KEY_FILE` was the old name for the file path. `apiserver`
+refuses to start while it is set, so that it is never silently ignored.
 
 ### First start
 
+With a passphrase you type:
+
 ```sh
-cd backend && CHUVAR_CUSTODY_CREATE=1 go run ./cmd/apiserver
+cd backend && \
+CHUVAR_CUSTODY_BACKEND=age \
+CHUVAR_CUSTODY_FILE=~/.local/state/chuvar/master.age \
+CHUVAR_CUSTODY_CREATE=1 \
+go run ./cmd/apiserver
 ```
 
-Then **back the file up somewhere outside this machine**, before enrolling
-anything. Creation is opt-in precisely so that a later start with a missing key
-fails loudly instead of quietly minting a replacement that opens nothing.
+It asks for the new passphrase twice. Later starts drop
+`CHUVAR_CUSTODY_CREATE` and ask once.
 
-### ⚠️ Not sealed at rest yet
+With 1Password, `apiserver` does not create the key. This puts a new one on the
+clipboard without showing it; paste it into a password field in the 1Password
+app. On Linux, use `wl-copy` or `xclip -selection clipboard` in place of
+`pbcopy`. Copy something else over it afterwards, and turn off clipboard history
+and clipboard sharing with other devices first: both keep a copy.
 
-The key file is currently **plaintext**, and `apiserver` logs a
-`DOOR WEDGED OPEN` warning on every start saying so. Anything that can read the
-filesystem as the service user can read the key, so this protects against a
-stolen backup, a `pgdata` scrape, or a DB-credentialled process — **not** against
-a filesystem reader. Suitable for development and low-value PoC secrets only.
-Encrypting the key file under a passphrase is ticket E7; when that lands the
-warning goes away and this section changes.
+```sh
+openssl rand -base64 32 | tr -d '\n' | pbcopy
+```
+
+For development only, with the key in a plain file:
+
+```sh
+cd backend && \
+CHUVAR_CUSTODY_BACKEND=file \
+CHUVAR_CUSTODY_CREATE=1 \
+CHUVAR_CUSTODY_ALLOW_UNSEALED=1 \
+go run ./cmd/apiserver
+```
+
+Whichever you choose, **keep a copy of the key outside this machine before
+enrolling anything**: the key file and its passphrase, or the 1Password item.
+Creation is opt-in so that a later start with a missing key fails loudly instead
+of quietly making a replacement that opens nothing.
+
+### If your master key is in a plaintext file today
+
+Keep using it with `CHUVAR_CUSTODY_BACKEND=file` and
+`CHUVAR_CUSTODY_ALLOW_UNSEALED=1`. There is no supported way yet to replace it,
+and copying the same key into `age` or 1Password is not worth the risk: anyone
+who copied the plaintext file, or holds a backup of it, would still have the key.
+Replacing it with a new one is issue #88.
 
 ### Rotating the master key
 
@@ -409,7 +464,7 @@ closes.
 ### Per-backend configuration
 
 All variables are namespaced under `CHUVAR_BROKER_SIGNING_KEY_` — deliberately
-distinct from apiserver's `CHUVAR_CUSTODY_*` (see below).
+distinct from apiserver's `CHUVAR_CUSTODY_*` (see "The master key" above).
 
 | Setting | Applies to | Value |
 |---|---|---|
@@ -440,20 +495,10 @@ CHUVAR_BROKER_SIGNING_KEY_CREATE=1 \
 go run ./cmd/brokerd
 ```
 
-`brokerd` prompts for the passphrase on the controlling terminal once, with
-echo disabled (there is no second, confirmation prompt — a typo here means
-discovering it on the next restart, not at entry time). Back that passphrase
-up somewhere outside this machine, alongside the ciphertext file — losing
+`brokerd` prompts for the new passphrase on the controlling terminal, with echo
+disabled, twice so that a typo is caught here and not at the next restart. Later
+starts ask once. Back that passphrase up somewhere outside this machine, alongside the ciphertext file — losing
 either loses every signature this key could ever have produced.
-
-### apiserver's master key is a separate, still-open gap
-
-`apiserver`'s own master-key loading (`openSealedStore`,
-`cmd/apiserver/main.go`) still hardcodes the plaintext `file` backend
-unconditionally — this section, and `BackendFromEnv`, do not change that.
-It is issue #85 / ticket E7, tracked and disclosed separately (see "The
-master key" above); `apiserver` could adopt `BackendFromEnv("CHUVAR_CUSTODY",
-...)` the same way later, as its own two-way door.
 
 ### Duplicate capability token hashes
 

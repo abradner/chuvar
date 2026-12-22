@@ -232,7 +232,7 @@ func TestFileBackendRefusesToCreateByDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "master.key")
 
 	_, err := (&FileBackend{Path: path}).Unseal(context.Background())
-	require.ErrorContains(t, err, "no key file")
+	require.ErrorIs(t, err, ErrNoKeyFile)
 	require.NoFileExists(t, path, "a refusal left a key file behind")
 }
 
@@ -314,13 +314,11 @@ func TestEphemeralIsStableWithinAnInstance(t *testing.T) {
 	require.NotEqual(t, first, otherKey, "separate Ephemeral instances share a key")
 }
 
-// Both shipped backends are honest about being unsealed. When a backend that
-// genuinely seals at rest lands (E7), it reports true and this test grows a
-// case rather than being edited to fit.
-func TestShippedBackendsReportUnsealed(t *testing.T) {
+// The two backends that do not protect the key at rest must say so.
+func TestUnsealedBackendsReportUnsealed(t *testing.T) {
 	for _, b := range []Backend{&FileBackend{}, &Ephemeral{}} {
 		t.Run(b.Name(), func(t *testing.T) {
-			require.False(t, b.Sealed(), "backend claims to seal at rest; none does yet (see package doc)")
+			require.False(t, b.Sealed(), "this backend does not protect the key at rest")
 		})
 	}
 }

@@ -137,8 +137,9 @@ grant permits, and the in-memory ranker is handed only those.
   reach back into the rest.
 
 **Status:** standing; supersedes the 2026-08-01 entry's timing and its "no
-plaintext debt" assumption, not its commitment. Shipped so far: the design
-only. Tracked in issue #85.
+plaintext debt" assumption, not its commitment. Shipped so far: the design,
+binding values to their place (not yet used by any column), keys in locked
+memory, and a choice of custody backend for `apiserver`. Tracked in issue #85.
 
 ---
 

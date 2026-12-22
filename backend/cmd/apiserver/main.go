@@ -254,21 +254,24 @@ func newWebAuthn(allowedOrigin string) (*webauthn.WebAuthn, error) {
 // point of sealing the column: a process holding DATABASE_URL and nothing else
 // reads ciphertext (2026-08-01 trust-boundary decision, Notion).
 //
-// CHUVAR_CUSTODY_KEY_FILE overrides the key's location; CHUVAR_CUSTODY_CREATE=1
-// permits minting one when none exists. Creation is opt-in because a fresh key
-// silently replaces the old one and orphans every secret sealed under it —
-// an operator restoring a backup should hit an error, not a working server with
-// unopenable enrollments.
+// CHUVAR_CUSTODY_CREATE=1 permits minting a key when none exists. Creation is
+// opt-in because a fresh key silently replaces the old one and orphans every
+// secret sealed under it — an operator restoring a backup should hit an error,
+// not a working server with unopenable enrollments.
 func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, error) {
-	backend := &custody.FileBackend{
-		Path:        os.Getenv("CHUVAR_CUSTODY_KEY_FILE"),
-		AllowCreate: os.Getenv("CHUVAR_CUSTODY_CREATE") == "1",
+	backend, err := masterKeyBackend()
+	if err != nil {
+		return nil, err
 	}
 
 	raw, err := backend.Unseal(ctx)
+	if errors.Is(err, custody.ErrNoKeyFile) {
+		return nil, fmt.Errorf("apiserver: unsealing the master key: %w (on a first run, set "+
+			"CHUVAR_CUSTODY_CREATE=1 to make one; otherwise restore the missing file, because a new key "+
+			"opens nothing sealed so far)", err)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("apiserver: unsealing the master key: %w "+
-			"(set CHUVAR_CUSTODY_CREATE=1 on a first run to mint one)", err)
+		return nil, fmt.Errorf("apiserver: unsealing the master key: %w", err)
 	}
 	master, err := custody.NewKey(raw)
 	if err != nil {
@@ -284,6 +287,33 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 
 	slog.Info("apiserver: secrets sealed at rest", "custody_backend", backend.Name(), "sealed_at_rest", backend.Sealed())
 	return store.NewSealed(pool, dek), nil
+}
+
+// masterKeyBackend picks where the master key comes from. Its variables all start
+// CHUVAR_CUSTODY_, separate from brokerd's, because the two keys protect
+// different things (see cmd/brokerd's loadSigningKey).
+func masterKeyBackend() (custody.Backend, error) {
+	// The old name, from when a plaintext file was the only choice. Ignoring it
+	// would leave an operator's setting silently without effect, and with
+	// CHUVAR_CUSTODY_CREATE=1 mint a second key in the default place.
+	if os.Getenv("CHUVAR_CUSTODY_KEY_FILE") != "" {
+		return nil, errors.New("apiserver: CHUVAR_CUSTODY_KEY_FILE is no longer read; set CHUVAR_CUSTODY_BACKEND " +
+			"and CHUVAR_CUSTODY_FILE instead (docs/operations.md, \"The master key\")")
+	}
+	// No default path is passed: the file backend has its own, and the age
+	// backend must not inherit it, because that is where a plaintext key lives.
+	backend, err := custody.BackendFromEnv(
+		"CHUVAR_CUSTODY",
+		"CHUVAR_CUSTODY_ALLOW_UNSEALED",
+		"any process running as this user, every agent included, could read the master key and, with a copy "+
+			"of the database, open everything sealed under it, starting with the second-factor secrets that "+
+			"approve grants",
+		"",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("apiserver: choosing where the master key comes from: %w", err)
+	}
+	return backend, nil
 }
 
 // bootstrapReviewerToken ensures there is always at least one way in. Reviewer
