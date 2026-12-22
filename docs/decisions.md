@@ -43,8 +43,10 @@ the implementing changes land, fact content is stored readable, and the
 mechanism open. Checking that entry against the schema corrected two of its
 assumptions:
 
-- *"No plaintext debt is ever created"* holds only for vectors from a real
-  embedding model. `facts.content`, `facts.summary`, the generated
+- *"No plaintext debt is ever created"* was already false when it was written.
+  It considered only vectors from a real embedding model, and none has been
+  stored. But `facts.content`, `facts.summary`, the stand-in vectors in
+  `facts.embedding` (next point), the generated
   `content_tsv` column with its index, `staged_diffs.content` and
   `grant_requests.justification` are readable columns today, so sealing needs
   a backfill, then a later and irreversible removal of the readable columns
