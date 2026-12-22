@@ -609,6 +609,13 @@ design is sequenced after the zero-ambient floor and **before the real embedder 
 the retrieval engine is built in the right place the first time. It gates the embedder, not
 the broker.
 
+*Update 2026-12-22:* the mechanism is settled in `docs/decisions.md` (2026-12-22), which also
+answers the audit-row question above (they carry no fact content) and corrects the timing note:
+fact text, summaries and staged diffs are readable columns today, and the stub's vectors are
+derived from the content, so sealing has a backfill to do. It also supersedes two points of the
+2026-08-01 entries: no master password wraps a key in the database, and the vault no longer waits
+for the rest of the zero-ambient floor.
+
 ### 2026-08-09 — Architecture confirmed: shared consent plane, separate execution plane
 
 The draft above is now decided, not draft (issue #80). Grounds checked against the real

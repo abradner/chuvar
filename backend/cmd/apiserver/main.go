@@ -90,11 +90,10 @@ func run() error {
 	emb := embed.Stub{}
 
 	// bouncer.New's classify -> embed -> dedupe -> stage pipeline backs
-	// POST /api/agent/proposals (internal/api/agent_routes.go) exactly as it
-	// backs the propose_write MCP tool in cmd/mcpserver/main.go — constructed
-	// identically (same stub Embedder, same PassthroughClassifier, same
-	// config-driven rate limit) so the two callers can never silently
-	// diverge in how a proposal gets classified, embedded, or rate-limited.
+	// POST /api/agent/proposals (internal/api/agent_routes.go). No other
+	// binary constructs one: cmd/mcpserver's propose_write tool is an HTTP
+	// client of that route, so there is one classify, embed and rate-limit
+	// path for proposals, not two to keep in step.
 	b := bouncer.New(st, emb, bouncer.PassthroughClassifier{})
 	b.RateLimit = cfg.ProposeWriteRateLimit
 	b.RateLimitWindow = cfg.ProposeWriteRateLimitWindow

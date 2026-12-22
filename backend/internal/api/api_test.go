@@ -74,8 +74,8 @@ func testWebAuthn(t *testing.T) *webauthn.WebAuthn {
 
 // testBouncer builds the *bouncer.Bouncer every testServer variant needs to
 // satisfy api.New's now-required Bouncer field (agent_routes.go's
-// POST /api/agent/proposals) — same construction cmd/apiserver/main.go and
-// cmd/mcpserver/main.go both use (bouncer.New + PassthroughClassifier), a
+// POST /api/agent/proposals) — same construction cmd/apiserver/main.go
+// uses (bouncer.New + PassthroughClassifier), a
 // fixed embedder regardless of what the API's own Embedder is under test:
 // most tests here never exercise the agent proposals path, so all that
 // matters is that Bouncer is non-nil and functional for the few that do.

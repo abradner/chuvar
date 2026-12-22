@@ -27,6 +27,115 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — Sealed vault: how the 2026-08-01 commitment is built
+
+**Fact content, summaries, embeddings, staged diffs and grant-request
+justifications are sealed in Go under one vault data key. A root key wraps the
+data keys; any single enrolled factor unwraps the root key; `apiserver` unlocks
+at boot with a human present. Search moves into `apiserver`'s memory and ranks
+only the facts a grant already permits.**
+
+This entry settles the design. **None of it is enforced by this entry**: until
+the implementing changes land, fact content is stored readable, and the
+"Status" line below says which parts have shipped.
+
+**Context.** The 2026-08-01 entry committed to ciphertext at rest and left the
+mechanism open. Checking that entry against the schema corrected two of its
+assumptions:
+
+- *"No plaintext debt is ever created"* holds only for vectors from a real
+  embedding model. `facts.content`, `facts.summary`, the generated
+  `content_tsv` column with its index, `staged_diffs.content` and
+  `grant_requests.justification` are readable columns today, so sealing needs
+  a backfill, then a later and irreversible removal of the readable columns
+  that also rewrites the tables: dropping a column in Postgres leaves its old
+  bytes on disk.
+- *The stand-in vectors are not harmless.* `embed.Stub` derives a vector from
+  an unkeyed hash of the content, so anyone holding the vector can confirm a
+  guess at the text. Vectors are sealed along with the text from the start,
+  whichever embedder produced them.
+
+It also answered one question the 2026-08-01 design left open: audit rows do
+not carry fact content. Reads record fact ids and depths, commits record ids
+and scopes; the remaining detail fields hold signing-policy, commit-signing
+and credential metadata.
+
+**What was decided.**
+
+1. *Any one factor unlocks.* The everyday factor is the custody key
+   (`internal/custody`); a generated recovery phrase is for break-glass only.
+   A custody backend that is not sealed (`Sealed() == false`, such as the
+   plaintext key file) is refused unless the operator overrides it for
+   development, and an overridden deployment is not human-gated.
+2. *Wrapped keys live in the database*, beside what they protect; the material
+   that unwraps them never does. No human-chosen passphrase wraps a key there,
+   because a stolen copy of the database would then be open to offline
+   guessing. This replaces the "master password" factor named in the
+   2026-08-01 trust-boundary entry; a passphrase may still protect the custody
+   key's own file, which is not in the database.
+3. *Unlock is a terminal prompt or 1Password.* There is no network unlock.
+4. *`apiserver` seals existing rows at boot*, since it is the process that
+   holds the key. `brokerd` never holds the vault key.
+5. *Each sealed value is bound to its table, column and row*, so a ciphertext
+   copied onto another row fails to open instead of disclosing one fact under
+   another fact's scopes. It does not stop someone who can write to the
+   database from editing the readable scopes or grants themselves; database
+   roles limit that, and tripwires (issue #84) are meant to detect it.
+6. *Plaintext is padded to 64-byte steps*, so a stored length gives a range
+   rather than an exact size.
+7. *Lexical ranking becomes BM25 with an English stemmer in Go*, replacing
+   `tsvector`, checked against the SQL ranking on a fixed set of queries.
+8. *One data key for the whole vault*, separate from the one for reviewer
+   secrets.
+9. *Retiring a wrapping keeps its row and clears its wrapped bytes.* The
+   history survives, and the retired factor no longer opens the live database.
+   It still opens any older copy of that wrapping (a backup, the write-ahead
+   log, a page not yet reused), and through it the same data key. Retiring is
+   housekeeping, not an answer to a stolen factor: that needs a new root key,
+   a new data key and the data sealed again, and even then the older copies
+   stay readable to whoever holds both.
+10. *The vault does not wait for a custody-held database password.* The
+    2026-08-01 sequencing placed it after that work. Sealing is what reduces
+    the value of that password, so waiting has the order backwards.
+
+Scope filtering stays in SQL and stays first: the database returns the ids a
+grant permits, and the in-memory ranker is handed only those.
+
+**Rejected alternatives.**
+- *Encrypting in the database (pgcrypto)*: keys would pass through SQL, logs
+  and `pg_stat_activity` (AGENTS.md §3.5).
+- *A keyed hash of the content in a column, for duplicate checks*: it would
+  tell a reader of the database which rows hold equal content. Duplicate
+  checks run in memory instead.
+- *Requiring two factors to unlock*: losing either one loses the vault. For a
+  single operator that is a likelier disaster than theft of one factor.
+- *A separate vault process*: a second service to supervise, holding the same
+  key and serving the same caller.
+
+**Accepted costs.**
+- A restart needs a human.
+- Losing every factor loses the vault. The recovery phrase is the mitigation,
+  and it works only if it is kept somewhere else.
+- While unlocked, the key and the decrypted facts are in `apiserver`'s memory.
+  Keys go into locked, guarded pages where the libraries allow it. The
+  decrypted working set does not: at the scale planned for (about 154MB of
+  vectors at 100k facts) it exceeds a typical locked-memory limit, so it can
+  reach swap. No claim is made otherwise; encrypted swap is recommended.
+- Someone reading the database still sees scopes, grants, subjects and labels,
+  the audit log (including who read which fact id and when), timestamps, row
+  counts, which fact replaced which, duplicate verdicts and the padded length
+  of each value.
+- Readable content outlives the readable columns wherever Postgres already
+  wrote it: backups, write-ahead logs, dead row versions and freed disk
+  blocks. Rewriting the tables clears the live files only. Sealing does not
+  reach back into the rest.
+
+**Status:** standing; supersedes the 2026-08-01 entry's timing and its "no
+plaintext debt" assumption, not its commitment. Shipped so far: the design
+only. Tracked in issue #85.
+
+---
+
 ## 2026-08-13 — mcpserver's residual database credential is closed: an agent-class HTTP token replaces `DATABASE_URL`
 
 **`mcpserver` — the process an agent host spawns, the least-trusted binary in the launch
@@ -388,7 +497,9 @@ version of this migration (redacting an existing plaintext corpus) is
 avoided by timing, not solved.
 
 **Status:** standing; design commitment made, implementation (ticket-tracked)
-in progress as of this log's migration date.
+in progress as of this log's migration date. *Update 2026-12-22:* the
+mechanism is settled, and two assumptions above are corrected; see the
+2026-12-22 entry.
 
 ---
 
