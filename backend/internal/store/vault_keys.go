@@ -223,21 +223,41 @@ func (s *Store) ListKeyWrappings(ctx context.Context) ([]KeyWrapping, error) {
 	return out, nil
 }
 
-// HasDataKeys reports whether anything may already be sealed in this database.
+// HasDataKeys reports whether anything may already be sealed in this database. It
+// is an error if something is and the key that sealed it is gone.
 func (s *Store) HasDataKeys(ctx context.Context) (bool, error) {
 	rows, err := s.q.ListDataKeys(ctx)
 	if err != nil {
 		return false, fmt.Errorf("store: list data keys: %w", err)
 	}
-	return len(rows) > 0, nil
+	if len(rows) == 0 {
+		return false, refuseLostSecrets(ctx, s.q)
+	}
+	return true, nil
+}
+
+// refuseLostSecrets is for a vault without the data key for TOTP secrets. If there
+// are any, the key existed and was lost, and a new one would hide that until
+// someone's code is refused.
+func refuseLostSecrets(ctx context.Context, q *sqlcgen.Queries) error {
+	lost, err := q.AnySealedSecret(ctx)
+	if err != nil {
+		return fmt.Errorf("store: look for sealed secrets: %w", err)
+	}
+	if lost {
+		return fmt.Errorf("%w: %q, and devices are enrolled whose secrets need it. Restore data_keys from a "+
+			"backup, or follow \"Recovery: every enrolled device is lost\" in docs/operations.md", ErrDataKeyMissing, DataKeyPurposeSecrets)
+	}
+	return nil
 }
 
 // InitVault creates the root key and enrols the first factors. recovery may be
 // nil, which leaves the custody key as the only way in.
 //
 // A database from before kek_wrappings existed has data keys sealed directly
-// under the custody key. Those are moved under the root key in the same
-// transaction, so an interruption leaves the vault either untouched or finished.
+// under the custody key, and TOTP secrets not yet bound to their rows. Both are
+// brought up to date in the same transaction, so an interruption leaves the vault
+// either untouched or finished.
 func (s *Store) InitVault(ctx context.Context, custodyKey *custody.Key, label string, recovery *custody.Key) error {
 	if custodyKey == nil {
 		return errors.New("store: init vault: no custody key supplied")
@@ -280,7 +300,18 @@ func (s *Store) InitVault(ctx context.Context, custodyKey *custody.Key, label st
 			if moved[purpose] {
 				continue
 			}
+			if purpose == DataKeyPurposeSecrets {
+				if err := refuseLostSecrets(ctx, q); err != nil {
+					return err
+				}
+			}
 			if err := createDataKey(ctx, q, root, purpose); err != nil {
+				return err
+			}
+		}
+
+		if moved[DataKeyPurposeSecrets] {
+			if err := bindTOTPSecrets(ctx, q, root); err != nil {
 				return err
 			}
 		}
@@ -323,6 +354,45 @@ func moveDataKey(ctx context.Context, q *sqlcgen.Queries, dk sqlcgen.DataKey, cu
 	}
 	if n != 1 {
 		return fmt.Errorf("store: rewrap data key %q: it disappeared midway", dk.Purpose)
+	}
+	return nil
+}
+
+// bindTOTPSecrets seals each existing TOTP secret again, for its own row. It runs
+// once per vault and nothing accepts an unbound secret afterwards. It cannot tell
+// whether a secret was already on the wrong row before that.
+func bindTOTPSecrets(ctx context.Context, q *sqlcgen.Queries, root *custody.Key) error {
+	dk, err := q.GetDataKey(ctx, DataKeyPurposeSecrets)
+	if err != nil {
+		return fmt.Errorf("store: get data key %q: %w", DataKeyPurposeSecrets, err)
+	}
+	key, err := root.UnwrapAAD(dk.WrappedKey, dataKeyBinding(dk.Purpose))
+	if err != nil {
+		return fmt.Errorf("store: open data key %q: %w", dk.Purpose, err)
+	}
+	defer key.Destroy()
+	rows, err := q.ListReviewerTOTPSecrets(ctx)
+	if err != nil {
+		return fmt.Errorf("store: list totp secrets: %w", err)
+	}
+	for _, row := range rows {
+		secret, err := key.Open(row.TotpSecretEnc)
+		if err != nil {
+			return fmt.Errorf("store: the totp secret of device %q (%s) does not open, so nothing was changed. "+
+				"If that device no longer matters, set its totp_secret_enc to NULL and run this again: %w", row.Label, row.ID, err)
+		}
+		bound, err := key.SealAAD(secret, totpBinding(row.ID))
+		clear(secret)
+		if err != nil {
+			return fmt.Errorf("store: seal totp secret of device %s: %w", row.ID, err)
+		}
+		n, err := q.ReplaceReviewerTOTPSecret(ctx, sqlcgen.ReplaceReviewerTOTPSecretParams{ID: row.ID, TotpSecretEnc: bound})
+		if err != nil {
+			return fmt.Errorf("store: store totp secret of device %s: %w", row.ID, err)
+		}
+		if n != 1 {
+			return fmt.Errorf("store: store totp secret of device %s: it disappeared midway", row.ID)
+		}
 	}
 	return nil
 }

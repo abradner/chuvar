@@ -14,3 +14,6 @@ INSERT INTO data_keys (purpose, wrapped_key) VALUES ($1, $2);
 -- Replaces the wrapping without touching anything sealed under the data key.
 -- The data key itself is unchanged, so no data is re-encrypted.
 UPDATE data_keys SET wrapped_key = $2, rotated_at = now() WHERE purpose = $1;
+
+-- name: AnySealedSecret :one
+SELECT EXISTS (SELECT 1 FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL);

@@ -614,3 +614,41 @@ func TestAppRoleCannotDeleteVaultKeys(t *testing.T) {
 	_, err = tx.Exec(ctx, `LOCK TABLE kek_wrappings IN SHARE ROW EXCLUSIVE MODE`)
 	require.NoError(t, err, "the app role cannot lock the vault keys, so no vault command could change them")
 }
+
+// Clearing the enrolment latch, or every device, is for an operator with the
+// owner's credential. The service only adds devices, records their use and
+// revokes them.
+func TestAppRoleCannotUndoDeviceEnrolment(t *testing.T) {
+	admin := adminPool(t)
+	app := connectAs(t, admin, "chuvar_app")
+	ctx := context.Background()
+
+	for _, stmt := range []string{
+		`DELETE FROM enrollment_latch`,
+		`UPDATE enrollment_latch SET latched_at = now()`,
+		`TRUNCATE enrollment_latch`,
+		`DELETE FROM reviewer_tokens`,
+		`TRUNCATE reviewer_tokens CASCADE`,
+		`UPDATE reviewer_tokens SET token_hash = '\x00'`,
+		`UPDATE reviewer_tokens SET label = 'someone-else'`,
+		`DELETE FROM webauthn_credentials`,
+		`TRUNCATE webauthn_credentials`,
+		`UPDATE webauthn_credentials SET public_key = '\x00'`,
+		`UPDATE webauthn_credentials SET reviewer_token_id = gen_random_uuid()`,
+	} {
+		_, err := app.Exec(ctx, stmt)
+		require.ErrorContains(t, err, "permission denied", "%s", stmt)
+	}
+}
+
+// Rolling the migration back has to return the rights an older apiserver uses.
+func TestReviewerDevicePrivilegesDownMigration_RestoresTheRights(t *testing.T) {
+	pool, _ := atKEKWrappings(t) // the version just before it
+	for _, table := range []string{"enrollment_latch", "reviewer_tokens", "webauthn_credentials"} {
+		for _, right := range []string{"UPDATE", "DELETE"} {
+			var has bool
+			require.NoError(t, pool.QueryRow(context.Background(), `SELECT has_table_privilege('chuvar_app', $1, $2)`, table, right).Scan(&has))
+			require.True(t, has, "%s on %s", right, table)
+		}
+	}
+}

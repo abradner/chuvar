@@ -12,6 +12,7 @@ import (
 )
 
 type Querier interface {
+	AnySealedSecret(ctx context.Context) (bool, error)
 	ApproveGrantRequest(ctx context.Context, arg ApproveGrantRequestParams) (int64, error)
 	// DELETE ... RETURNING makes single-use atomic: two concurrent finish calls
 	// for the same reviewer/purpose can never both see a row, since only one
@@ -107,6 +108,8 @@ type Querier interface {
 	InsertGrantRequest(ctx context.Context, arg InsertGrantRequestParams) (InsertGrantRequestRow, error)
 	InsertGrantScope(ctx context.Context, arg InsertGrantScopeParams) error
 	InsertKEKWrapping(ctx context.Context, arg InsertKEKWrappingParams) (KekWrapping, error)
+	// The caller supplies the id: the TOTP secret is sealed for this row, so the id
+	// has to exist first.
 	InsertReviewerToken(ctx context.Context, arg InsertReviewerTokenParams) (InsertReviewerTokenRow, error)
 	// Returns only the columns the database generates. Everything else in the row
 	// is the caller's own input, so echoing it back is redundant — and it is not
@@ -159,6 +162,7 @@ type Querier interface {
 	// N+1 reason.
 	ListGrantsPage(ctx context.Context, arg ListGrantsPageParams) ([]ListGrantsPageRow, error)
 	ListKEKWrappings(ctx context.Context) ([]KekWrapping, error)
+	ListReviewerTOTPSecrets(ctx context.Context) ([]ListReviewerTOTPSecretsRow, error)
 	ListReviewerTokens(ctx context.Context) ([]ListReviewerTokensRow, error)
 	// Explicit-bound (not paginated) listing for the /api/events SSE poll loop
 	// (internal/api/events.go's streamEvents): that loop re-runs a status query
@@ -215,6 +219,8 @@ type Querier interface {
 	// today (both API and MCP hardcode kind='memory'), so this filter is a latch
 	// closed before the door exists, not a live fix.
 	RenewGrant(ctx context.Context, arg RenewGrantParams) (Grant, error)
+	// Only for sealing the same secret again (Store.InitVault).
+	ReplaceReviewerTOTPSecret(ctx context.Context, arg ReplaceReviewerTOTPSecretParams) (int64, error)
 	// Clears the wrapped key and keeps the row.
 	RetireKEKWrapping(ctx context.Context, id string) (int64, error)
 	ReviewerHasActiveWebAuthnCredential(ctx context.Context, reviewerTokenID string) (bool, error)

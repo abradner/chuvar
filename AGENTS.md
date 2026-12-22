@@ -193,8 +193,10 @@ to `reviewer_tokens`/`data_keys`. See
 `docs/operations.md`'s role table for the provisioning step.
 
 No service role can change or delete an `audit_log` row; `chuvar_app` can read them and add
-more. A table that must also be append-only needs its own `REVOKE`, because the default below
-gives `chuvar_app` everything.
+more. Nor can `chuvar_app` clear `enrollment_latch` or delete reviewer devices, and it can update
+only the columns its queries use on `reviewer_tokens` and `webauthn_credentials`: a new `UPDATE`
+there needs a `GRANT` in the same change. A table that needs limits like these needs its own
+`REVOKE`, because the default below gives `chuvar_app` everything.
 
 New tables are granted to `chuvar_app` automatically (`ALTER DEFAULT PRIVILEGES`) and to
 `chuvar_agent`/`chuvar_broker` **never** — widening either role's view is always a

@@ -3,20 +3,22 @@ package store
 import (
 	"context"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // clearAllFactors runs the documented break-glass recovery's factor-clearing
-// step (docs/operations.md) directly against the pool: null every TOTP secret
-// and delete every passkey. This is the exact mutation whose whole point is to
+// step (docs/operations.md) as the owner, the only role allowed to delete
+// passkeys: null every TOTP secret and delete every passkey. This is the exact mutation whose whole point is to
 // drop the ever-enrolled counts to zero — the latch's job is to keep
 // createToken's gate closed anyway.
-func clearAllFactors(t *testing.T, s *Store) {
+func clearAllFactors(t *testing.T, owner *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := s.pool.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = NULL`); err != nil {
+	if _, err := owner.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = NULL`); err != nil {
 		t.Fatalf("clearing totp secrets: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `DELETE FROM webauthn_credentials`); err != nil {
+	if _, err := owner.Exec(ctx, `DELETE FROM webauthn_credentials`); err != nil {
 		t.Fatalf("deleting webauthn credentials: %v", err)
 	}
 }
@@ -39,7 +41,7 @@ func mustLatchSet(t *testing.T, s *Store, want bool, when string) {
 // token cannot self-enroll during the re-bootstrap window. This is the
 // append-only property principle 12 requires of the enrollment gate.
 func TestEnrollmentLatch_SurvivesFactorReset(t *testing.T) {
-	s, _ := testStore(t)
+	s, owner := testStore(t)
 	ctx := context.Background()
 
 	// Fresh deployment: nothing enrolled, latch unset.
@@ -60,7 +62,7 @@ func TestEnrollmentLatch_SurvivesFactorReset(t *testing.T) {
 
 	// Break-glass recovery: clear every factor row. Both ever-enrolled counts
 	// return to zero...
-	clearAllFactors(t, s)
+	clearAllFactors(t, owner)
 	totpCount, err := s.CountEverEnrolledReviewerTokens(ctx)
 	if err != nil {
 		t.Fatalf("CountEverEnrolledReviewerTokens() error = %v", err)
@@ -83,7 +85,7 @@ func TestEnrollmentLatch_SurvivesFactorReset(t *testing.T) {
 // the deployment on its own, independent of TOTP: a credential enrolled against
 // an otherwise-factorless token still trips the durable latch.
 func TestEnrollmentLatch_SetByPasskeyEnrollment(t *testing.T) {
-	s, _ := testStore(t)
+	s, owner := testStore(t)
 	ctx := context.Background()
 
 	// A factorless token to bind the credential to — this alone does not latch.
@@ -97,6 +99,6 @@ func TestEnrollmentLatch_SetByPasskeyEnrollment(t *testing.T) {
 	mustLatchSet(t, s, true, "after enrolling a passkey")
 
 	// The passkey rows are deleted by recovery; the latch survives that too.
-	clearAllFactors(t, s)
+	clearAllFactors(t, owner)
 	mustLatchSet(t, s, true, "after deleting every passkey")
 }

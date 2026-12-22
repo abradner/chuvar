@@ -100,7 +100,7 @@ func testStore(t *testing.T) (*store.Store, *pgxpool.Pool) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	clearKeys := func() {
-		_, err := pool.Exec(ctx, `TRUNCATE kek_wrappings, data_keys`)
+		_, err := pool.Exec(ctx, `TRUNCATE kek_wrappings, data_keys, reviewer_tokens CASCADE`)
 		require.NoError(t, err)
 	}
 	clearKeys()
@@ -235,6 +235,20 @@ func TestInit_WillNotMakeAKeyForExistingData(t *testing.T) {
 	require.ErrorIs(t, err, custody.ErrNoKeyFile)
 	require.NotContains(t, err.Error(), "CREATE", "suggested making a key that would open nothing")
 	require.NotContains(t, err.Error(), "vault recover", "no phrase can exist yet")
+}
+
+// The key that sealed the devices' secrets is gone. Making a custody key first
+// would leave it where the right one belongs once data_keys is restored.
+func TestInit_WillNotMakeAKeyWhenTheDataKeyIsLost(t *testing.T) {
+	st, pool := testStore(t)
+	_, err := pool.Exec(context.Background(), `INSERT INTO reviewer_tokens (label, token_hash, totp_secret_enc) VALUES ('a', 'x', '\x00')`)
+	require.NoError(t, err)
+	s := newSession(t, st)
+	path := s.useKey(custody.MasterKeyPrefix, "master.key", true)
+	out, err := s.run("init")
+	require.ErrorIs(t, err, store.ErrDataKeyMissing)
+	require.NotRegexp(t, phrasePattern, out)
+	require.NoFileExists(t, path)
 }
 
 func TestAddKey_RefusesTheKeyInUse(t *testing.T) {

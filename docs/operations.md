@@ -23,7 +23,7 @@ Four roles, so no service holds authority it does not use:
 | Role | Used by | Can | Cannot |
 |---|---|---|---|
 | owner (`chuvar`) | `cmd/migrate` only | everything, including DDL | — |
-| `chuvar_app` | `apiserver` | all DML, except that it can only append to and read `audit_log`; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations`; **change or delete `audit_log` rows** |
+| `chuvar_app` | `apiserver` | all DML, with the exceptions in the next column; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations`; **change or delete `audit_log` rows; clear `enrollment_latch`; delete reviewer devices or passkeys, or change which key, label or owner one has; delete `kek_wrappings` or `data_keys` rows** |
 | `chuvar_agent` | **nobody, as of #82/#86** — see below | read grants/scopes/facts; append `audit_log`; stage diffs and grant requests | **write grants**; read `reviewer_tokens`, `data_keys`, `audit_log`; read **other subjects' proposals**; DDL |
 | `chuvar_broker` | `brokerd` | read `grants`/`grant_scopes`/`capability_grant_identities`/`capability_grant_tokens`; append `audit_log` | anything touching `facts`/`fact_scopes`/`staged_diffs`; read `reviewer_tokens`, `data_keys`, or its own `audit_log` writes back; DDL |
 
@@ -382,8 +382,15 @@ key.** Kept in the same 1Password account as the custody key, it is lost with it
 unset. For a plaintext key file that is `CHUVAR_CUSTODY_BACKEND=file` and
 `CHUVAR_CUSTODY_ALLOW_UNSEALED=1`. Enrolled devices keep working.
 
-Take a database backup first. An older `apiserver` cannot open the database
+Stop the old `apiserver` before you run it: a device enrolled there afterwards
+would never be accepted. Take a database backup first. An older `apiserver` cannot open the database
 afterwards, and restoring that backup is the only way back.
+
+A version from before device secrets were tied to their devices (2026-12-22) may
+have run `vault init`, or enrolled a device after it. Codes from the devices that
+were enrolled by then are refused.
+Use a passkey to add a device again, or follow "Recovery: every enrolled device is
+lost" below.
 
 ### Replacing the custody key
 
@@ -766,8 +773,9 @@ token-mint gate closed until you take step 2. That separation is the whole
 point: clearing factors must never *by itself* reopen the gate, or a
 break-glass reset and an attacker's self-mint would be the same event.
 
-**Step 1 — clear factors and revoke every token.** Run it inside a transaction
-and **inspect before committing**:
+**Step 1 — clear factors and revoke every token.** Both steps need the database
+owner, as below; `chuvar_app` is not allowed to do either. Run it inside a
+transaction and **inspect before committing**:
 
 ```sh
 docker compose exec postgres psql -U chuvar -d chuvar
