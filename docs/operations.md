@@ -23,7 +23,7 @@ Four roles, so no service holds authority it does not use:
 | Role | Used by | Can | Cannot |
 |---|---|---|---|
 | owner (`chuvar`) | `cmd/migrate` only | everything, including DDL | — |
-| `chuvar_app` | `apiserver` | all DML; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations` |
+| `chuvar_app` | `apiserver` | all DML, except that it can only append to and read `audit_log`; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations`; **change or delete `audit_log` rows** |
 | `chuvar_agent` | **nobody, as of #82/#86** — see below | read grants/scopes/facts; append `audit_log`; stage diffs and grant requests | **write grants**; read `reviewer_tokens`, `data_keys`, `audit_log`; read **other subjects' proposals**; DDL |
 | `chuvar_broker` | `brokerd` | read `grants`/`grant_scopes`/`capability_grant_identities`/`capability_grant_tokens`; append `audit_log` | anything touching `facts`/`fact_scopes`/`staged_diffs`; read `reviewer_tokens`, `data_keys`, or its own `audit_log` writes back; DDL |
 

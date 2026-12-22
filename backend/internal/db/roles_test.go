@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -556,4 +557,39 @@ func TestNewTablesAreBrokerInvisible(t *testing.T) {
 	var n int
 	err = broker.QueryRow(ctx, `SELECT count(*) FROM e8_future_table_broker`).Scan(&n)
 	require.Error(t, err, "a newly created table was readable by the broker role by default")
+}
+
+// The audit trail is evidence, so no credential a service holds may rewrite it.
+// The sweep covers roles added later; the statements prove what Postgres does
+// with the one role that also reads the table.
+func TestNoServiceRoleCanRewriteAuditLog(t *testing.T) {
+	admin := adminPool(t)
+	ctx := context.Background()
+
+	rows, err := admin.Query(ctx, `
+		SELECT r.rolname || ' ' || p
+		FROM pg_roles r CROSS JOIN unnest(ARRAY['UPDATE', 'DELETE', 'TRUNCATE']) AS p
+		WHERE r.rolname LIKE 'chuvar\_%' AND (has_table_privilege(r.oid, 'audit_log', p)
+			-- An UPDATE grant on a single column does not count as one on the table.
+			OR (p = 'UPDATE' AND has_any_column_privilege(r.oid, 'audit_log', p)))`)
+	require.NoError(t, err)
+	holders, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	require.Empty(t, holders, "roles that can rewrite audit_log")
+
+	app := connectAs(t, admin, "chuvar_app")
+	_, err = app.Exec(ctx, `INSERT INTO audit_log (event_type, subject) VALUES ('read', 'agent-a')`)
+	require.NoError(t, err, "the app role could not append to audit_log")
+	var n int
+	require.NoError(t, app.QueryRow(ctx, `SELECT count(*) FROM audit_log`).Scan(&n))
+	require.NotZero(t, n)
+
+	for _, stmt := range []string{
+		`UPDATE audit_log SET subject = 'someone-else'`,
+		`DELETE FROM audit_log`,
+		`TRUNCATE audit_log`,
+	} {
+		_, err := app.Exec(ctx, stmt)
+		require.ErrorContains(t, err, "permission denied", "%s", stmt)
+	}
 }
