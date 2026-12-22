@@ -23,7 +23,7 @@ Four roles, so no service holds authority it does not use:
 | Role | Used by | Can | Cannot |
 |---|---|---|---|
 | owner (`chuvar`) | `cmd/migrate` only | everything, including DDL | — |
-| `chuvar_app` | `apiserver` | all DML, with the exceptions in the next column; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations`; **change or delete `audit_log` rows; clear `enrollment_latch`; delete reviewer devices or passkeys, or change which key, label or owner one has; delete `kek_wrappings` or `data_keys` rows** |
+| `chuvar_app` | `apiserver` | all DML, with the exceptions in the next column; read `reviewer_tokens`, `data_keys` | DDL; write `schema_migrations`; **change or delete `audit_log` rows; acknowledge, change or delete `tripwire_events` rows; clear `enrollment_latch`; delete reviewer devices or passkeys, or change which key, label or owner one has; delete `kek_wrappings` or `data_keys` rows** |
 | `chuvar_agent` | **nobody, as of #82/#86** — see below | read grants/scopes/facts; append `audit_log`; stage diffs and grant requests | **write grants**; read `reviewer_tokens`, `data_keys`, `audit_log`; read **other subjects' proposals**; DDL |
 | `chuvar_broker` | `brokerd` | read `grants`/`grant_scopes`/`capability_grant_identities`/`capability_grant_tokens`; append `audit_log` | anything touching `facts`/`fact_scopes`/`staged_diffs`; read `reviewer_tokens`, `data_keys`, or its own `audit_log` writes back; DDL |
 
@@ -931,6 +931,7 @@ server with 18 ("Restoring a dump on another server", above).
 **If you came from another section,** such as "If a key was stolen", or have just restored a dump: do these steps too, but **don't start chuvar** in step 7. Go
 back to where you were instead. Leave out step 4 of "Shut everyone else out" if you have just done it, unless the message speaks of a
 transaction that is open: then someone may have the new passwords too. A role that has its new password already may log in again in step 6 there.
+If "When a tripwire stopped chuvar" sent you, go back there before step 7.
 
 1. **Follow "Shut everyone else out", under "Least-privilege database roles" above, up to its step 5**, before you change anything. What someone has begun can still
    arrive after you took their right away, and a session can keep a role that it no longer has. Steps 2 to 6 here are the work that its
@@ -993,7 +994,8 @@ transaction that is open: then someone may have the new passwords too. A role th
 
    `agent_tokens`, `audit_log`, `capability_grant_identities`, `capability_grant_tokens`, `data_keys`, `enrollment_latch`,
    `fact_scopes`, `facts`, `grant_requests`, `grant_scopes`, `grants`, `kek_wrappings`, `propose_write_rate_limits`,
-   `reviewer_tokens`, `schema_migrations`, `signing_policies`, `staged_diffs`, `webauthn_challenges`, `webauthn_credentials`.
+   `reviewer_tokens`, `schema_migrations`, `signing_policies`, `staged_diffs`, `tripwire_events`,
+   `webauthn_challenges`, `webauthn_credentials`.
 
    So are the function `chuvar_notify_grant_revoked` and the trigger `grants_notify_revoked` on `public.grants`.
 
@@ -1079,6 +1081,137 @@ copy. If your data is in the others, stop chuvar at once and go back to the vers
 - `public` has chuvar's tables too, or
 - the others belong to a role that isn't the owner of the database, a superuser, or a role that may become one of them with `SET ROLE`. If `public` has none,
   chuvar says that the database `has never been migrated`. **Don't run `cmd/migrate` then.** It would start an empty store.
+
+## When a tripwire stopped chuvar
+
+A tripwire is meant to stop chuvar when something looks like an attack on it. **Nothing
+trips yet** (issue #84), so today only someone with a database password can cause this. After
+a trip `apiserver` does not start again until a person has acknowledged the event. It says
+which events there are:
+
+    a tripwire stopped chuvar, and it stays down until a person has looked into it …
+    Unacknowledged events: 1: <id> at <time>, "<what tripped>": "<detail>"
+
+1. **Find out what it was before you do anything else.** `apiserver`'s log shows what happened
+   just before. Did you, or a script, connect to the database at that time? If you can't
+   explain it, assume that someone has a database password and has copied the database. Follow "Shut everyone else out",
+   under "Least-privilege database roles" above, with new passwords for every role. Step 2 here is then the work that its step 5
+   speaks of. If they could have had a custody key or the recovery phrase too, do step 2 here, and then "If a key was stolen", above, instead of step 3.
+2. **Acknowledge the event**, with the owner's address, as for a migration:
+
+   ```bash
+   DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate -acknowledge <id>
+   ```
+
+   It shows the event and asks you to type `yes`. It needs neither `apiserver` nor the custody
+   key. The event stays on record. If there are more, it lists the first few; each needs its
+   own acknowledgement. This shows them all, in `psql` as the owner:
+
+   ```sql
+   SELECT id, happened_at, signal, left(detail, 200) FROM public.tripwire_events WHERE acknowledged_at IS NULL ORDER BY id;
+   ```
+
+   If the command says that others have had a transaction open for a while, someone is in the way. Do step 1 of the next part, then come back to this step.
+3. **Start `apiserver`**, or do step 6 of "Shut everyone else out" if you followed that.
+
+`brokerd` and the `vault` command do not look at the events, so both still work.
+
+`apiserver` cannot acknowledge an event itself, and nor can anyone who has only its password, as
+long as it connects as `chuvar_app` ("Provisioning" above) and not as the owner. Whoever
+has the owner's password can. The question at the terminal is there so that a helpful
+agent or script doesn't do it in passing. It protects nothing.
+
+### When the record of events cannot be used, or holds far too many
+
+`apiserver` also stays down when an event could be missed: when it cannot read the record or
+add to it, or when its own role could acknowledge events. The message says
+`the record of tripwire events cannot be used`, and why.
+
+If it, or `cmd/migrate`, lists things in the schema `public` that others have or can make, follow "When chuvar refuses because of the schema public" above
+first, and come back here before its step 7: until then `cmd/migrate -acknowledge` refuses too.
+
+**Did someone have the owner's password?** `apiserver`'s password is not enough to remove or replace the table, to put a trigger, a rule or row
+security on it, or to give `chuvar_app` more rights. If the message says that one of these happened, and it was not you, something
+that you ran or a damaged disk, follow "After someone had the owner's password", above, instead of the steps here.
+
+**If the message speaks of something read-only,** first run this in `psql` as the owner:
+
+```sql
+SHOW default_transaction_read_only;
+SET default_transaction_read_only = off;
+ALTER DATABASE chuvar RESET default_transaction_read_only;
+```
+
+If the last line fails too, you are connected to a read-only copy of the server: use the address of the main one. Otherwise go by what the first line says:
+
+- *`off`:* if the message came from `apiserver`, the setting is on its role, and step 1 removes it. If it came from `cmd/migrate`, look at the owner's address.
+- *`on`:* it was usually on the whole database, and none of the steps here would have worked. `apiserver`'s password is not enough for that either, so ask the same
+  question about the owner's password.
+
+If a new `psql` still says `on`, this shows where that comes from: `SELECT source FROM pg_settings WHERE name = 'default_transaction_read_only';`
+
+- *`user` or `database user`:* the owner's own role. After the `SET` line, run `ALTER ROLE chuvar RESET ALL;` and `ALTER ROLE chuvar IN DATABASE chuvar RESET ALL;`.
+- *`configuration file`:* the whole server. A company that hosts Postgres may do that when the disk is full: free some space, or ask them. On your own server, run
+  `ALTER SYSTEM RESET default_transaction_read_only;` and `SELECT pg_reload_conf();`.
+
+1. **If someone else may have `apiserver`'s password, follow "Shut everyone else out", under "Least-privilege database roles" above, up to its
+   step 5.** The steps below are the work that it speaks of there. Someone with that password can keep the table busy, and can leave settings on the role that a new password
+   doesn't remove. Do this too if the message speaks of something cancelled, timed out or read-only, or says that others have
+   had a transaction open for a while. Leave out nothing there, also not the new passwords, nor "Take back what a thief gave themselves".
+   If you came from "When chuvar refuses because of the schema public", you have done this already.
+2. **If the message says that `chuvar_app` could acknowledge events itself**, the role has more rights on this table than it
+   should have. If you have just restored a dump, first check that you did it as "Restoring a dump on another server", above, says,
+   and if not, restore it again that way.
+   Then, in `psql` as the owner, look at the roles that `chuvar_app` belongs to, and at the rights on the table:
+
+   ```
+   \drg chuvar_app
+   \dp public.tripwire_events
+   ```
+
+   It should belong to no role: take each away, for example with `REVOKE pg_write_all_data FROM chuvar_app;`. Then set the rights on the table right:
+
+   ```sql
+   REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app;
+   GRANT SELECT, INSERT (signal, detail) ON public.tripwire_events TO chuvar_app;
+   ```
+
+   Until now, whoever had `apiserver`'s password could have deleted events without a trace. If you can't rule that out, do
+   step 1 too. Then go on with step 5.
+
+   **If it says that the role `chuvar_app` does not
+   exist**, chuvar's roles are missing on this server: see "Restoring a dump on another server" above, also if you have restored it already.
+3. **Otherwise, or if there are more events than you can go through, set the whole record
+   aside**, again with the owner's address:
+
+   ```bash
+   DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate -acknowledge all
+   ```
+
+   It does this also for a table that is damaged, missing or not the one chuvar made. It shows
+   what is unacknowledged, if it can read that, and asks. Then the table is called
+   `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted.
+
+   If it can't show the events because of a trigger or a rule that you have already dropped, Postgres still remembers the trigger or rule:
+   `VACUUM public.tripwire_events;` as the owner, and try again.
+4. **If that command fails too**, do the same by hand, from the top folder of the repository. If
+   the name `tripwire_events_old` is taken, use another. If Postgres doesn't run in the compose file, use your own `psql`, as the owner.
+
+   ```bash
+   docker compose exec -T postgres psql -U chuvar -d chuvar -c "SET lock_timeout = '10s'; ALTER TABLE public.tripwire_events RENAME TO tripwire_events_old; REVOKE ALL ON public.tripwire_events_old FROM chuvar_app"
+   ```
+
+   If it says `lock timeout`, someone is using the table: do step 1 first. If the table is missing, leave this one out.
+
+   ```bash
+   docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar -f - < backend/internal/db/migrations/20261222200000_tripwire_events.up.sql
+   ```
+
+5. **Start `apiserver`**, with step 6 of "Shut everyone else out" if you followed that. If someone could have had a custody key or the recovery phrase,
+   do "If a key was stolen", above, before you start it.
+
+A table that was damaged on the disk is a reason to check the disk and the rest of the
+database, and `pg_dump` may fail on it. Once you have looked at an old table, you can drop it.
 
 ## brokerd's signing key
 

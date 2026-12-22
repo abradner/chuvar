@@ -91,7 +91,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U chuvar -d chuvar"
+          --health-cmd="pg_isready -U chuvar -d postgres"
           --health-interval=2s
           --health-timeout=5s
           --health-retries=20

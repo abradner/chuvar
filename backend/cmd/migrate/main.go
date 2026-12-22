@@ -15,6 +15,9 @@
 // copy stays in their files. That takes the owner's rights, which nothing else has,
 // so `vault retire` asks the operator to run this again. After `vault replace-keys`,
 // -rewrite-sealed does the same for everything that was encrypted, with chuvar stopped.
+//
+// -acknowledge does neither of these. It lets apiserver start again after a tripwire,
+// and is here because apiserver's own database role must not be able to do that.
 package main
 
 import (
@@ -32,11 +35,31 @@ import (
 
 func main() {
 	rewriteSealed := flag.Bool("rewrite-sealed", false, "also remove old encrypted values from Postgres's files; stop chuvar first")
+	acknowledge := flag.String("acknowledge", "", "say that a person has looked into this tripwire event, by its id, so that apiserver "+
+		"can start again; \"all\" sets the whole record of events aside, also when it is damaged")
 	flag.Parse()
-	if err := run(*rewriteSealed); err != nil {
+	var err error
+	switch {
+	case flag.NArg() > 0:
+		err = fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	case given("acknowledge") && *rewriteSealed:
+		err = errors.New("-acknowledge and -rewrite-sealed do not go together")
+	case given("acknowledge"):
+		err = acknowledgeTripwire(*acknowledge, os.Stdout, askAtTerminal)
+	default:
+		err = run(*rewriteSealed)
+	}
+	if err != nil {
 		slog.Error("migrate: fatal", "error", err)
 		os.Exit(1)
 	}
+}
+
+// given tells an empty value from a flag that is not there: `-acknowledge "$id"` with
+// no id must not go on to migrate.
+func given(name string) (found bool) {
+	flag.Visit(func(f *flag.Flag) { found = found || f.Name == name })
+	return found
 }
 
 func run(rewriteSealed bool) error {

@@ -71,7 +71,9 @@ Two rules fall out of it, operationally:
 - **Tripwires are fail-closed.** When attack-shaped access is detected, the response is an
   outage — zeroize data-keys, seal, halt, require human re-unlock — never just a log line.
   **Stated, not enforced yet:** nothing is detected today. What will count, and what will not be
-  noticed, is in `docs/decisions.md`, 2026-12-22 (issue #84).
+  noticed, is in `docs/decisions.md`, 2026-12-22 (issue #84). The record is there: `apiserver`
+  does not start while a `tripwire_events` row is unacknowledged, or while one could be missed.
+  Never acknowledge one for the user. That is their decision, even if chuvar is down until then.
 
 ### 3.1 No Direct Writes, Ever
 The MCP server exposes no deterministic write endpoint. `propose_write` stages a diff in
@@ -139,7 +141,7 @@ adding a binary or moving work between them, place it on this table:
 |---|---|---|---|---|
 | `cmd/apiserver` | operator | `chuvar_app` — DML, no DDL | **no** — `db.CheckSchema` only | **yes** — only service that verifies TOTP |
 | `cmd/vault` | operator, by hand, then exits | `chuvar_app` | **no** — `db.CheckSchema` only | **yes** — creates and replaces the keys that open sealed columns |
-| `cmd/migrate` | operator | owner — the only role with DDL | yes (that's its whole job) | no |
+| `cmd/migrate` | operator | owner — the only role with DDL | yes; also whatever else takes the owner's rights: cleaning up after retired keys, acknowledging a tripwire event | no |
 | `cmd/mcpserver` | **an agent host** | none — `CHUVAR_AGENT_TOKEN` only | **no** — it has no database | no |
 | `cmd/brokerd` | operator | `chuvar_broker` — narrow (see below) | **no** — `db.CheckSchema` only | **yes** — holds a decrypted git-signing key in guarded process memory (`internal/broker/keyring`) |
 | `cmd/approver`, `cmd/pushbridge` | operator | none — `CHUVAR_API_TOKEN` only | no | no |

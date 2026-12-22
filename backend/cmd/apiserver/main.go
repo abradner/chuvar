@@ -67,6 +67,11 @@ func run() error {
 		return err
 	}
 	db.WarnIfOverprivileged(ctx, pool, "apiserver")
+	// Before the custody key is asked for: after a suspected attack, nothing opens
+	// the vault for serving until a person has looked into it.
+	if err := db.CheckTripwire(ctx, pool); err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
 
 	st, err := openSealedStore(ctx, pool)
 	if err != nil {

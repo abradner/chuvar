@@ -431,3 +431,50 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 		t.Fatalf("with a wrong copy: store = %v, error = %v; want ErrSealedCopyWrong", st, err)
 	}
 }
+
+// An unacknowledged tripwire event, or a record that cannot be used, stops the start
+// before the custody key is opened. Without either, the start gets as far as that.
+func TestRun_StaysDownAfterATripwire(t *testing.T) {
+	const childEnv = "CHUVAR_APISERVER_TEST_TRIPWIRE_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		if err := run(); err != nil {
+			t.Fatalf("run() error = %v", err)
+		}
+		return
+	}
+	testStore(t)
+	ctx := context.Background()
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("db.Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+	statement := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	start := func(want, not string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRun_StaysDownAfterATripwire$")
+		cmd.Env = append(os.Environ(), childEnv+"=1", "CHUVAR_CUSTODY_BACKEND=", "CHUVAR_CUSTODY_CREATE=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), want) || strings.Contains(string(out), not) {
+			t.Fatalf("start: error = %v, want %q and not %q in:\n%s", err, want, not, out)
+		}
+	}
+	const custodyAsked, tripped, unusable = "CHUVAR_CUSTODY_BACKEND is not set", "a tripwire stopped chuvar", "the record of tripwire events cannot be used"
+
+	statement(`DELETE FROM tripwire_events`)
+	t.Cleanup(func() { statement(`DELETE FROM tripwire_events`) })
+	start(custodyAsked, tripped)
+	statement(`INSERT INTO tripwire_events (signal) VALUES ('foreign_connection')`)
+	start(tripped, custodyAsked)
+	statement(`UPDATE tripwire_events SET acknowledged_at = now()`)
+	start(custodyAsked, tripped)
+
+	statement(`ALTER TABLE tripwire_events RENAME TO tripwire_events_away`)
+	defer statement(`ALTER TABLE tripwire_events_away RENAME TO tripwire_events`)
+	start(unusable, custodyAsked)
+}

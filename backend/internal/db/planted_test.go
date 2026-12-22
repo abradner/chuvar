@@ -698,7 +698,7 @@ func TestOpen_RunsNothingThatAServiceLeft(t *testing.T) {
 	err := Migrate(testDatabaseURL(t))
 	require.ErrorIs(t, err, ErrPlanted)
 	require.NotContains(t, err.Error(), "ran as")
-	for _, err := range []error{openAndClose(t), RewriteKeyTables(context.Background(), testDatabaseURL(t))} {
+	for _, err := range []error{openAndClose(t), RewriteKeyTables(context.Background(), testDatabaseURL(t)), SetTripwireRecordAside(context.Background(), testDatabaseURL(t), yes)} {
 		require.ErrorIs(t, err, ErrPlanted)
 		require.NotContains(t, err.Error(), "ran as")
 	}

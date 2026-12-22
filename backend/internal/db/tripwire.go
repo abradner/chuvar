@@ -1,0 +1,384 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// The record of what a tripwire stopped (issue #84; docs/decisions.md, "Tripwires").
+// apiserver reads it with CheckTripwire. The rest is cmd/migrate's: it takes the
+// owner's rights, so whoever has a service's password cannot acknowledge the trip
+// that they caused.
+
+var (
+	// ErrTripwireRecord means that events could be missed: the record cannot be read or
+	// written, or apiserver's role could acknowledge its own.
+	ErrTripwireRecord = errors.New("the record of tripwire events cannot be used (" + tripwireGuide + ")")
+	// ErrNoSuchEvent means the id is not that of an event still to be acknowledged.
+	ErrNoSuchEvent = errors.New("no unacknowledged event has that id")
+)
+
+const (
+	tripwireGuide = `docs/operations.md, "When a tripwire stopped chuvar"`
+
+	tripwireEventsVersion = 20261222200000
+	tripwireEventsFile    = "migrations/20261222200000_tripwire_events.up.sql"
+
+	// Whoever has a service's password can add any number of events. These bound how
+	// many one message prints, and how many are counted.
+	eventsShown   = 5
+	eventsCounted = 1000
+	// Of each event's detail, when several are printed.
+	detailShown = 200
+)
+
+// tripwireTimeout keeps a locked table from holding up a start, or an operator,
+// without a word.
+var tripwireTimeout = 10 * time.Second
+
+// requireOurs reports an error unless a table is an ordinary one, without rules, triggers or row security, that
+// belongs to someone who counts as the owner (trusted). Whoever owns it can hide and change every row. Open has seen to
+// most of this, but only when it connected.
+func requireOurs(ctx context.Context, tx pgx.Tx, table string) error {
+	var ours bool
+	err := tx.QueryRow(ctx, trusted+` SELECT relkind = 'r' AND NOT relhasrules AND NOT relhastriggers AND NOT relrowsecurity AND relowner IN (SELECT oid FROM trusted)
+		FROM pg_class WHERE oid = to_regclass($1)::oid`, "public."+pgx.Identifier{table}.Sanitize()).Scan(&ours)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("the table %s is missing", table)
+	}
+	if err == nil && !ours {
+		return fmt.Errorf("%s is not the table that chuvar made: it belongs to someone else, or is a view, or has a trigger, a rule or row security", table)
+	}
+	return err
+}
+
+// TripwireEvent is one time that a tripwire stopped chuvar.
+type TripwireEvent struct {
+	ID         string
+	HappenedAt time.Time
+	Signal     string
+	Detail     string
+}
+
+// String quotes the text: whoever has a service's password can write it.
+func (e TripwireEvent) String() string {
+	return fmt.Sprintf("%s at %s, %q: %q", e.ID, e.HappenedAt.Format(time.RFC3339), e.Signal, e.Detail)
+}
+
+// TrippedError lists the events nobody has acknowledged, oldest first.
+type TrippedError struct {
+	Total  int             // never more than eventsCounted + 1
+	Events []TripwireEvent // the first few
+}
+
+func (e *TrippedError) Error() string {
+	return fmt.Sprintf("a tripwire stopped chuvar, and it stays down until a person has looked into it and "+
+		"acknowledged it (%s). %s", tripwireGuide, e.list())
+}
+
+func (e *TrippedError) list() string {
+	shown := make([]string, len(e.Events))
+	for i, event := range e.Events {
+		if detail := []rune(event.Detail); len(detail) > detailShown {
+			event.Detail = string(detail[:detailShown]) + "..."
+		}
+		shown[i] = event.String()
+	}
+	total := fmt.Sprint(e.Total)
+	if e.Total > eventsCounted {
+		total = fmt.Sprintf("more than %d", eventsCounted)
+	}
+	if e.Total > len(e.Events) {
+		total += fmt.Sprintf(", the first %d", len(e.Events))
+	}
+	return fmt.Sprintf("Unacknowledged events: %s: %s", total, strings.Join(shown, "; "))
+}
+
+// CheckTripwire returns nil only if every event is acknowledged and a new one is seen to
+// be recorded and to count. Otherwise the error is a *TrippedError or ErrTripwireRecord, or
+// both: events that are open must not hide that others could have been taken away.
+func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
+	ctx, cancel := context.WithTimeout(ctx, tripwireTimeout)
+	defer cancel()
+	var open *TrippedError
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) (err error) {
+		if err := requireOurs(ctx, tx, "tripwire_events"); err != nil {
+			return err
+		}
+		if open, err = unacknowledged(ctx, tx, "tripwire_events"); err != nil {
+			return err
+		}
+		if open != nil {
+			return requireRights(ctx, tx)
+		}
+		return checkRecord(ctx, tx)
+	})
+	if err != nil {
+		err = fmt.Errorf("%w: %w", ErrTripwireRecord, err)
+	}
+	switch {
+	case open == nil:
+		return err
+	case err != nil:
+		return fmt.Errorf("%w. Also, %w", open, err)
+	default:
+		return open
+	}
+}
+
+// checkRecord writes an event, looks for it and takes it back, and then requireRights.
+func checkRecord(ctx context.Context, tx pgx.Tx) error {
+	sub, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := sub.Exec(ctx, `INSERT INTO public.tripwire_events (signal, detail) VALUES ('test', '')`); err != nil {
+		return fmt.Errorf("writing to it failed: %w", err)
+	}
+	if written, err := unacknowledged(ctx, sub, "tripwire_events"); err != nil {
+		return err
+	} else if written == nil {
+		return errors.New("an event that was added to it does not show up")
+	}
+	if err := sub.Rollback(ctx); err != nil {
+		return err
+	}
+	return requireRights(ctx, tx)
+}
+
+// requireRole is for a database that was restored on a server without chuvar's roles. The
+// rights on every table are then missing too, so this must not pass for harmless.
+func requireRole(ctx context.Context, tx pgx.Tx) error {
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'chuvar_app')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return errors.New(`the role chuvar_app does not exist on this server, so chuvar's tables have lost their rights too ` +
+			`(docs/operations.md, "Restoring a dump on another server")`)
+	}
+	return nil
+}
+
+// requireRights reports an error if the role that adds events could also hide them.
+func requireRights(ctx context.Context, tx pgx.Tx) error {
+	if err := requireRole(ctx, tx); err != nil {
+		return err
+	}
+	var tooMuch bool
+	if err := tx.QueryRow(ctx, `SELECT has_table_privilege('chuvar_app', t, 'DELETE, TRUNCATE') OR has_any_column_privilege('chuvar_app', t, 'UPDATE')
+		OR has_column_privilege('chuvar_app', t, 'acknowledged_at', 'INSERT') FROM CAST('public.tripwire_events' AS regclass) AS t`).Scan(&tooMuch); err != nil {
+		return err
+	}
+	if tooMuch {
+		return errors.New("the role chuvar_app could acknowledge, change or delete events itself")
+	}
+	return nil
+}
+
+// unacknowledged returns nil if there is none. The ids are in order of time, and the
+// limit on the count lets Postgres stop early in a flood.
+func unacknowledged(ctx context.Context, tx pgx.Tx, table string) (*TrippedError, error) {
+	rows, err := tx.Query(ctx, `SELECT id::text, happened_at, signal, detail, count(*) OVER () FROM (
+			SELECT * FROM public.`+pgx.Identifier{table}.Sanitize()+` WHERE acknowledged_at IS NULL ORDER BY id LIMIT $1
+		) AS open ORDER BY open.id LIMIT $2`, eventsCounted+1, eventsShown)
+	if err != nil {
+		return nil, err
+	}
+	open := &TrippedError{}
+	var e TripwireEvent
+	if _, err := pgx.ForEachRow(rows, []any{&e.ID, &e.HappenedAt, &e.Signal, &e.Detail, &open.Total}, func() error {
+		open.Events = append(open.Events, e)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if len(open.Events) == 0 {
+		return nil, nil
+	}
+	return open, nil
+}
+
+// asError keeps a nil *TrippedError from becoming an error that is not nil.
+func (e *TrippedError) asError() error {
+	if e == nil {
+		return nil
+	}
+	return e
+}
+
+// AcknowledgeTripwire marks one event as looked into. confirm is shown the event and
+// can still refuse. left is a *TrippedError if other events remain.
+func AcknowledgeTripwire(ctx context.Context, databaseURL, id string, confirm func(shown string) error) (left, err error) {
+	var open *TrippedError
+	err = asOwner(ctx, databaseURL, func(tx pgx.Tx) error {
+		var e TripwireEvent
+		if err := requireOurs(ctx, tx, "tripwire_events"); err != nil {
+			return fmt.Errorf("%w: %w", ErrTripwireRecord, err)
+		}
+		// FOR UPDATE takes the owner's rights, so whoever lacks them is told before
+		// being asked anything.
+		err := tx.QueryRow(ctx, `SELECT id::text, happened_at, signal, detail FROM public.tripwire_events
+			WHERE id::text = lower($1) AND acknowledged_at IS NULL FOR UPDATE`, id).
+			Scan(&e.ID, &e.HappenedAt, &e.Signal, &e.Detail)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if open, err = unacknowledged(ctx, tx, "tripwire_events"); err != nil {
+				return err
+			}
+			if open == nil {
+				return fmt.Errorf("%w: every event is acknowledged", ErrNoSuchEvent)
+			}
+			return fmt.Errorf("%w. %s", ErrNoSuchEvent, open.list())
+		}
+		if err != nil {
+			return err
+		}
+		if err := confirm(e.String()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.tripwire_events SET acknowledged_at = now() WHERE id = $1`, e.ID); err != nil {
+			return err
+		}
+		open, err = unacknowledged(ctx, tx, "tripwire_events")
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return open.asError(), nil
+}
+
+// SetTripwireRecordAside keeps the table under another name, whatever is in it or wrong
+// with it, and starts a new one. It is the way out of every ErrTripwireRecord that is about
+// the table, and not about a role or a setting that every table shares, so it
+// does not judge whether it is needed: a wrong "nothing is broken" would leave the
+// operator locked out. confirm is shown what is unacknowledged, or why that cannot be
+// told, and can still refuse.
+func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm func(shown string) error) error {
+	return asOwner(ctx, databaseURL, func(tx pgx.Tx) error {
+		if err := requireRole(ctx, tx); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('public.tripwire_events') IS NOT NULL`).Scan(&exists); err != nil {
+			return err
+		}
+		name := "tripwire_events_" + time.Now().UTC().Format("20060102_150405")
+		what := "There is no record of events."
+		if exists {
+			// Before looking, so that nothing is added to it unseen while the operator
+			// decides. Whoever tries has to wait, and then adds to the new table. An
+			// apiserver that gives up waiting records nothing, so once it writes events
+			// (issue #84) either it outlasts this question or the question gets a limit.
+			to := pgx.Identifier{name}.Sanitize()
+			doubt := missingEvents(ctx, tx) // the next statement takes the rights away
+			if _, err := tx.Exec(ctx, `ALTER TABLE public.tripwire_events RENAME TO `+to+`; REVOKE ALL ON public.`+to+` FROM chuvar_app`); err != nil {
+				return err
+			}
+			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s", name, doubt, whatIsOpen(ctx, tx, name))
+		}
+		if err := confirm(what + "\nA new, empty record takes its place, and these events no longer keep chuvar from starting."); err != nil {
+			return err
+		}
+		// The migration's own file, so that the table is defined once.
+		file, err := migrationsFS.ReadFile(tripwireEventsFile)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(file)); err != nil {
+			return err
+		}
+		if err := checkRecord(ctx, tx); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO public.tripwire_events (signal, detail, acknowledged_at) VALUES ('record_set_aside', left($1, 1000), clock_timestamp())`, what)
+		return err
+	})
+}
+
+// missingEvents is a warning if the record could have lost events, or nothing. It leaves the
+// transaction usable.
+func missingEvents(ctx context.Context, tx pgx.Tx) string {
+	sub, err := tx.Begin(ctx)
+	if err == nil {
+		defer sub.Rollback(ctx) //nolint:errcheck // if it fails, so does the next statement
+		err = requireRights(ctx, sub)
+	}
+	if err != nil {
+		return fmt.Sprintf("Events may be missing from it: %v. ", err)
+	}
+	return ""
+}
+
+// whatIsOpen gives up after a while, and leaves the transaction usable.
+func whatIsOpen(ctx context.Context, tx pgx.Tx, table string) string {
+	sub, err := tx.Begin(ctx)
+	if err == nil {
+		defer sub.Rollback(ctx) //nolint:errcheck // if it fails, so does the next statement
+		_, err = sub.Exec(ctx, fmt.Sprintf(`SET LOCAL statement_timeout = %d`, tripwireTimeout.Milliseconds()))
+	}
+	if err == nil {
+		err = requireOurs(ctx, sub, table)
+	}
+	var open *TrippedError
+	if err == nil {
+		open, err = unacknowledged(ctx, sub, table)
+	}
+	switch {
+	case err != nil:
+		return fmt.Sprintf("Its events cannot be read, so some may be unacknowledged: %v", err)
+	case open == nil:
+		return "Every event in it is acknowledged."
+	default:
+		return open.list()
+	}
+}
+
+// asOwner runs one change to the record in one transaction.
+func asOwner(ctx context.Context, databaseURL string, change func(pgx.Tx) error) error {
+	pool, err := Open(ctx, databaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	committing := false
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// The last two would end the session while a person is still deciding.
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0`,
+			tripwireTimeout.Milliseconds())); err != nil {
+			return err
+		}
+		err := change(tx)
+		committing = err == nil
+		return err
+	})
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	answered := errors.As(err, &pgErr)
+	refused := answered && pgErr.SeverityUnlocalized == "ERROR" || errors.Is(err, pgx.ErrTxCommitRollback)
+	if committing && !refused {
+		return fmt.Errorf("db: tripwire events: the database did not say whether the change was saved. When you start apiserver, "+
+			"it says whether anything still keeps it down. If so, run the same command again: %w", err)
+	}
+	if answered {
+		switch pgErr.Code {
+		case pgerrcode.InsufficientPrivilege:
+			err = fmt.Errorf("%w: %w", ErrNotOwner, err)
+		case pgerrcode.LockNotAvailable:
+			err = fmt.Errorf("something else has the table open; stop chuvar and end every other connection to the database: %w", err)
+		default:
+			err = fmt.Errorf("%w: %w", ErrTripwireRecord, err)
+		}
+	}
+	return fmt.Errorf("db: tripwire events: nothing was changed: %w", err)
+}
