@@ -409,6 +409,45 @@ go run ./cmd/vault upgrade
 It refuses if the database holds anything encrypted with the missing key. Then the
 key existed and was lost, and only a database backup has it.
 
+### When sealed copies do not match
+
+`apiserver` keeps a sealed copy of every fact, proposal and request beside the
+readable one. Each time it starts it seals the rows that have none, then opens
+every copy and compares it. The first start after an upgrade therefore takes
+longer. You can interrupt it: the next start carries on where it stopped. Stop any
+other `apiserver` on the same database first.
+
+If a copy is wrong it refuses to start, and names the first few rows and what is
+wrong with them:
+
+- *is missing*: an older `apiserver` is probably still writing. Stop it and start
+  the new one again. If it stays, someone removed the copy, or added a summary or
+  a search vector to a fact that had none.
+- *does not open*: the copy is damaged, belongs to another row, or was sealed under
+  a key that is gone.
+- *differs*: someone changed the readable text or the copy after it was written.
+  chuvar never does.
+
+Find out why before you repair it, because someone may have edited the database.
+If you do not trust the readable text, restore the database from a backup. If you
+do, clear the copies as the database owner, and the next start makes new ones. For
+a fact, clear all three together:
+
+```sql
+UPDATE facts SET content_enc = NULL, summary_enc = NULL, embedding_enc = NULL WHERE id = '...';
+UPDATE staged_diffs SET content_enc = NULL WHERE id = '...';
+UPDATE grant_requests SET justification_enc = NULL WHERE id = '...';
+```
+
+The message names at most five. If there are many and all have the same harmless
+cause, such as a key that is gone, leave out `WHERE` to clear every copy at once.
+
+Each start logs how many rows it sealed, as `sealed_now`, also when it then refuses
+to go on. Only a start that was killed logs nothing. After the first complete run
+the number should be 0, unless you cleared copies yourself. Otherwise an older
+`apiserver` wrote rows, or someone else cleared copies, which would also hide a
+change to the readable text. Find out which.
+
 ### Replacing the custody key
 
 Do this to move from a plaintext file to `age` or 1Password, or whenever the key
@@ -491,7 +530,7 @@ remains is to start the vault again, in this order:
    ```
 
 4. Run `vault init` with a new custody key.
-5. Start `apiserver`, and enrol a device at once.
+5. Start `apiserver`, which seals the rows again, and enrol a device at once.
 
 ### Migrating to sealed TOTP secrets
 

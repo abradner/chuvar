@@ -127,7 +127,7 @@ is no row and nothing to acknowledge: only the log and the exit code tell.
 ## 2026-12-22 — Sealed copies are written beside the readable columns first
 
 **Every new fact, proposal and grant-request justification is stored twice: readable,
-as before, and sealed. Nothing reads the sealed copy yet.**
+as before, and sealed. Only the check at start reads the sealed copy yet.**
 
 **Context.** Search still runs in SQL over the readable columns. Sealing has to
 be in place before search can move into memory, and older rows still have to be
@@ -142,9 +142,15 @@ sealed before the readable columns can go.
   column alone, which would look like an older row still waiting to be sealed.
 - *`vault upgrade` adds a data key that is newer than the vault*, and refuses if
   anything is already sealed under it. `apiserver` never creates one.
-- *Before the readable columns go, every sealed value is opened and compared with
-  its readable one.* That it is present is not enough: an `apiserver` left running
-  while the vault is started again seals under a key that no longer exists.
+- *`apiserver` seals older rows when it starts, then opens every sealed value and
+  compares it with its readable one.* That a value is present is not enough: an
+  `apiserver` left running while the vault is started again seals under a key that
+  no longer exists. If any value is wrong, `apiserver` does not start, and it never
+  replaces one itself: a difference can mean that someone edited the database, and
+  the operator should see it.
+- *A pass is only as good as the moment it describes.* Before the readable columns
+  go, every process that writes has to be stopped, the check has to pass, and
+  nothing may write between that and the change that drops them.
 
 **Rejected alternative.** One sealed value per row, holding text, summary and
 embedding together. It would hide whether a fact has a summary, but changing the
@@ -154,6 +160,8 @@ below already settled on columns.
 **Accepted costs.**
 - Until the readable columns are dropped, the sealed copy protects nothing.
 - Storage for this content roughly doubles in the meantime.
+- Every start reads and decrypts everything, and one wrong value keeps `apiserver`
+  down until the operator has dealt with it.
 - Someone reading the database can see whether a fact has a summary or an
   embedding.
 

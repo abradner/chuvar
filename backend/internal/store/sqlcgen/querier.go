@@ -127,6 +127,8 @@ type Querier interface {
 	InsertWebAuthnCredential(ctx context.Context, arg InsertWebAuthnCredentialParams) (WebauthnCredential, error)
 	ListAgentTokens(ctx context.Context) ([]ListAgentTokensRow, error)
 	ListDataKeys(ctx context.Context) ([]DataKey, error)
+	ListDiffsToCheck(ctx context.Context, arg ListDiffsToCheckParams) ([]ListDiffsToCheckRow, error)
+	ListFactsToCheck(ctx context.Context, arg ListFactsToCheckParams) ([]ListFactsToCheckRow, error)
 	ListGrantRequests(ctx context.Context, status string) ([]GrantRequest, error)
 	// Explicit-bound variant of ListGrantRequests for the /api/events SSE poll
 	// loop, same rationale as staged_diffs.sql's ListStagedDiffsBounded. The REST
@@ -135,6 +137,7 @@ type Querier interface {
 	// that endpoint isn't this ticket's scope (a separate ticket in the same
 	// batch); only its poll-loop caller needed a bound here.
 	ListGrantRequestsBounded(ctx context.Context, arg ListGrantRequestsBoundedParams) ([]GrantRequest, error)
+	ListGrantRequestsToCheck(ctx context.Context, arg ListGrantRequestsToCheckParams) ([]ListGrantRequestsToCheckRow, error)
 	ListGrantScopes(ctx context.Context, grantID string) ([]string, error)
 	// Unpaginated, subject-scoped by design: this is also what
 	// internal/mcptools/list_grants.go's list_grants tool calls for an agent to
@@ -195,6 +198,13 @@ type Querier interface {
 	// ListStagedDiffsPage) — fetching one extra row is how that caller answers
 	// "does another page exist" without a second query.
 	ListStagedDiffsPage(ctx context.Context, arg ListStagedDiffsPageParams) ([]StagedDiff, error)
+	ListUnsealedDiffs(ctx context.Context, arg ListUnsealedDiffsParams) ([]ListUnsealedDiffsRow, error)
+	// Sealing the rows that are older than the _enc columns, and checking every
+	// sealed row against its readable columns (internal/store/seal_older.go). Each
+	// list goes through its table once, in id order. The updates set _enc columns
+	// only, and only where none is set, so two runs at once do no harm.
+	ListUnsealedFacts(ctx context.Context, arg ListUnsealedFactsParams) ([]ListUnsealedFactsRow, error)
+	ListUnsealedGrantRequests(ctx context.Context, arg ListUnsealedGrantRequestsParams) ([]ListUnsealedGrantRequestsRow, error)
 	// Returns every credential (active and revoked) owned by one reviewer token,
 	// oldest first — mirrors ListReviewerTokens's "show history, not just the
 	// live set" stance. Callers that need only live credentials (building a
@@ -241,6 +251,9 @@ type Querier interface {
 	// Replaces the wrapping without touching anything sealed under the data key.
 	// The data key itself is unchanged, so no data is re-encrypted.
 	RewrapDataKey(ctx context.Context, arg RewrapDataKeyParams) (int64, error)
+	SealDiffRow(ctx context.Context, arg SealDiffRowParams) (int64, error)
+	SealFactRow(ctx context.Context, arg SealFactRowParams) (int64, error)
+	SealGrantRequestRow(ctx context.Context, arg SealGrantRequestRowParams) (int64, error)
 	// LEFT JOIN, not JOIN: source_staged_diff_id is NOT NULL and FK-enforced today,
 	// so this always matches, but a provenance projection shouldn't be able to drop
 	// an otherwise-visible fact from the result set if that ever changes.
