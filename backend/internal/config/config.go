@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"strconv"
@@ -106,7 +107,13 @@ func requireSecret(key string) (string, error) {
 func readSecretFile(key, path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("config: %s=%s: %w", key, path, err)
+		// The secret itself is easily put here by mistake, and the error quotes it.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return "", fmt.Errorf("config: %s has to be the path of a file with the secret in it: %w "+
+			"(the value is not shown, in case it is the secret)", key, err)
 	}
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("config: %s=%s is not a regular file", key, path)

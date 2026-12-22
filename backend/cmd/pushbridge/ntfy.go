@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -23,7 +25,7 @@ type ntfyNotifier struct {
 func (n *ntfyNotifier) notify(ctx context.Context, title, message, link string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.baseURL+"/"+n.topic, strings.NewReader(message))
 	if err != nil {
-		return fmt.Errorf("pushbridge: building ntfy request: %w", err)
+		return errors.New("pushbridge: NTFY_URL and NTFY_TOPIC do not make a valid address (not shown: whoever knows the topic can read it)")
 	}
 	if title != "" {
 		// Go's net/http already refuses to send a header value containing a raw
@@ -42,7 +44,15 @@ func (n *ntfyNotifier) notify(ctx context.Context, title, message, link string) 
 
 	resp, err := n.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("pushbridge: posting to ntfy: %w", err)
+		// Without the address, which ends in the topic.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		if strings.Contains(err.Error(), n.topic) { // from a broken redirect
+			return errors.New("pushbridge: posting to the server in NTFY_URL failed (not shown why: that names the topic)")
+		}
+		return fmt.Errorf("pushbridge: posting to the server in NTFY_URL: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {

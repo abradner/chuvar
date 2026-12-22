@@ -217,6 +217,13 @@ process, and turns up in crash dumps — a file read once at boot is narrower on
 and matches how systemd, Docker and Kubernetes expect secrets to arrive. Plain `<KEY>` still
 works for local development.
 
+A setting that holds a secret is never printed, valid or not. Nor is a parser's error about it,
+which may quote it: name the variable and say what it should look like. The same goes for a
+`<KEY>_FILE` or passphrase file that does not exist, since the secret itself may have been put
+there. Read the database address with `db.ParseAddress`, in tests too. `backend/cmd/secrets_test.go`
+gives the real programs broken settings and looks for the secret in what they print; add new ones
+there.
+
 The Postgres owner password is interpolated in `docker-compose.yml`
 (`${CHUVAR_DB_PASSWORD:-chuvar_dev_only}`) from a gitignored `.env`. **The fallback is not a
 secret**: leaving it as the only option meant any local process could read the owner

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -58,5 +59,30 @@ func TestSanitizeHeader_StripsNewlines(t *testing.T) {
 	got := sanitizeHeader("line one\nline two\r\nline three")
 	if got != "line one line two  line three" {
 		t.Errorf("sanitizeHeader() = %q", got)
+	}
+}
+
+// Whoever knows the topic can read every notification, and NTFY_URL may hold a password.
+func TestNtfyNotifier_ErrorsDoNotShowTheTopicOrThePassword(t *testing.T) {
+	redirects := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://bad:port"+r.URL.Path)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirects.Close()
+	for _, n := range []*ntfyNotifier{
+		{baseURL: redirects.URL, topic: "marker"},
+		{baseURL: "http://u:marker@127.0.0.1:1", topic: "marker"},
+		{baseURL: "http://u:marker%zz@127.0.0.1:1", topic: "marker"},
+		{baseURL: "http://127.0.0.1:1", topic: "marker%zz"},
+		{baseURL: "marker", topic: "marker"},
+	} {
+		n.http = &http.Client{}
+		err := n.notify(context.Background(), "t", "m", "")
+		if err == nil {
+			t.Fatal("want an error")
+		}
+		if strings.Contains(err.Error(), "marker") {
+			t.Errorf("%v", err)
+		}
 	}
 }

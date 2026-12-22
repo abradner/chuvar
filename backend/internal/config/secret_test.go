@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,7 +67,17 @@ func TestRequireSecret_RejectsMissingOrEmptyFile(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		t.Setenv("TEST_SECRET_FILE", filepath.Join(t.TempDir(), "absent"))
 		_, err := requireSecret("TEST_SECRET")
-		require.Error(t, err)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorContains(t, err, "TEST_SECRET_FILE")
+	})
+
+	t.Run("the secret itself instead of a path", func(t *testing.T) {
+		for _, secret := range []string{"marker", "postgres://u:marker@h/db", "marker" + strings.Repeat("x", 5000)} {
+			t.Setenv("TEST_SECRET_FILE", secret)
+			_, err := requireSecret("TEST_SECRET")
+			require.ErrorContains(t, err, "TEST_SECRET_FILE")
+			require.NotContains(t, err.Error(), "marker")
+		}
 	})
 
 	t.Run("empty", func(t *testing.T) {

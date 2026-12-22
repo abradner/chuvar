@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"net/url"
 	"testing"
 	"time"
 
@@ -97,7 +96,7 @@ func TestRewriteKeyTables_SaysWhenOldRowsRemain(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			u, err := url.Parse(testDatabaseURL(t))
+			u, err := ParseAddress(testDatabaseURL(t))
 			require.NoError(t, err)
 			if tt.database != "" {
 				u.Path = "/" + tt.database
@@ -157,7 +156,7 @@ func TestRewriteKeyTables_NeedsTheOwner(t *testing.T) {
 	require.ErrorIs(t, RewriteKeyTables(context.Background(), service), ErrNotOwner)
 
 	// These settings hide the warning that a table was skipped.
-	u, err := url.Parse(service)
+	u, err := ParseAddress(service)
 	require.NoError(t, err)
 	q := u.Query()
 	q.Set("client_min_messages", "error")
@@ -191,7 +190,7 @@ func TestRewriteKeyTables_IgnoresOtherWarnings(t *testing.T) {
 	})
 	var warned bool
 	cfg, err := pgx.ParseConfig(url)
-	require.NoError(t, err)
+	require.True(t, err == nil, "cannot read DATABASE_URL") // the error may quote it
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { warned = warned || n.SeverityUnlocalized == "WARNING" }
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)

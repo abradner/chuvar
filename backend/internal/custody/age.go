@@ -118,6 +118,10 @@ func (b *AgeBackend) Sealed() bool { return b.PassphrasePath == "" && b.Passphra
 
 func (b *AgeBackend) passphrase() (string, error) {
 	if b.PassphrasePath != "" {
+		passphrase, err := readPrivateFile(b.PassphrasePath)
+		if err != nil {
+			return "", err
+		}
 		// Deliberately noisy, mirroring FileBackend.warnUnsealed: this mode
 		// reports Sealed() == false (see its doc comment) for a real reason,
 		// and the moment that becomes background noise nobody notices is the
@@ -127,7 +131,7 @@ func (b *AgeBackend) passphrase() (string, error) {
 			"can read the master key file itself; this is NOT sealed against that adversary, "+
 			"only against one who reaches the database but not the filesystem (see "+
 			"AgeBackend.PassphrasePath's doc comment)", "backend", b.Name(), "path", b.PassphrasePath)
-		return readPrivateFile(b.PassphrasePath)
+		return passphrase, nil
 	}
 	if b.Passphrase != "" {
 		return b.Passphrase, nil

@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -75,7 +74,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 // serviceRolePool connects with the rights apiserver and vault really have.
 func serviceRolePool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	u, err := url.Parse(os.Getenv("DATABASE_URL"))
+	u, err := db.ParseAddress(os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
 	q := u.Query()
 	q.Set("role", "chuvar_app")

@@ -275,6 +275,7 @@ func TestOnePasswordBackendRejectsNonOpReference(t *testing.T) {
 	}
 	_, err := b.Unseal(context.Background())
 	require.ErrorContains(t, err, "not an op:// secret reference")
+	require.NotContains(t, err.Error(), "not-a-secret-reference", "it may be the secret itself")
 }
 
 // TestOnePasswordBackendMissingCLI exercises the real, un-stubbed lookup

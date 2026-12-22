@@ -77,7 +77,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	slog.Info("pushbridge: starting", "api", baseURL, "ntfy", ntfyURL, "topic", topic)
+	// Not the topic: whoever knows it can read every notification. Nor NTFY_URL, which
+	// may hold a password.
+	slog.Info("pushbridge: starting", "api", baseURL)
 	run(ctx, apiClient, notifier, webBaseURL)
 }
 

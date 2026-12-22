@@ -150,8 +150,8 @@ func (b *OnePasswordBackend) Unseal(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("custody: OnePasswordBackend.Reference is empty")
 	}
 	if !strings.HasPrefix(b.Reference, "op://") {
-		return nil, fmt.Errorf("custody: OnePasswordBackend.Reference %q is not an op:// "+
-			"secret reference", b.Reference)
+		return nil, errors.New("custody: the setting that ends in _1PASSWORD_REFERENCE is not an op:// secret reference " +
+			"(it is not shown, in case it is the secret)")
 	}
 	// Fail closed, loudly (CLAUDE.md principle 5) rather than silently
 	// letting a non-interactive `op` auth path stand in for the human-

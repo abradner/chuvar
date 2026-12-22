@@ -3,6 +3,7 @@ package custody
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -342,4 +343,16 @@ func TestAgeBackendRejectsEmptyPassphraseFile(t *testing.T) {
 	b := &AgeBackend{Path: keyPath, PassphrasePath: passPath}
 	_, err = b.Unseal(context.Background())
 	require.ErrorContains(t, err, "is empty")
+}
+
+// The passphrase itself, put where the path of its file belongs, must not be printed.
+func TestAgeBackend_DoesNotPrintAPassphraseGivenAsAPath(t *testing.T) {
+	var log bytes.Buffer
+	normal := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(normal)
+	b := &AgeBackend{Path: filepath.Join(t.TempDir(), "key.age"), PassphrasePath: "marker passphrase"}
+	_, err := b.Unseal(context.Background())
+	require.ErrorContains(t, err, "_PASSPHRASE_FILE")
+	require.NotContains(t, err.Error()+log.String(), "marker")
 }

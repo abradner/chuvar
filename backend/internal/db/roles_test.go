@@ -30,7 +30,7 @@ func connectAs(t *testing.T, adminPool *pgxpool.Pool, role string) *pgxpool.Pool
 		_, _ = adminPool.Exec(context.Background(), fmt.Sprintf("ALTER ROLE %s WITH NOLOGIN PASSWORD NULL", role))
 	})
 
-	u, err := url.Parse(testDatabaseURL(t))
+	u, err := ParseAddress(testDatabaseURL(t))
 	require.NoError(t, err)
 	u.User = url.UserPassword(role, pw)
 

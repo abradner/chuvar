@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -361,7 +360,7 @@ func TestPhraseFate(t *testing.T) {
 	require.ErrorIs(t, s.phraseFate(ctx, cause, saved), cause)
 	require.Equal(t, cause, s.phraseFate(ctx, cause, nil))
 
-	gone, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	gone, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
 	gone.Close()
 	s.st = store.New(gone)
@@ -557,7 +556,7 @@ func TestRun_ChecksTheTerminalAndTheSchema(t *testing.T) {
 	_, err = pool.Exec(ctx, "CREATE DATABASE "+empty)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DROP DATABASE IF EXISTS "+empty+" WITH (FORCE)") })
-	u, err := url.Parse(os.Getenv("DATABASE_URL"))
+	u, err := db.ParseAddress(os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
 	u.Path = "/" + empty
 	t.Setenv("DATABASE_URL", u.String())

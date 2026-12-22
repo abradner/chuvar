@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -30,7 +29,14 @@ var migrationsFS embed.FS
 // migrations — call Migrate separately so callers can control when schema changes
 // happen (e.g. skip it in tests that manage their own schema state).
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	if err := checkAddress(databaseURL); err != nil {
+		return nil, err
+	}
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, ErrAddress
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("db: creating connection pool: %w", redactPassword(err, databaseURL))
 	}
@@ -39,47 +45,6 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("db: pinging database: %w", redactPassword(err, databaseURL))
 	}
 	return pool, nil
-}
-
-// redactPassword removes the connection string's password from an error before
-// it escapes toward a log.
-//
-// Raised in review as a live leak: pgx's ParseConfigError was said to embed the
-// raw DSN, so a malformed connection string would put the password into every
-// command's fatal slog.Error. Checked before acting on it — pgx v5 already
-// sanitises the DSN itself, emitting `postgres://user:xxxxx@host/db`, so the
-// leak described does not currently exist.
-//
-// Kept anyway, as a cheap invariant rather than a fix. The property worth
-// holding is "the password does not appear in an error that reaches a log",
-// and today that depends entirely on a third party continuing to redact. This
-// layer means the property survives a pgx change, a different driver, or an
-// error path that formats the DSN some other way — which matters more than
-// usual here, because the whole point of loading the credential from a 0600
-// file (config.requireSecret) is to keep it out of readable places.
-//
-// Substring replacement rather than reconstructing the DSN: the password can be
-// echoed by any layer in any format, and the goal is that these bytes do not
-// appear in the output regardless of who wrote them.
-func redactPassword(err error, databaseURL string) error {
-	if err == nil {
-		return nil
-	}
-	u, parseErr := url.Parse(databaseURL)
-	if parseErr != nil || u.User == nil {
-		// Unparseable, so the password can't be located to remove it. The DSN
-		// itself may still be embedded in err, so say nothing more about it.
-		return errors.New("connection string is malformed (details withheld: they may contain the password)")
-	}
-	pw, ok := u.User.Password()
-	if !ok || pw == "" {
-		return err
-	}
-	msg := strings.ReplaceAll(err.Error(), pw, "[REDACTED]")
-	if msg == err.Error() {
-		return err
-	}
-	return errors.New(msg)
 }
 
 // ErrSchemaNotCurrent reports a database whose schema is behind the migrations
@@ -197,7 +162,7 @@ func migrator(databaseURL string) (*migrate.Migrate, func(), error) {
 	if err != nil {
 		// Close the source we opened; m.Close() would have owned it on success.
 		source.Close() //nolint:errcheck // nothing useful to do with this error
-		return nil, nil, fmt.Errorf("db: initializing migrator: %w", err)
+		return nil, nil, fmt.Errorf("db: initializing migrator: %w", redactPassword(err, databaseURL))
 	}
 	return m, func() { m.Close() }, nil
 }
@@ -223,21 +188,13 @@ func Migrate(databaseURL string) error {
 
 // toPgx5URL rewrites a postgres:// or postgresql:// URL to the pgx5:// scheme that
 // the golang-migrate pgx/v5 driver (imported for its side-effecting init/
-// registration above) expects. Parses with net/url rather than a raw string-prefix
-// check, so it doesn't silently mishandle query params, IPv6 hosts, or an
-// unrecognized scheme — a garbled connection string that fails downstream with a
-// confusing driver error is worse than failing here with a clear one.
+// registration above) expects.
 func toPgx5URL(databaseURL string) (string, error) {
-	u, err := url.Parse(databaseURL)
+	u, err := ParseAddress(databaseURL)
 	if err != nil {
-		return "", fmt.Errorf("db: parsing DATABASE_URL: %w", err)
+		return "", err
 	}
-	switch u.Scheme {
-	case "postgres", "postgresql":
-		u.Scheme = "pgx5"
-	default:
-		return "", fmt.Errorf("db: unsupported DATABASE_URL scheme %q (expected postgres:// or postgresql://)", u.Scheme)
-	}
+	u.Scheme = "pgx5"
 	return u.String(), nil
 }
 

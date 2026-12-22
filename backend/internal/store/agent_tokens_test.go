@@ -232,7 +232,7 @@ func TestAuthenticateAgentToken_TouchFailureIsReturnedNotMaskedAsAuthenticated(t
 	url := os.Getenv("DATABASE_URL")
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
-		t.Fatalf("pgxpool.ParseConfig() error = %v", err)
+		t.Fatal("pgxpool.ParseConfig() cannot read DATABASE_URL") // its error may quote the password
 	}
 	cfg.MaxConns = 1
 	// A short lock_timeout, set once per connection (this pool only ever

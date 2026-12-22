@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"net/url"
 	"os"
 	"testing"
 
@@ -97,7 +96,7 @@ func TestCheckSchema_CreatesNoTablesOnAVirginDatabase(t *testing.T) {
 	// a DATABASE_URL pointing at any other database name would make the replace a
 	// no-op, and this probe would run against the migrated admin database instead
 	// of a virgin one — gutting the invariant it exists to guard.
-	u, err := url.Parse(adminURL)
+	u, err := ParseAddress(adminURL)
 	require.NoError(t, err)
 	u.Path = "/" + scratch
 	probeURL := u.String()
