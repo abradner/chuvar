@@ -27,6 +27,30 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — The audit log is append-only for every service role
+
+**No role a service connects as can update, delete or truncate `audit_log`.**
+
+**Context.** The 2026-08-07 roles gave `chuvar_app` full DML on every table,
+`audit_log` included, while the other two roles could only append to it. So the
+process that writes most of the trail could also rewrite it.
+
+**What was decided.** Revoke all three from `chuvar_app`. It keeps `SELECT`,
+because it is the service that will read the trail. A test checks every
+`chuvar_*` role, so a later role is held to the same rule.
+
+**Rejected alternative.** A trigger that raises on update or delete would also
+bind the owner, but the owner can drop the trigger, so it would add a step and
+not a boundary.
+
+**Accepted cost.** The owner's credential and a superuser shell can still change
+the trail. Detecting that is issue #84.
+
+**Status:** standing; narrows the "full DML" given to `chuvar_app` by the
+2026-08-07 roles entry.
+
+---
+
 ## 2026-12-22 — Sealed vault: how the 2026-08-01 commitment is built
 
 **Fact content, summaries, embeddings, staged diffs and grant-request

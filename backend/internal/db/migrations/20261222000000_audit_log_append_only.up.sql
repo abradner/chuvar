@@ -1,0 +1,12 @@
+-- chuvar_app received UPDATE and DELETE on audit_log from the blanket grant in
+-- least_privilege_roles, so a process holding apiserver's database credential
+-- could rewrite or erase the record of what it did. chuvar_agent and
+-- chuvar_broker were only ever given INSERT.
+--
+-- Nothing in the application updates or deletes audit rows, and the foreign keys
+-- from audit_log have no ON DELETE action, so no other table's delete reaches
+-- them either. SELECT stays: apiserver is the service that will read the trail.
+--
+-- This binds the role, not the owner: cmd/migrate's credential and a superuser
+-- shell can still change anything.
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM chuvar_app;
