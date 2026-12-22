@@ -35,7 +35,8 @@ data keys; any single enrolled factor unwraps the root key; `apiserver` unlocks
 at boot with a human present. Search moves into `apiserver`'s memory and ranks
 only the facts a grant already permits.**
 
-This entry settles the design. **None of it is enforced by this entry**: until
+This entry settles the design, except for two points marked *proposed* below,
+which wait for the operator's decision (note of 2026-12-22). **None of it is enforced by this entry**: until
 the implementing changes land, fact content is stored readable, and the
 "Status" line below says which parts have shipped.
 
@@ -70,11 +71,13 @@ and credential metadata.
    plaintext key file) is refused unless the operator overrides it for
    development, and an overridden deployment is not human-gated.
 2. *Wrapped keys live in the database*, beside what they protect; the material
-   that unwraps them never does. No human-chosen passphrase wraps a key there,
-   because a stolen copy of the database would then be open to offline
-   guessing. This replaces the "master password" factor named in the
-   2026-08-01 trust-boundary entry; a passphrase may still protect the custody
-   key's own file, which is not in the database.
+   that unwraps them never does.
+
+   **Proposed, awaiting the operator's decision (2026-12-22):** no human-chosen
+   passphrase wraps a key there, because a stolen copy of the database would
+   then be open to offline guessing. This would replace the "master password"
+   factor named in the 2026-08-01 trust-boundary entry; a passphrase may still
+   protect the custody key's own file, which is not in the database.
 3. *Unlock is a terminal prompt or 1Password.* There is no network unlock.
 4. *`apiserver` seals existing rows at boot*, since it is the process that
    holds the key. `brokerd` never holds the vault key.
@@ -89,9 +92,10 @@ and credential metadata.
    `tsvector`, checked against the SQL ranking on a fixed set of queries.
 8. *One data key for the whole vault*, separate from the one for reviewer
    secrets.
-9. *Retiring a wrapping keeps its row and clears its wrapped bytes.* The
-   history survives, and the retired factor no longer opens the live database.
-   It still opens any older copy of that wrapping (a backup, the write-ahead
+9. **Proposed, awaiting the operator's decision (2026-12-22):** *retiring a
+   wrapping keeps its row and clears its wrapped bytes.* The history survives,
+   and the retired factor no longer opens the live database. Clearing cannot be
+   undone. The retired factor still opens any older copy of that wrapping (a backup, the write-ahead
    log, a page not yet reused), and through it the same data key. Retiring is
    housekeeping, not an answer to a stolen factor: that needs a new root key,
    a new data key and the data sealed again, and even then the older copies

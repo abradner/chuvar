@@ -612,9 +612,9 @@ the broker.
 *Update 2026-12-22:* the mechanism is settled in `docs/decisions.md` (2026-12-22), which also
 answers the audit-row question above (they carry no fact content) and corrects the timing note:
 fact text, summaries and staged diffs are readable columns today, and the stub's vectors are
-derived from the content, so sealing has a backfill to do. It also supersedes two points of the
-2026-08-01 entries: no master password wraps a key in the database, and the vault no longer waits
-for the rest of the zero-ambient floor.
+derived from the content, so sealing has a backfill to do. It also supersedes one point of the
+2026-08-01 entries: the vault no longer waits for the rest of the zero-ambient floor. A second is
+proposed and awaits the operator's decision: that no master password wraps a key in the database.
 
 ### 2026-08-09 — Architecture confirmed: shared consent plane, separate execution plane
 
