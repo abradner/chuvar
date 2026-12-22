@@ -1,8 +1,8 @@
 // Package embed provides the Embedder interface used by the bouncer's dedupe step,
 // plus a deterministic stub implementation for v0. This is an interface rather than
 // a bare function because we already know there's a second, real implementation
-// coming (Bedrock in production, per the Notion design doc) — not speculative
-// abstraction for a hypothetical future need.
+// coming (a locally served model, per docs/curation-model-spike.md) — not
+// speculative abstraction for a hypothetical future need.
 package embed
 
 import (
@@ -29,12 +29,16 @@ type Embedder interface {
 // space, only near-identical text does.
 //
 // Despite the name, this isn't test-only code that happens to live in mainline: it
-// is the actual v0 runtime Embedder, wired into both cmd/mcpserver and
-// cmd/apiserver today (see those files' `emb := embed.Stub{}`), not just used from
-// _test.go files. It exists so the dedupe/retrieval pipeline has something to run
-// against before the Research track (Notion: "Research — Scope Classifier & Dedup
-// Model") lands a real model. Swap it out behind the Embedder interface when that
-// lands; nothing downstream should need to change.
+// is the actual v0 runtime Embedder, wired into cmd/apiserver today (its
+// `emb := embed.Stub{}`), not just used from _test.go files. cmd/mcpserver holds
+// no Embedder: it is an HTTP client of apiserver. The stub exists so the
+// dedupe/retrieval pipeline has something to run against before a real model
+// lands. Swap it out behind the Embedder interface when that happens.
+//
+// Its vectors are not safe to treat as opaque. They come from an unkeyed hash of
+// the text, so anyone holding one can confirm a guess at the content by embedding
+// the guess. They belong with the content they were made from when that is sealed
+// at rest (docs/decisions.md, 2026-12-22).
 type Stub struct{}
 
 func (Stub) Embed(_ context.Context, text string) ([]float32, error) {

@@ -95,7 +95,7 @@ scoring, same rule, new layer.
 `ingest → classify → dedupe → stage → approve → commit` is real code today, running as a plain
 Go state machine over `staged_diffs`, not a Temporal workflow. The `Classifier` and `Embedder`
 are interfaces with a naive/deterministic stub implementation, because we already know we need a
-second implementation later (Bedrock in production, per `docs/architecture.md`) — that's why they're
+second implementation later (a locally served model, per `docs/curation-model-spike.md`) — that's why they're
 interfaces and not a bare function; it's not speculative abstraction, the second caller is already
 decided. Don't wire in a real Temporal cluster or a real embedding provider without checking with
 the user first — both are explicit two-way doors, deliberately left open per current direction.
@@ -108,8 +108,11 @@ Don't add a hardcoded scope registry or CHECK constraint that bakes in a specifi
 ### 3.5 Sealed at Rest Is Committed
 Decided 2026-08-01 (rationale: broker page decision log): fact content, embeddings, and staged
 diffs become **ciphertext at rest**; the consent plane (grants, scopes, audit) stays plaintext
-because it must remain SQL-enforceable. The design ticket (E7) gates the real embedder — the
-current `embed.Stub{}` state means no plaintext-vector debt exists yet, and none may be created.
+because it must remain SQL-enforceable. The mechanism was settled 2026-12-22 (`docs/decisions.md`).
+**Stated, not enforced yet:** `facts.content`, `facts.summary`, `content_tsv`,
+`staged_diffs.content` and `grant_requests.justification` are readable columns today, and `embed.Stub{}` vectors are derived from an
+unkeyed hash of the content, so they count as content too. Sealing them (issue #85) gates the
+real embedder: no real model's vectors may be stored before it lands.
 Operationally, starting now:
 
 - **Never add a new plaintext-content or plaintext-secret surface** (a new column, table, export,

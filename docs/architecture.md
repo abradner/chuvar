@@ -194,9 +194,22 @@ plug in ParadeDB, `pg_textsearch`, Qdrant, or a managed vector store behind
 that same interface if a real workload ever justifies it — without CE ever
 depending on any of them.
 
-**Agentic layer:** the production embedder target is AWS Bedrock; a tiny
-in-memory model stands in for prototyping today (see `AGENTS.md` §3.3 for
-why that's an interface, not a shortcut).
+*Superseded in part, 2026-12-22:* sealing content at rest moves ranking out of
+SQL and into `apiserver`'s memory, with BM25 in place of `tsvector`. Postgres
+stays the only source of truth and the scope filter stays in SQL, ahead of
+ranking. The SQL retrieval described above is what runs until that ships. See
+[decisions.md](decisions.md).
+
+**Agentic layer:** a deterministic stub with no sense of meaning stands in
+for the embedder today (see `AGENTS.md` §3.3 for why that's an interface, not
+a shortcut). The Community Edition default is planned to be a small local
+model served over loopback, chosen by measurement in
+[curation-model-spike.md](curation-model-spike.md), so that fact content need
+not leave the machine to be indexed. This replaces an earlier plan that named
+AWS Bedrock as the production embedder; hosted providers remain possible
+behind the same interface (issue #107). None of this is wired in yet: sealing
+content and vectors at rest comes first
+([decisions.md](decisions.md), 2026-12-22).
 
 ## Competitive codebase mining
 
