@@ -469,14 +469,20 @@ run the same command again.
    the new key and the phrase have each opened the vault. If the vault has no
    phrase, `retire` refuses; make one first with `vault new-recovery-phrase`, or
    put `-without-recovery-phrase` before the id.
-4. Make a new database backup. **Keep the old key, offline, until every backup
-   made before step 3 is gone**: those open only with the old key or with the
+4. Run `go run ./cmd/migrate` again, as the database owner. Until then Postgres's files
+   still hold a copy that the old key opens. Check that it says that no copy is left.
+5. Make a new database backup. **Keep the old key, offline, until every backup
+   made before step 4 is gone**: those may open only with the old key or with the
    recovery phrase of that time. A backup made before the first `vault init` opens
    only with the custody key of that time, never with a phrase.
 
 `vault status` lists every key and which are still active. Look for any you do not
 recognise: someone who once held a key could have added one of their own.
 `vault retire` refuses the key you are using, so a working key always remains.
+
+If you retired a key or replaced the recovery phrase before `cmd/migrate` did step 4,
+run it once now, and make a new backup after it. Until then the old key or phrase may
+still open a copy of the database's files, also one made since you retired it.
 
 **This does not undo a theft.** Someone who has the old key *and* a copy of the
 database from before you retired it can still open that copy, and the data keys in
@@ -493,10 +499,35 @@ they hold no longer approve anything. Someone who can write to the database as
 go run ./cmd/vault new-recovery-phrase
 ```
 
-The earlier phrase stops working at the same moment, except on older backups. Keep
-it until those are gone. To check that you still have a working phrase, run
+The earlier phrase stops working at the same moment, except on older copies. Run
+`go run ./cmd/migrate` again and make a new backup, as in steps 4 and 5 above. Keep the
+earlier phrase until every older backup is gone. To check that you still have a working phrase, run
 `vault recover` with your current custody key configured: it answers "The recovery
 phrase works".
+
+### What stays on the disk
+
+Postgres does not erase a value when chuvar replaces or clears it. Where the old one
+can still be, and what removes it:
+
+| Place | What removes it |
+|---|---|
+| The tables with the vault's locked keys, and Postgres's statistics | `cmd/migrate`, each time it runs. If Postgres kept old rows, it says so, and what to look for. |
+| The other tables | `VACUUM (FULL, VERBOSE)` on the table, as the owner, with chuvar stopped. It has to report 0 dead row versions that cannot be removed. |
+| The write-ahead log | Nothing chuvar runs. Postgres overwrites it in time, which can take very long on a quiet database. A copy of the data directory includes it, so make backups with `pg_dump`. An archive of it, if you set one up, keeps it for as long as the archive exists. |
+| Freed disk space | Nothing chuvar runs. It lasts until something else uses the space. |
+| Postgres's own log | Nothing chuvar runs. It can hold parts of a row when storing it fails, and whole values if you turn statement logging on. Leave that off. |
+
+So if someone could get at the disk later, do not rely on cleaning up. Move to a new
+database on fresh, encrypted storage: a dump carries only the current values, none of
+these. It does not carry the `chuvar_*` roles, so create those first. Destroy the old
+storage only after the restore has finished without an error, `apiserver` has started on
+the new database, and `vault recover` has accepted the recovery phrase there. This guide
+has no tested steps for the move yet.
+
+If someone may already have a copy, moving is not enough. The data keys that they can
+open in it are the ones the new database uses too, and chuvar cannot replace those yet
+(issue #166). Do what "This does not undo a theft", above, says.
 
 ### If the custody key is lost
 
