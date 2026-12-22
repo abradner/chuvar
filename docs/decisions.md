@@ -27,6 +27,103 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-22 — Tripwires: what stops chuvar, and what it will not notice
+
+**While `apiserver` is unlocked, any connection to its database that is not one of
+chuvar's own services stops it: it destroys its keys, records why, and exits. So
+does one of its own queries being refused for lack of rights. Starting again takes
+the custody key and an acknowledgement. Nothing of this is built yet.**
+
+**Context.** The 2026-08-01 trust-boundary entry decided that suspected attacks
+cause an outage. Issue #84 lists signals that a healthy deployment never
+produces. This entry settles how they are detected, after testing the Postgres
+parts on version 18.
+
+**What trips.**
+1. *A connection to chuvar's database that no service made.* Two checks, because
+   each misses something. A login trigger in the database reports every new
+   connection, however short. `apiserver` also lists the open connections, at
+   unlock and every few seconds, which finds a superuser who switched the trigger
+   off. Only a superuser can do that.
+2. *`apiserver`'s own password used by something else.* The role name cannot show
+   that, so `apiserver` compares each connection's process id with those of its
+   own pool.
+3. *A query of `apiserver`'s own refused for lack of rights.* Its queries never
+   need a right it does not have.
+4. *Losing the connection that watches.* Whoever can cut it could otherwise log in
+   unseen before it is back.
+5. *A gap in the audit log.* Designed later, with its own entry.
+
+Four things look foreign and are not. Postgres's own workers have no user name.
+Parallel workers name the process they work for. A new connection of the pool is
+reported before `apiserver` learns its process id, so an unknown one is judged
+only when the pool has finished connecting. And a process id stays known until
+Postgres has closed the connection, not only until the pool has let go of it.
+
+**When it is armed.** From unlock until `apiserver` exits, by an advisory lock
+held on the watching connection. No chuvar setting, table row or request arms or
+disarms it, so an agent has none to change. The trigger is created so that it also
+fires for sessions that call themselves replicas. `apiserver` checks at unlock and
+with every list of connections that the trigger exists and is enabled, and that
+event triggers are not switched off for the server, the database or a role. A
+superuser can do that, and the trigger still looks enabled. `apiserver` has to look
+in Postgres's stored settings, because its own open connection keeps the old value.
+It refuses to unlock if any of that fails or a foreign connection is open.
+
+**While it is not armed**, the trigger still records every connection. At unlock,
+`apiserver` shows the operator those made since it last ran, by role and time. A
+migration is expected there; anything unknown is not.
+
+**What happens on a trip**, in this order: destroy the keys, write a row to
+`tripwire_events`, tell `brokerd` to destroy its signing key, exit with its own
+exit code. A failure in a later step never delays the first. No service role can
+change or delete those rows. `apiserver` then refuses to start until the operator
+names the event they are acknowledging. If the database cannot be reached, there
+is no row and nothing to acknowledge: only the log and the exit code tell.
+
+**Rejected alternatives.**
+- *A separate watcher process.* It would notice that `apiserver` was killed, and
+  could act on what happens afterwards. But a killed `apiserver` holds no keys, the
+  record above covers that time, and the watcher would be one more thing to run
+  and protect.
+- *A trigger on writes to `schema_migrations`*, from issue #84. Whoever can write
+  that table has to connect first, and that already trips.
+- *Unusual volume or timing.* On a deployment with one operator it would mostly
+  stop the operator.
+
+**Accepted costs.**
+- `cmd/migrate`, every `vault` command, `psql` and `pg_dump` need `apiserver`
+  stopped first. A backup made by dumping the database therefore needs downtime.
+  A second `apiserver` on the same database stops the first.
+- Restarting Postgres stops `apiserver`, and a human has to unlock it again.
+- A health check must not name chuvar's database. `pg_isready -d chuvar`, as in
+  `docker-compose.yml` today, can count as a login, and did in the test. It will
+  point at `postgres` instead.
+- No connection pooler can sit between the services and Postgres.
+- Creating the trigger takes a superuser, so the migration that adds it cannot run
+  as a lesser owner. If the trigger itself fails, nobody can log in until a
+  superuser connects with event triggers switched off.
+- With an unsealed custody backend, a restart needs no human, so only the
+  acknowledgement stands between a trip and carrying on.
+
+**What it will not notice.**
+- What a connection did while `apiserver` was stopped. The operator sees that there
+  was one, not what it changed.
+- A superuser who switches the trigger off, for one session or for the whole
+  database, and is gone before the next check.
+- Someone reading Postgres's files, copying them through the replication protocol,
+  or connecting to another database on the same server. Sealing is the defence
+  there, once the readable columns are gone.
+- Failed password attempts.
+- Misuse through `apiserver`'s own interface with a valid token. Grants and the
+  audit log are the defence there.
+- Someone using `brokerd`'s password, or a query of `brokerd`'s being refused,
+  until `brokerd` makes the same checks.
+
+**Status:** proposed; becomes standing when merged. Tracked in issue #84.
+
+---
+
 ## 2026-12-22 — Sealed copies are written beside the readable columns first
 
 **Every new fact, proposal and grant-request justification is stored twice: readable,

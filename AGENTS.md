@@ -70,6 +70,8 @@ Two rules fall out of it, operationally:
   elsewhere — never add a new root of trust to an agent-reachable environment.
 - **Tripwires are fail-closed.** When attack-shaped access is detected, the response is an
   outage — zeroize data-keys, seal, halt, require human re-unlock — never just a log line.
+  **Stated, not enforced yet:** nothing is detected today. What will count, and what will not be
+  noticed, is in `docs/decisions.md`, 2026-12-22 (issue #84).
 
 ### 3.1 No Direct Writes, Ever
 The MCP server exposes no deterministic write endpoint. `propose_write` stages a diff in
