@@ -392,8 +392,8 @@ would never be accepted. Take a database backup first. An older `apiserver` cann
 afterwards, and restoring that backup is the only way back.
 
 A version from before device secrets were tied to their devices (2026-12-22) may
-have run `vault init`, or enrolled a device after it. Codes from the devices that
-were enrolled by then are refused.
+have run `vault init`, or enrolled a device after it. Codes are refused for every
+device enrolled before that `init`, and for any that version enrolled.
 Use a passkey to add a device again, or follow "Recovery: every enrolled device is
 lost" below.
 
