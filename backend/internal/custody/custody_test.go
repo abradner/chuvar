@@ -17,6 +17,7 @@ func newTestKey(t *testing.T) *Key {
 	require.NoError(t, err)
 	k, err := NewKey(raw)
 	require.NoError(t, err)
+	t.Cleanup(k.Destroy)
 	return k
 }
 
@@ -177,7 +178,7 @@ func TestMasterKeyRotationPreservesSealedData(t *testing.T) {
 	oldMaster := newTestKey(t)
 	dekRaw, err := GenerateKey()
 	require.NoError(t, err)
-	dek, err := NewKey(dekRaw)
+	dek, err := NewKey(bytes.Clone(dekRaw)) // NewKey clears what it is given
 	require.NoError(t, err)
 
 	sealed, err := dek.Seal([]byte("enrolled secret"))

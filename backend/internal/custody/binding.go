@@ -87,8 +87,8 @@ func (k *Key) OpenAAD(blob []byte, b Binding) ([]byte, error) {
 // WrapAAD is Wrap with a Binding: a wrapped key copied onto another row of its
 // table does not unwrap there.
 func (k *Key) WrapAAD(dek []byte, b Binding) ([]byte, error) {
-	if len(dek) != KeyLen {
-		return nil, ErrKeyLen
+	if err := checkKeyMaterial(dek); err != nil {
+		return nil, err
 	}
 	return k.SealAAD(dek, b)
 }

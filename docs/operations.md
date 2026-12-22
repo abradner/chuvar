@@ -353,6 +353,24 @@ To proceed, re-enrolment must be a decision rather than a side effect:
 
 ---
 
+### Keys in memory
+
+`apiserver` and `brokerd` switch off core files at boot and, on Linux, mark
+themselves non-dumpable, so another process of the same user cannot attach a
+debugger or read their memory and environment through `/proc`. To debug one of
+them on Linux you need root, or a build without that call. If either protection
+fails to apply, the process does not start.
+
+**On macOS there is no equivalent wired up.** `apiserver` logs a warning at boot
+and runs anyway: use macOS for development only.
+
+Each key has one copy in a locked page that does not reach swap. Other copies
+can: the ones Go makes while encrypting, the signer `brokerd` keeps for its whole
+life, a typed passphrase, and all decrypted content. Use encrypted swap.
+
+An error at boot naming the locked-memory limit means `ulimit -l` (systemd:
+`LimitMEMLOCK=`) is too low. Each key needs one memory page.
+
 ## brokerd's signing key
 
 `brokerd` (the Agent Capability Broker, issues #95/#79) holds one decrypted

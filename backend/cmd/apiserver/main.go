@@ -24,6 +24,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/embed"
+	"github.com/abradner/chuvar/backend/internal/memhygiene"
 	"github.com/abradner/chuvar/backend/internal/store"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
@@ -36,6 +37,12 @@ func main() {
 }
 
 func run() error {
+	// Before anything reads configuration or a key: it protects only what comes
+	// after it.
+	if err := hardenProcess(); err != nil {
+		return err
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -136,6 +143,20 @@ func run() error {
 	}
 
 	return runServers(cfg.RequestTimeout, allowedOrigin, server, agentServer)
+}
+
+// hardenProcess stops other processes of the same user from reading this one's
+// memory, where the platform allows it, and says so when it does not.
+func hardenProcess() error {
+	protection, err := memhygiene.HardenProcess()
+	if err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
+	if !protection.NonDumpable {
+		slog.Warn("apiserver: this platform has no protection against another process of the same user " +
+			"reading this one's memory, keys and decrypted content included; use Linux for anything but development")
+	}
+	return nil
 }
 
 // runServers runs the reviewer and agent listeners concurrently and blocks
@@ -253,6 +274,8 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	if err != nil {
 		return nil, fmt.Errorf("apiserver: master key: %w", err)
 	}
+	// Only the data keys are needed from here on.
+	defer master.Destroy()
 
 	dek, err := store.New(pool).LoadOrCreateDataKey(ctx, master, store.DataKeyPurposeSecrets)
 	if err != nil {
