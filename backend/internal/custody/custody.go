@@ -81,25 +81,36 @@ func GenerateKey() ([]byte, error) {
 // survive process restarts and be coordinated across whoever holds the key,
 // and getting that wrong silently destroys GCM's security. Random 96-bit
 // nonces are safe well past any volume chuvar will see for a single key.
+//
+// Seal does not tie the value to where it is stored. For anything kept in a
+// database row, use SealAAD.
 func (k *Key) Seal(plaintext []byte) ([]byte, error) {
+	return k.seal(plaintext, nil)
+}
+
+func (k *Key) seal(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, k.aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("custody: nonce: %w", err)
 	}
 	// Seal appends to its first argument, so passing the nonce itself both
 	// prefixes the output and avoids a second allocation.
-	return k.aead.Seal(nonce, nonce, plaintext, nil), nil
+	return k.aead.Seal(nonce, nonce, plaintext, aad), nil
 }
 
 // Open reverses Seal. A failure here means the blob was produced under a
 // different key or has been tampered with; both are fatal to the caller, and
 // neither is distinguishable from the other by design.
 func (k *Key) Open(blob []byte) ([]byte, error) {
+	return k.open(blob, nil)
+}
+
+func (k *Key) open(blob, aad []byte) ([]byte, error) {
 	ns := k.aead.NonceSize()
 	if len(blob) < ns {
 		return nil, errors.New("custody: sealed blob is shorter than its nonce")
 	}
-	plaintext, err := k.aead.Open(nil, blob[:ns], blob[ns:], nil)
+	plaintext, err := k.aead.Open(nil, blob[:ns], blob[ns:], aad)
 	if err != nil {
 		return nil, fmt.Errorf("custody: open: %w", err)
 	}
