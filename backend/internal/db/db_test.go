@@ -16,12 +16,17 @@ func TestToPgx5URL(t *testing.T) {
 		{
 			name: "postgres scheme",
 			in:   "postgres://user:pass@localhost:5433/chuvar?sslmode=disable",
-			want: "pgx5://user:pass@localhost:5433/chuvar?sslmode=disable",
+			want: "pgx5://user:pass@localhost:5433/chuvar?search_path=public&sslmode=disable",
 		},
 		{
 			name: "postgresql scheme",
 			in:   "postgresql://user:pass@localhost:5433/chuvar",
-			want: "pgx5://user:pass@localhost:5433/chuvar",
+			want: "pgx5://user:pass@localhost:5433/chuvar?search_path=public",
+		},
+		{
+			name: "a search path of its own",
+			in:   "postgres://user:pass@localhost:5433/chuvar?search_path=other",
+			want: "pgx5://user:pass@localhost:5433/chuvar?search_path=public",
 		},
 		{
 			name:    "unsupported scheme",

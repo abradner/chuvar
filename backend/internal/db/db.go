@@ -25,10 +25,30 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+// searchPath is where chuvar's tables are. By default a schema named after the role would come first, and the address
+// or a setting on the role could name others.
+const searchPath = "public"
+
 // Open connects to Postgres and returns a ready-to-use pool. It does not run
 // migrations — call Migrate separately so callers can control when schema changes
 // happen (e.g. skip it in tests that manage their own schema state).
+//
+// It returns ErrPlanted if someone but the owner has or can make things in public. Every program of
+// chuvar's connects here, so none runs anything on such a database.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	pool, err := open(ctx, databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPlanted(ctx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
+// open connects without that check.
+func open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err := checkAddress(databaseURL); err != nil {
 		return nil, err
 	}
@@ -36,6 +56,7 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, ErrAddress
 	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = searchPath
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("db: creating connection pool: %w", redactPassword(err, databaseURL))
@@ -167,6 +188,9 @@ func migrator(databaseURL string) (*migrate.Migrate, func(), error) {
 	return m, func() { m.Close() }, nil
 }
 
+// ErrNothingDone means that Migrate stopped before it changed or ran anything.
+var ErrNothingDone = errors.New("db: nothing was changed")
+
 // Migrate applies all pending up-migrations embedded in this package. Safe to call
 // on every process start: a no-op if the schema is already current.
 //
@@ -174,6 +198,15 @@ func migrator(databaseURL string) (*migrate.Migrate, func(), error) {
 // cmd/apiserver and cmd/migrate, which run inside the trust boundary; it is not
 // appropriate for cmd/mcpserver — see CheckSchema.
 func Migrate(databaseURL string) error {
+	if _, err := ParseAddress(databaseURL); err != nil {
+		return fmt.Errorf("%w: %w", ErrNothingDone, err)
+	}
+	// The migrations' library connects by itself.
+	pool, err := Open(context.Background(), databaseURL)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNothingDone, err)
+	}
+	pool.Close()
 	m, closeFn, err := migrator(databaseURL)
 	if err != nil {
 		return err
@@ -188,13 +221,16 @@ func Migrate(databaseURL string) error {
 
 // toPgx5URL rewrites a postgres:// or postgresql:// URL to the pgx5:// scheme that
 // the golang-migrate pgx/v5 driver (imported for its side-effecting init/
-// registration above) expects.
+// registration above) expects, with the same search path as Open.
 func toPgx5URL(databaseURL string) (string, error) {
 	u, err := ParseAddress(databaseURL)
 	if err != nil {
 		return "", err
 	}
 	u.Scheme = "pgx5"
+	options := u.Query()
+	options.Set("search_path", searchPath)
+	u.RawQuery = options.Encode()
 	return u.String(), nil
 }
 

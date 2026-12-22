@@ -131,7 +131,7 @@ func TestAddress_WhatOnlyMigrateRefuses(t *testing.T) {
 			_, err := Open(context.Background(), address)
 			require.ErrorContains(t, err, "127.0.0.1:1")
 			require.NotContains(t, err.Error(), marker)
-			require.Equal(t, ErrAddress, Migrate(address))
+			require.EqualError(t, Migrate(address), ErrNothingDone.Error()+": "+ErrAddress.Error())
 		})
 	}
 }

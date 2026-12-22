@@ -273,10 +273,10 @@ one. chuvar has no tested steps for this yet, so keep the old server's storage u
 
 A dump has chuvar's tables and the rights on them, but not the roles that have those rights: these belong to the
 server. Without the roles, the restore reports errors and leaves the rights out. So create them first, as the owner. With your
-own `psql`, keep `-v ON_ERROR_STOP=1 -1`: then it stops at the first error and changes nothing.
+own `psql`, keep `-v ON_ERROR_STOP=1 -1 -f -`: then it stops at the first error and changes nothing.
 
 ```sh
-docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar <<'SQL'
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar -f - <<'SQL'
 CREATE ROLE chuvar_app NOLOGIN;
 CREATE ROLE chuvar_agent NOLOGIN;
 CREATE ROLE chuvar_broker NOLOGIN;
@@ -302,6 +302,9 @@ docker compose exec -T postgres pg_restore -U chuvar -d chuvar --exit-on-error <
 That is for a dump made with `docker compose exec -T postgres pg_dump -U chuvar -Fc chuvar > chuvar.dump`. Afterwards run
 `cmd/migrate` with the owner's address and its new password, and give `chuvar_app` and `chuvar_broker` their passwords as in
 "Provisioning", above. Leave out `chuvar_agent` there: nothing uses it.
+
+If `cmd/migrate` refuses because of the schema `public`, the dump usually comes from a database that was once on Postgres 14 or older: see "When
+chuvar refuses because of the schema public", below.
 
 **If you have already restored it without the roles**, create them now, and restore again into an empty database. Creating them alone does not
 bring the rights back.
@@ -766,6 +769,7 @@ run the command again.** It then says which key works, and asks what step 3 desc
 finished, only the new ones do. Once every key was replaced, it replaces them again only
 with `-again`. If that run is cut off, repeat it with `-again`. After a run that was cut off it can
 say that the new key was there already. That is expected, as long as you made that key for this.
+It asks about `-again` only while the key that it made is in use. With another key, that warning about the new key is all you get.
 
 It locks the tables while it works and needs free disk space for a second copy of every
 sealed value. It changes nothing if it finds a value that does not open, because sealing
@@ -900,6 +904,105 @@ life, a typed passphrase, and all decrypted content. Use encrypted swap.
 
 An error at boot naming the locked-memory limit means `ulimit -l` (systemd:
 `LimitMEMLOCK=`) is too low. Each key needs one memory page.
+
+## When chuvar refuses because of the schema public
+
+chuvar's tables are in the schema `public`. A function, an operator or a trigger that another role puts there can end up
+running with the rights of whoever is connected, and for `cmd/migrate` that is the owner. So none of chuvar's programs
+uses the database while other roles can make things in `public`, or while something there belongs to one. The message
+lists what it found, and nothing was changed:
+
+    other roles have, or can make, things in the schema public …: every role (PUBLIC) can create things in public
+
+"The owner" here is the owner of the database, a superuser, or a role that may become one of them with `SET ROLE`. `chuvar_app`,
+`chuvar_agent` and `chuvar_broker` never are.
+
+Postgres 15 and later do not let every role create things there. But a database keeps the old setting when it comes from
+Postgres 14 or older, by `pg_upgrade` or from a dump. chuvar itself needs Postgres 18. If yours is older, make a dump and restore it on a
+server with 18 ("Restoring a dump on another server", above).
+
+**If the message begins with `SOMETHING CHANGED`, or speaks of a transaction that is open,** go to the end of this section first.
+
+**If you came from another section,** such as "If a key was stolen", or have just restored a dump: do these steps too, but **don't start chuvar** in step 7. Go
+back to where you were instead. Leave out step 4 of "Shut everyone else out" if you have just done it, unless the message speaks of a
+transaction that is open: then someone may have the new passwords too. A role that has its new password already may log in again in step 6 there.
+
+1. **Follow "Shut everyone else out", under "Least-privilege database roles" above, up to its step 5**, before you change anything. What someone has begun can still
+   arrive after you took their right away, and a session can keep a role that it no longer has. Steps 2 to 6 here are the work that its
+   step 5 speaks of. Do them in `psql`, as a superuser if you have one, otherwise as the owner, and begin with this line. It keeps your own commands from
+   using anything in `public`, so name the schema everywhere:
+
+   ```sql
+   SET search_path = pg_catalog, pg_temp;
+   ```
+
+   If that step also sends you to "Take back what a thief gave themselves", do that after step 6 here, in a new `psql`.
+
+2. **Take the right away.** Use the role that the message names:
+
+   ```sql
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+   ```
+
+   If Postgres warns that `no privileges could be revoked`, nothing has changed: `public` belongs to another role, as it does in a database
+   from Postgres 14 or older. A superuser has to run this once, and then the owner can do it. If only the company that hosts your
+   Postgres has one, ask them:
+
+   ```sql
+   ALTER SCHEMA public OWNER TO pg_database_owner;
+   ```
+
+   | The message says | The statement |
+   |---|---|
+   | `can put triggers on public.facts` | `REVOKE TRIGGER ON public.facts FROM the_role;` |
+   | `can act as the owner of the database` | `REVOKE the_owner FROM the_role;`, or `ALTER ROLE the_role NOSUPERUSER;`, or if it owns the database, `ALTER DATABASE chuvar OWNER TO the_owner;` |
+   | the same, for a role that should count as the owner | `GRANT the_owner TO the_role WITH SET TRUE;` |
+   | `schema public belongs to the_role` | `ALTER SCHEMA public OWNER TO pg_database_owner;`, then `GRANT CREATE ON SCHEMA public TO pg_database_owner;` |
+   | the role that you migrate with | that role should own the database: `ALTER DATABASE chuvar OWNER TO the_role;` |
+
+   If the same line is still there afterwards, another role gave that right. `\dn+`, `\dp public.*` or `\drg` shows which one: use
+   `SET ROLE that_role;`, the same statement again, and then `RESET ROLE;`. Without a superuser, first run
+   `GRANT that_role TO CURRENT_USER WITH SET TRUE;`. If Postgres refuses that, ask the company.
+
+   A role that could act as the owner can have made things that now belong to the owner, and no check can tell those from
+   yours. If you did not give it that yourself, follow "After someone had the owner's password", above, instead of the rest of this.
+3. **Run `DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate`.** It now lists what is already there, and whose it is. Go through steps 4 to 6 for
+   each, until it lists nothing. For `schema public belongs to`, use the table in step 2.
+4. **Something that you made yourself**: move it to a schema of its own, as a superuser or as the role that it belongs to.
+
+   ```sql
+   CREATE SCHEMA mine;
+   ALTER TABLE public.my_table SET SCHEMA mine;
+   ```
+
+   Without a superuser, become that role for the second line: `GRANT CREATE, USAGE ON SCHEMA mine TO the_role;`,
+   `GRANT the_role TO CURRENT_USER WITH SET TRUE;`, `SET ROLE the_role;`, and `RESET ROLE;` after it.
+
+   A trigger can't be moved: `trigger t on public.facts runs a function of the_role` stays on the list until you drop it, with
+   `DROP TRIGGER t ON public.facts;`. If you need it, read what its function does, and make both again as the owner.
+
+5. **Something that you don't know**: someone has the password of the role that owns it. Drop the thing, for example with
+   `DROP FUNCTION public.f(text);` or `DROP TRIGGER t ON public.facts;`. **Never add `CASCADE`**, although Postgres suggests it: that can delete
+   chuvar's own tables. Don't read from a table or view that you don't know: that can run its owner's code. If Postgres says
+   that something else depends on it, look at that first. If you left out step 4 of "Shut everyone else out", do it now: whoever has
+   that password must not get back in.
+6. **If chuvar's own tables are on the list**, the dump was restored as the wrong role. Restore it again as the
+   owner, into an empty database. **Don't drop the present one:** the dump lacks whatever was stored after it was made. Rename it, as step 3 of
+   "If a key was stolen", below, shows. There are no tested steps for moving newer data over. If you need that data, or no longer
+   have the dump, stop here, and leave chuvar stopped and the database as it is.
+7. **Do step 6 of "Shut everyone else out".** That lets the others back in and starts chuvar. If another section sent you
+   here, only let the others back in.
+
+**Never give such a thing to the owner**, with `OWNER TO` or `REASSIGN OWNED`. A function can be made so that it runs
+with its owner's rights, and a view always does.
+
+**If the message says that others have had a transaction open for a while**, it names them. It can be a long job of chuvar's own, such as
+`vault replace-keys`: wait for that. Otherwise do steps 1, 3 and 7 here, and don't leave out the new passwords: someone who does this on purpose has one.
+If it was `cmd/migrate -rewrite-sealed` that said this, close `psql` and run it again before step 7. Any other command needs its own role: run it once
+the others are back in, before you start chuvar.
+
+**If it says `SOMETHING CHANGED WHILE THIS RAN`**, someone got in between, and their code may have run with the owner's rights. Treat it as a
+break-in by someone with the owner's password: see "After someone had the owner's password", above. Keep a copy of the database to look at.
 
 ## brokerd's signing key
 
