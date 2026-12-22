@@ -48,9 +48,10 @@
 //     without it, an allocation failure here would be a fatal crash instead
 //     of a reported error.
 //  3. PR_SET_DUMPABLE(0) is NOT something memguard calls for you (confirmed
-//     by source inspection in the spike) — cmd/brokerd's main.go calls it
-//     once at boot, before this package's Load ever runs, so this package
-//     doesn't need to and doesn't duplicate that call.
+//     by source inspection in the spike) — cmd/brokerd's main.go applies it
+//     once at boot, through internal/memhygiene, before this package's Load
+//     ever runs, so this package doesn't need to and doesn't duplicate that
+//     call.
 //
 // What this narrows but does not close, stated per AGENTS.md §6 ("an
 // aspirational security comment is a bug"): deriving an ssh.Signer from the

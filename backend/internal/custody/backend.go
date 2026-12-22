@@ -140,14 +140,22 @@ func (b *FileBackend) Unseal(ctx context.Context) ([]byte, error) {
 	}
 
 	raw, err := os.ReadFile(path)
+	// The encoded key is the key. Decoded from the slice itself, because a
+	// string copy could not be cleared.
+	defer clear(raw)
 	if err != nil {
 		return nil, fmt.Errorf("custody: read key file: %w", err)
 	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	encoded := bytes.TrimSpace(raw)
+	key := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+	n, err := base64.StdEncoding.Decode(key, encoded)
 	if err != nil {
+		clear(key)
 		return nil, fmt.Errorf("custody: decode key file %s: %w", path, err)
 	}
+	key = key[:n]
 	if len(key) != KeyLen {
+		defer clear(key)
 		return nil, fmt.Errorf("custody: key file %s holds %d bytes, want %d: %w",
 			path, len(key), KeyLen, ErrKeyLen)
 	}
@@ -164,7 +172,8 @@ func (b *FileBackend) create(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	encoded := append([]byte(base64.StdEncoding.EncodeToString(key)), '\n')
+	encoded := append(base64.StdEncoding.AppendEncode(nil, key), '\n')
+	defer clear(encoded)
 	// O_EXCL so a concurrent boot can't have two processes each mint a key and
 	// race to overwrite — the loser would silently hold a key that opens
 	// nothing.
@@ -247,12 +256,10 @@ func (e *Ephemeral) Unseal(ctx context.Context) ([]byte, error) {
 		}
 		e.key = key
 	}
-	// A copy, not the backing slice. NewKey's doc invites callers to clear their
-	// buffer once it has derived the cipher, and a caller taking that invitation
-	// would zero this backend's only copy — after which every later Unseal hands
-	// out 32 zero bytes and decryption silently fails against data sealed
-	// earlier in the same process. FileBackend is unaffected because it returns
-	// a freshly decoded slice per call.
+	// A copy, not the backing slice. NewKey clears the slice it is given, which
+	// would zero this backend's only copy, and every later Unseal would hand out
+	// 32 zero bytes. FileBackend is unaffected because it returns a freshly
+	// decoded slice per call.
 	return bytes.Clone(e.key), nil
 }
 

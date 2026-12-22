@@ -24,13 +24,12 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/abradner/chuvar/backend/internal/broker"
 	"github.com/abradner/chuvar/backend/internal/broker/keyring"
 	"github.com/abradner/chuvar/backend/internal/config"
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
+	"github.com/abradner/chuvar/backend/internal/memhygiene"
 )
 
 func main() {
@@ -41,16 +40,17 @@ func main() {
 }
 
 func run() error {
-	// PR_SET_DUMPABLE(0) first, before anything touches key material — the
-	// #74 custody spike's finding, restated in internal/broker/keyring's
-	// package doc: no library in that evaluation sets this, and it must be
-	// process-wide and set once, early, rather than per-buffer. This blocks
-	// same-uid `ptrace`/`/proc/<pid>/{mem,environ,exe}` reads of this
-	// process from the moment it takes effect — before that moment, this
-	// process is exactly as exposed as any other, so "early" is load-bearing,
-	// not stylistic.
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
-		return fmt.Errorf("brokerd: PR_SET_DUMPABLE(0): %w", err)
+	// First, before anything touches key material — the #74 custody spike's
+	// finding, restated in internal/broker/keyring's package doc: no library in
+	// that evaluation makes a process non-dumpable, and it must be process-wide
+	// and set once, early, rather than per-buffer. On Linux this blocks same-uid
+	// `ptrace`/`/proc/<pid>/{mem,environ,exe}` reads of this process from the
+	// moment it takes effect — before that moment, this process is exactly as
+	// exposed as any other, so "early" is load-bearing, not stylistic. The
+	// result is not inspected because brokerd builds on Linux only, where
+	// anything less than full protection is an error.
+	if _, err := memhygiene.HardenProcess(); err != nil {
+		return fmt.Errorf("brokerd: %w", err)
 	}
 
 	cfg, err := config.Load()

@@ -52,6 +52,7 @@ func (s *Store) LoadOrCreateDataKey(ctx context.Context, master *custody.Key, pu
 	if err != nil {
 		return nil, err
 	}
+	defer clear(raw)
 	wrapped, err := master.Wrap(raw)
 	if err != nil {
 		return nil, fmt.Errorf("store: wrap data key %q: %w", purpose, err)
@@ -105,6 +106,7 @@ func (s *Store) RewrapDataKey(ctx context.Context, oldMaster, newMaster *custody
 	if err != nil {
 		return fmt.Errorf("store: the supplied old master key cannot open the %q data key: %w", purpose, err)
 	}
+	defer clear(raw)
 	wrapped, err := newMaster.Wrap(raw)
 	if err != nil {
 		return fmt.Errorf("store: wrap data key %q under new master: %w", purpose, err)

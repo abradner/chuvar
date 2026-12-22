@@ -71,6 +71,7 @@ func testSecretKey(t *testing.T) *custody.Key {
 	if err != nil {
 		t.Fatalf("custody.NewKey() error = %v", err)
 	}
+	t.Cleanup(key.Destroy)
 	return key
 }
 

@@ -154,7 +154,7 @@ func TestWrapAAD_UnwrapsOnlyInItsOwnPlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey() error = %v", err)
 	}
-	dek, err := NewKey(raw)
+	dek, err := NewKey(bytes.Clone(raw)) // NewKey clears what it is given
 	if err != nil {
 		t.Fatalf("NewKey() error = %v", err)
 	}

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"os/exec"
+	"runtime"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -269,4 +272,28 @@ func testSealedStore(t *testing.T, pool *pgxpool.Pool) *store.Store {
 		t.Fatalf("custody.NewKey() error = %v", err)
 	}
 	return store.NewSealed(pool, key)
+}
+
+// run must protect the process before it reads anything, so that holds even on a
+// boot that goes no further than missing configuration. In a child process,
+// because the protection cannot be undone.
+func TestRun_HardensTheProcessFirst(t *testing.T) {
+	const childEnv = "CHUVAR_APISERVER_TEST_HARDEN_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		if err := run(); err == nil {
+			t.Fatal("run() succeeded without DATABASE_URL")
+		}
+		assertNonDumpable(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRun_HardensTheProcessFirst$", "-test.v")
+	cmd.Env = append(os.Environ(), childEnv+"=1", "DATABASE_URL=", "DATABASE_URL_FILE=")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("--- PASS")) {
+		t.Fatalf("child process: %v\n%s", err, out)
+	}
+	// Where the protection does not exist, the operator must be told.
+	if warned := bytes.Contains(out, []byte("this platform has no protection")); warned != (runtime.GOOS != "linux") {
+		t.Errorf("warned about missing protection = %v on %s\n%s", warned, runtime.GOOS, out)
+	}
 }

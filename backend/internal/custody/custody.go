@@ -15,22 +15,34 @@
 // Broker decision log (2026-08-01 entries) in docs/capability-broker.md for
 // the full statement.
 //
-// What this package does NOT do, stated plainly because an aspirational
-// security claim is a bug (CLAUDE.md principle 8): key material here lives on
-// the ordinary Go heap. It is not held in a guarded enclave, not mlocked, and
-// not protected from a same-user process that can ptrace this one or read a
-// core dump. Those mitigations belong to the sealed-vault pass (ticket E7),
-// which is also where the multi-factor wrapping and the real unlock ceremony
-// land. Until then the runtime residual is exactly as the threat model
-// describes it: narrowed at rest, unmitigated in memory.
+// In memory, a Key's raw bytes live in one guarded, locked page (memguard) and
+// are wiped by Destroy. That narrows the exposure and does not close it, stated
+// plainly because an aspirational security claim is a bug (CLAUDE.md
+// principle 8):
+//
+//   - Every Seal and Open expands the raw key into an AES key schedule on the
+//     ordinary heap. Go offers no way to wipe it, so copies linger until the
+//     memory is reused, including for a while after Destroy.
+//   - A Backend hands its key over in an ordinary slice. NewKey clears that
+//     slice, but not copies made on the way (an age passphrase, for one, is a
+//     string, which cannot be cleared).
+//   - The page lock keeps the raw key out of swap, not the copies above.
+//
+// The control that covers all of these against another process of the same user
+// is process-wide: internal/memhygiene, which a binary holding keys calls first
+// thing at boot.
 package custody
 
 import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"sync"
+
+	"github.com/awnumar/memguard"
 )
 
 // KeyLen is the length of every key this package handles — master keys and
@@ -41,21 +53,91 @@ const KeyLen = 32
 // keys from storage should treat this as corruption, not as a retryable error.
 var ErrKeyLen = fmt.Errorf("custody: key must be exactly %d bytes", KeyLen)
 
-// Key is symmetric key material plus the AEAD built over it. The same type
-// serves as both master key and DEK: wrapping a DEK is just sealing its bytes
-// under the master key, so one primitive covers both jobs.
-type Key struct {
-	aead cipher.AEAD
+// ErrZeroKey is returned for key material that is all zero bytes. Random key
+// material never is, but a slice that NewKey has already cleared always is, and
+// wrapping or using one would seal data under a key anybody can guess.
+var ErrZeroKey = errors.New("custody: key material is all zeroes; was this slice already handed to NewKey?")
+
+// checkKeyMaterial refuses raw bytes that cannot be a key.
+func checkKeyMaterial(raw []byte) error {
+	if len(raw) != KeyLen {
+		return ErrKeyLen
+	}
+	if subtle.ConstantTimeCompare(raw, make([]byte, KeyLen)) == 1 {
+		return ErrZeroKey
+	}
+	return nil
 }
 
-// NewKey builds a Key from raw material. The slice is not retained — the
-// derived cipher state is what lives on, so callers may reuse or clear their
-// buffer afterwards.
-func NewKey(raw []byte) (*Key, error) {
-	if len(raw) != KeyLen {
-		return nil, ErrKeyLen
+// ErrKeyDestroyed is returned by every operation on a Key after Destroy.
+var ErrKeyDestroyed = errors.New("custody: key has been destroyed")
+
+// Key is symmetric key material held in guarded memory. The same type serves as
+// both master key and DEK: wrapping a DEK is just sealing its bytes under the
+// master key, so one primitive covers both jobs.
+//
+// A Key is safe for concurrent use, including Destroy during a Seal or Open:
+// the operation in flight finishes and later ones return ErrKeyDestroyed. The
+// exception is running out of locked memory; see NewKey.
+//
+// Each Key occupies one locked page until Destroy. Dropping one without calling
+// it leaks the page for the life of the process.
+type Key struct {
+	// mu keeps Destroy from unmapping the page while an operation reads it.
+	// Reading an unmapped page is a crash Go cannot recover from.
+	mu  sync.RWMutex
+	buf *memguard.LockedBuffer
+}
+
+// NewKey moves raw key material into guarded memory. It takes ownership of raw
+// and clears it, on failure as well as success, so the caller's slice is not
+// left behind as a second copy.
+//
+// Locked memory is limited per process. Running out makes memguard wipe and
+// unmap every guarded buffer in the process before it panics. NewKey turns the
+// panic into an error, but every Key created earlier is gone by then, and an
+// operation using one at that moment crashes the process, because memguard does
+// not take the Key's lock. So create keys at boot or in an operator command,
+// before anything uses them, and treat this error as fatal. Do not call NewKey
+// while serving requests.
+func NewKey(raw []byte) (key *Key, err error) {
+	defer clear(raw)
+	if err := checkKeyMaterial(raw); err != nil {
+		return nil, err
 	}
-	block, err := aes.NewCipher(raw)
+	defer func() {
+		if r := recover(); r != nil {
+			key, err = nil, fmt.Errorf("custody: allocating guarded memory failed, most likely because the "+
+				"locked-memory limit (ulimit -l) is exhausted; every key held by this process has been wiped: %v", r)
+		}
+	}()
+
+	buf := memguard.NewBuffer(KeyLen)
+	if buf.Size() != KeyLen {
+		return nil, errors.New("custody: guarded memory returned no usable buffer")
+	}
+	buf.Copy(raw)
+
+	return &Key{buf: buf}, nil
+}
+
+// Destroy wipes the raw key and releases its page. It waits for operations in
+// flight and may be called more than once. See the package comment for the
+// copies it cannot reach.
+func (k *Key) Destroy() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.buf.Destroy()
+}
+
+// cipher expands the guarded key for a single operation. The expanded form is
+// not kept: a Key that held on to it would go on working after Destroy. Callers
+// hold k.mu.
+func (k *Key) cipher() (cipher.AEAD, error) {
+	if !k.buf.IsAlive() {
+		return nil, ErrKeyDestroyed
+	}
+	block, err := aes.NewCipher(k.buf.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("custody: new cipher: %w", err)
 	}
@@ -63,7 +145,7 @@ func NewKey(raw []byte) (*Key, error) {
 	if err != nil {
 		return nil, fmt.Errorf("custody: new gcm: %w", err)
 	}
-	return &Key{aead: aead}, nil
+	return aead, nil
 }
 
 // GenerateKey returns fresh random key material suitable for NewKey.
@@ -89,13 +171,19 @@ func (k *Key) Seal(plaintext []byte) ([]byte, error) {
 }
 
 func (k *Key) seal(plaintext, aad []byte) ([]byte, error) {
-	nonce := make([]byte, k.aead.NonceSize())
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	aead, err := k.cipher()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("custody: nonce: %w", err)
 	}
 	// Seal appends to its first argument, so passing the nonce itself both
 	// prefixes the output and avoids a second allocation.
-	return k.aead.Seal(nonce, nonce, plaintext, aad), nil
+	return aead.Seal(nonce, nonce, plaintext, aad), nil
 }
 
 // Open reverses Seal. A failure here means the blob was produced under a
@@ -106,11 +194,17 @@ func (k *Key) Open(blob []byte) ([]byte, error) {
 }
 
 func (k *Key) open(blob, aad []byte) ([]byte, error) {
-	ns := k.aead.NonceSize()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	aead, err := k.cipher()
+	if err != nil {
+		return nil, err
+	}
+	ns := aead.NonceSize()
 	if len(blob) < ns {
 		return nil, errors.New("custody: sealed blob is shorter than its nonce")
 	}
-	plaintext, err := k.aead.Open(nil, blob[:ns], blob[ns:], aad)
+	plaintext, err := aead.Open(nil, blob[:ns], blob[ns:], aad)
 	if err != nil {
 		return nil, fmt.Errorf("custody: open: %w", err)
 	}
@@ -121,8 +215,8 @@ func (k *Key) open(blob, aad []byte) ([]byte, error) {
 // because the distinction is load-bearing when reading call sites: wrapped
 // DEKs are safe to store next to the data, sealed values are the data.
 func (k *Key) Wrap(dek []byte) ([]byte, error) {
-	if len(dek) != KeyLen {
-		return nil, ErrKeyLen
+	if err := checkKeyMaterial(dek); err != nil {
+		return nil, err
 	}
 	return k.Seal(dek)
 }
