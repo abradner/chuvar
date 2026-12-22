@@ -51,7 +51,7 @@ func (q *Queries) DenyGrantRequest(ctx context.Context, arg DenyGrantRequestPara
 }
 
 const getGrantRequest = `-- name: GetGrantRequest :one
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE id = $1
 `
 
@@ -71,23 +71,26 @@ func (q *Queries) GetGrantRequest(ctx context.Context, id string) (GrantRequest,
 		&i.DecidedBy,
 		&i.ResultingGrantID,
 		&i.Kind,
+		&i.JustificationEnc,
 	)
 	return i, err
 }
 
 const insertGrantRequest = `-- name: InsertGrantRequest :one
-INSERT INTO grant_requests (subject, requested_scopes, kind, depth, requested_ttl_seconds, justification)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO grant_requests (id, subject, requested_scopes, kind, depth, requested_ttl_seconds, justification, justification_enc)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING id, status, created_at
 `
 
 type InsertGrantRequestParams struct {
+	ID                  string
 	Subject             string
 	RequestedScopes     []string
 	Kind                string
 	Depth               *string
 	RequestedTtlSeconds pgtype.Int4
 	Justification       string
+	JustificationEnc    []byte
 }
 
 type InsertGrantRequestRow struct {
@@ -100,14 +103,18 @@ type InsertGrantRequestRow struct {
 // the caller's own input, and returning `justification` in particular meant the
 // agent role needed SELECT over every subject's stated reasons for wanting a
 // grant.
+//
+// The caller supplies the id, because justification_enc is sealed for this row.
 func (q *Queries) InsertGrantRequest(ctx context.Context, arg InsertGrantRequestParams) (InsertGrantRequestRow, error) {
 	row := q.db.QueryRow(ctx, insertGrantRequest,
+		arg.ID,
 		arg.Subject,
 		arg.RequestedScopes,
 		arg.Kind,
 		arg.Depth,
 		arg.RequestedTtlSeconds,
 		arg.Justification,
+		arg.JustificationEnc,
 	)
 	var i InsertGrantRequestRow
 	err := row.Scan(&i.ID, &i.Status, &i.CreatedAt)
@@ -115,7 +122,7 @@ func (q *Queries) InsertGrantRequest(ctx context.Context, arg InsertGrantRequest
 }
 
 const listGrantRequests = `-- name: ListGrantRequests :many
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE status = $1 ORDER BY created_at ASC
 `
 
@@ -141,6 +148,7 @@ func (q *Queries) ListGrantRequests(ctx context.Context, status string) ([]Grant
 			&i.DecidedBy,
 			&i.ResultingGrantID,
 			&i.Kind,
+			&i.JustificationEnc,
 		); err != nil {
 			return nil, err
 		}
@@ -153,7 +161,7 @@ func (q *Queries) ListGrantRequests(ctx context.Context, status string) ([]Grant
 }
 
 const listGrantRequestsBounded = `-- name: ListGrantRequestsBounded :many
-SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind
+SELECT id, subject, requested_scopes, depth, requested_ttl_seconds, justification, status, created_at, decided_at, decided_by, resulting_grant_id, kind, justification_enc
 FROM grant_requests WHERE status = $1 ORDER BY created_at ASC LIMIT $2
 `
 
@@ -190,6 +198,7 @@ func (q *Queries) ListGrantRequestsBounded(ctx context.Context, arg ListGrantReq
 			&i.DecidedBy,
 			&i.ResultingGrantID,
 			&i.Kind,
+			&i.JustificationEnc,
 		); err != nil {
 			return nil, err
 		}

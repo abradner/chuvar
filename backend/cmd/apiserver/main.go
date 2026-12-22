@@ -249,10 +249,11 @@ func newWebAuthn(allowedOrigin string) (*webauthn.WebAuthn, error) {
 // can read and write sealed columns.
 //
 // Note which binary this lives in. apiserver is the only long-running process
-// that verifies TOTP codes, so it is the only one that needs the vault's keys —
-// cmd/mcpserver, the process an agent host spawns, never receives them. That
-// asymmetry is the point of sealing the column: a process holding DATABASE_URL
-// and nothing else reads ciphertext (2026-08-01 trust-boundary decision, Notion).
+// that verifies TOTP codes and writes facts, so it is the only one that needs the
+// vault's keys — cmd/mcpserver, the process an agent host spawns, never receives
+// them. That asymmetry is the point of sealing: a process holding DATABASE_URL and
+// nothing else reads TOTP secrets as ciphertext (2026-08-01 trust-boundary
+// decision, Notion). Facts are still readable to it (AGENTS.md §3.5).
 //
 // It never creates a custody key. A key made here would open nothing, and the
 // file it left behind would look like the right one; `vault init` makes the
@@ -273,7 +274,7 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	// Only the data keys are needed from here on.
 	defer custodyKey.Destroy()
 
-	dek, err := store.New(pool).UnlockDataKey(ctx, custodyKey, store.DataKeyPurposeSecrets)
+	keys, err := store.New(pool).Unlock(ctx, custodyKey)
 	switch {
 	case errors.Is(err, store.ErrVaultNotInitialised):
 		return nil, fmt.Errorf("apiserver: %w; run `vault init` (docs/operations.md, \"The master key\")", err)
@@ -285,7 +286,7 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	}
 
 	slog.Info("apiserver: vault unlocked", "custody_backend", backend.Name(), "sealed_at_rest", backend.Sealed())
-	return store.NewSealed(pool, dek), nil
+	return store.NewSealed(pool, keys), nil
 }
 
 // bootstrapReviewerToken ensures there is always at least one way in. Reviewer

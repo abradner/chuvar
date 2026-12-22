@@ -99,7 +99,7 @@ func (q *Queries) FindDedupeCandidate(ctx context.Context, arg FindDedupeCandida
 
 const getStagedDiff = `-- name: GetStagedDiff :one
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs WHERE id = $1
 `
 
@@ -118,6 +118,7 @@ func (q *Queries) GetStagedDiff(ctx context.Context, id string) (StagedDiff, err
 		&i.CreatedAt,
 		&i.DecidedAt,
 		&i.DecidedBy,
+		&i.ContentEnc,
 	)
 	return i, err
 }
@@ -148,15 +149,19 @@ func (q *Queries) HasActiveDuplicateContent(ctx context.Context, arg HasActiveDu
 }
 
 const insertFact = `-- name: InsertFact :one
-INSERT INTO facts (content, summary, embedding, source_staged_diff_id)
-VALUES ($1, $2, $3, $4)
+INSERT INTO facts (id, content, content_enc, summary, summary_enc, embedding, embedding_enc, source_staged_diff_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING id, content, summary, created_at, valid_at
 `
 
 type InsertFactParams struct {
+	ID                 string
 	Content            string
+	ContentEnc         []byte
 	Summary            *string
+	SummaryEnc         []byte
 	Embedding          *pgvector.Vector
+	EmbeddingEnc       []byte
 	SourceStagedDiffID string
 }
 
@@ -168,11 +173,16 @@ type InsertFactRow struct {
 	ValidAt   time.Time
 }
 
+// The caller supplies the id, because the _enc columns are sealed for this row.
 func (q *Queries) InsertFact(ctx context.Context, arg InsertFactParams) (InsertFactRow, error) {
 	row := q.db.QueryRow(ctx, insertFact,
+		arg.ID,
 		arg.Content,
+		arg.ContentEnc,
 		arg.Summary,
+		arg.SummaryEnc,
 		arg.Embedding,
+		arg.EmbeddingEnc,
 		arg.SourceStagedDiffID,
 	)
 	var i InsertFactRow
@@ -201,14 +211,16 @@ func (q *Queries) InsertFactScope(ctx context.Context, arg InsertFactScopeParams
 }
 
 const insertStagedDiff = `-- name: InsertStagedDiff :one
-INSERT INTO staged_diffs (subject, content, proposed_scopes, target_fact_id, dedupe_verdict, dedupe_candidate_fact_id)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO staged_diffs (id, subject, content, content_enc, proposed_scopes, target_fact_id, dedupe_verdict, dedupe_candidate_fact_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING id, status, created_at
 `
 
 type InsertStagedDiffParams struct {
+	ID                    string
 	Subject               string
 	Content               string
+	ContentEnc            []byte
 	ProposedScopes        []string
 	TargetFactID          *string
 	DedupeVerdict         *string
@@ -227,10 +239,14 @@ type InsertStagedDiffRow struct {
 // wide RETURNING forced a table-wide SELECT grant for cmd/mcpserver, letting an
 // agent enumerate every other subject's proposed content. Narrow here, and the
 // grant narrows with it (see the least_privilege_roles migration).
+//
+// The caller supplies the id, because content_enc is sealed for this row.
 func (q *Queries) InsertStagedDiff(ctx context.Context, arg InsertStagedDiffParams) (InsertStagedDiffRow, error) {
 	row := q.db.QueryRow(ctx, insertStagedDiff,
+		arg.ID,
 		arg.Subject,
 		arg.Content,
+		arg.ContentEnc,
 		arg.ProposedScopes,
 		arg.TargetFactID,
 		arg.DedupeVerdict,
@@ -243,7 +259,7 @@ func (q *Queries) InsertStagedDiff(ctx context.Context, arg InsertStagedDiffPara
 
 const listStagedDiffsBounded = `-- name: ListStagedDiffsBounded :many
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs
 WHERE status = $1
 ORDER BY created_at ASC
@@ -283,6 +299,7 @@ func (q *Queries) ListStagedDiffsBounded(ctx context.Context, arg ListStagedDiff
 			&i.CreatedAt,
 			&i.DecidedAt,
 			&i.DecidedBy,
+			&i.ContentEnc,
 		); err != nil {
 			return nil, err
 		}
@@ -296,7 +313,7 @@ func (q *Queries) ListStagedDiffsBounded(ctx context.Context, arg ListStagedDiff
 
 const listStagedDiffsPage = `-- name: ListStagedDiffsPage :many
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
-       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by
+       dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
 FROM staged_diffs
 WHERE status = $1
   AND ($2::timestamptz IS NULL
@@ -354,6 +371,7 @@ func (q *Queries) ListStagedDiffsPage(ctx context.Context, arg ListStagedDiffsPa
 			&i.CreatedAt,
 			&i.DecidedAt,
 			&i.DecidedBy,
+			&i.ContentEnc,
 		); err != nil {
 			return nil, err
 		}

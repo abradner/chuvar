@@ -65,11 +65,11 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	}
 	var sealed []byte
 	if totpSecret != "" {
-		if s.secrets == nil {
+		if s.keys.Secrets == nil {
 			return ReviewerToken{}, errors.New("store: cannot enroll a TOTP secret without a sealing key " +
 				"(build the Store with NewSealed) — refusing to store it in the clear")
 		}
-		if sealed, err = s.secrets.SealAAD([]byte(totpSecret), totpBinding(id.String())); err != nil {
+		if sealed, err = s.keys.Secrets.SealAAD([]byte(totpSecret), totpBinding(id.String())); err != nil {
 			return ReviewerToken{}, fmt.Errorf("store: seal totp secret: %w", err)
 		}
 	}
@@ -175,11 +175,11 @@ func (s *Store) VerifyReviewerTOTP(ctx context.Context, tokenID, code string) (b
 	if len(sealed) == 0 {
 		return false, nil
 	}
-	if s.secrets == nil {
+	if s.keys.Secrets == nil {
 		return false, errors.New("store: cannot verify TOTP without a sealing key " +
 			"(build the Store with NewSealed)")
 	}
-	secret, err := s.secrets.OpenAAD(sealed, totpBinding(tokenID))
+	secret, err := s.keys.Secrets.OpenAAD(sealed, totpBinding(tokenID))
 	if err != nil {
 		// Never a wrong code, so don't report it as one.
 		return false, fmt.Errorf("store: the enrolled totp secret does not open: it was sealed under another "+

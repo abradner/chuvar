@@ -16,6 +16,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
@@ -48,7 +49,7 @@ func agentTestServer(t *testing.T, subject string, emb embed.Embedder) (srv *htt
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st = testSealedStore(t, pool)
+	st = storetest.Sealed(t, pool)
 	if emb == nil {
 		emb = embed.Stub{}
 	}
@@ -223,7 +224,7 @@ func TestAgentSearch_RevokedMidEmbedIsRejected(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	g, err := st.CreateGrant(ctx, "agent-a", []string{"identity.basic"}, "memory", "facts", nil, "test-setup")
 	if err != nil {
 		t.Fatalf("CreateGrant() error = %v", err)
@@ -816,7 +817,7 @@ func TestAgentProposals_RateLimited(t *testing.T) {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := testSealedStore(t, pool)
+	st := storetest.Sealed(t, pool)
 	emb := embed.Stub{}
 	b := bouncer.New(st, emb, bouncer.PassthroughClassifier{})
 	b.RateLimit = 2

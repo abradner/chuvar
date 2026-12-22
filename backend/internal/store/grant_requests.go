@@ -94,13 +94,23 @@ func (s *Store) RequestGrant(ctx context.Context, subject string, scopes []strin
 	// can never be approved. Found in review.
 	scopes = dedupeStrings(scopes)
 
+	id, err := newRowID()
+	if err != nil {
+		return GrantRequest{}, err
+	}
+	justificationEnc, err := s.seal(sealedJustification, id, []byte(justification))
+	if err != nil {
+		return GrantRequest{}, err
+	}
 	row, err := s.q.InsertGrantRequest(ctx, sqlcgen.InsertGrantRequestParams{
+		ID:                  id,
 		Subject:             subject,
 		RequestedScopes:     scopes,
 		Kind:                string(validKind),
 		Depth:               nullableDepth(depth),
 		RequestedTtlSeconds: toInt4(ttlSeconds),
 		Justification:       justification,
+		JustificationEnc:    justificationEnc,
 	})
 	if err != nil {
 		return GrantRequest{}, fmt.Errorf("store: insert grant request: %w", err)

@@ -154,13 +154,13 @@ func requireTOTP(t *testing.T, s *Store, tokenID, secret string) {
 	require.True(t, ok, "the device's own code was refused")
 }
 
-// unlocked returns a Store using the vault's real data key.
+// unlocked returns a Store using the vault's real data keys.
 func unlocked(t *testing.T, pool *pgxpool.Pool, factor *custody.Key) *Store {
 	t.Helper()
-	dek, err := New(pool).UnlockDataKey(context.Background(), factor, DataKeyPurposeSecrets)
+	keys, err := New(pool).Unlock(context.Background(), factor)
 	require.NoError(t, err)
-	t.Cleanup(dek.Destroy)
-	return NewSealed(pool, dek)
+	t.Cleanup(keys.Destroy)
+	return NewSealed(pool, keys)
 }
 
 // Devices enrolled before the vault existed keep working, and their secrets end
@@ -226,7 +226,7 @@ func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
 	ctx := context.Background()
 	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
 	require.NoError(t, err)
-	unbound, err := s.secrets.Seal([]byte(totpSecretA))
+	unbound, err := s.keys.Secrets.Seal([]byte(totpSecretA))
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1`, a.ID, unbound)
 	require.NoError(t, err)
@@ -242,6 +242,14 @@ func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
 func TestInitVault_RefusesWhenTheKeyOfExistingSecretsIsGone(t *testing.T) {
 	s, _ := testStore(t)
 	_, err := s.CreateReviewerToken(context.Background(), "a", "token-a", totpSecretA)
+	require.NoError(t, err)
+	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
+	require.Empty(t, activeWrappings(t, s))
+}
+
+func TestInitVault_RefusesWhenTheKeyOfExistingContentIsGone(t *testing.T) {
+	s, _ := testStore(t)
+	_, err := s.RequestGrant(context.Background(), "agent", []string{"home"}, "", "facts", nil, "x")
 	require.NoError(t, err)
 	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
 	require.Empty(t, activeWrappings(t, s))
@@ -362,13 +370,15 @@ func TestRetireKey_ProvesWhatRemains(t *testing.T) {
 	require.ErrorIs(t, s.RetireKey(ctx, newKey, recovery, ids[FactorRecovery]), ErrNotCustodyKey)
 	requireOpens(t, s, oldKey, sealed)
 
-	var good []byte
-	require.NoError(t, pool.QueryRow(ctx, `SELECT wrapped_key FROM data_keys`).Scan(&good))
-	_, err = pool.Exec(ctx, `UPDATE data_keys SET wrapped_key = '\x00'`)
-	require.NoError(t, err)
-	require.ErrorContains(t, s.RetireKey(ctx, newKey, recovery, ids[FactorCustody]), "nothing was retired", "damaged data key")
-	_, err = pool.Exec(ctx, `UPDATE data_keys SET wrapped_key = $1`, good)
-	require.NoError(t, err)
+	for _, purpose := range dataKeyPurposes {
+		var good []byte
+		require.NoError(t, pool.QueryRow(ctx, `SELECT wrapped_key FROM data_keys WHERE purpose = $1`, purpose).Scan(&good))
+		_, err = pool.Exec(ctx, `UPDATE data_keys SET wrapped_key = '\x00' WHERE purpose = $1`, purpose)
+		require.NoError(t, err)
+		require.ErrorContains(t, s.RetireKey(ctx, newKey, recovery, ids[FactorCustody]), "nothing was retired", "damaged data key")
+		_, err = pool.Exec(ctx, `UPDATE data_keys SET wrapped_key = $2 WHERE purpose = $1`, purpose, good)
+		require.NoError(t, err)
+	}
 
 	_, err = pool.Exec(ctx, `CREATE TEMP TABLE kept AS SELECT * FROM data_keys`)
 	require.NoError(t, err)
@@ -425,9 +435,9 @@ func TestVaultKeysAreBoundToTheirRows(t *testing.T) {
 	sealed := sealWith(t, s, key)
 
 	t.Run("data key moved to another purpose", func(t *testing.T) {
-		_, err := pool.Exec(ctx, `INSERT INTO data_keys (purpose, wrapped_key) SELECT 'vault', wrapped_key FROM data_keys`)
+		_, err := pool.Exec(ctx, `UPDATE data_keys SET wrapped_key = (SELECT wrapped_key FROM data_keys WHERE purpose = 'secrets') WHERE purpose = 'vault'`)
 		require.NoError(t, err)
-		_, err = s.UnlockDataKey(ctx, key, "vault")
+		_, err = s.UnlockDataKey(ctx, key, DataKeyPurposeVault)
 		require.ErrorContains(t, err, "damaged")
 	})
 	t.Run("phrase relabelled as a custody key", func(t *testing.T) {
@@ -646,7 +656,7 @@ func TestVerifyReviewerTOTP_WrongSealingKeyIsAnError(t *testing.T) {
 	tok, err := s.CreateReviewerToken(ctx, "device", "token", "JBSWY3DPEHPK3PXP")
 	require.NoError(t, err)
 
-	other := NewSealed(pool, testSecretKey(t))
+	other := NewSealed(pool, testKeys(t))
 	ok, err := other.VerifyReviewerTOTP(ctx, tok.ID, "000000")
 	require.Error(t, err, "VerifyReviewerTOTP with the wrong sealing key returned no error")
 	require.False(t, ok)

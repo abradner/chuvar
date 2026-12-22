@@ -36,6 +36,7 @@ import (
 	"github.com/abradner/chuvar/backend/internal/embed"
 	"github.com/abradner/chuvar/backend/internal/mcptools"
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/store/storetest"
 	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
@@ -97,7 +98,7 @@ func newBackend(t *testing.T) *backend {
 		t.Fatalf("truncating tables: %v", err)
 	}
 
-	st := store.New(pool)
+	st := storetest.Sealed(t, pool)
 	emb := embed.Stub{}
 	b := bouncer.New(st, emb, bouncer.PassthroughClassifier{})
 	a := api.New(st, emb, summarize.Stub{}, testOrigin, 10*time.Second, testWebAuthn(t), b)
