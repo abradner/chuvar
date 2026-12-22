@@ -153,7 +153,7 @@ func (b *AgeBackend) Unseal(ctx context.Context) ([]byte, error) {
 			// Deliberately does not suggest minting one, for the same reason
 			// FileBackend's equivalent message doesn't: a replacement key opens
 			// nothing sealed under the original.
-			return nil, fmt.Errorf("custody: no age key file at %s", b.Path)
+			return nil, fmt.Errorf("%w at %s", ErrNoKeyFile, b.Path)
 		}
 		return b.create(b.Path, passphrase)
 	case err != nil:

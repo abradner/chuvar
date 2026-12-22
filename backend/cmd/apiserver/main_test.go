@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -295,5 +298,79 @@ func TestRun_HardensTheProcessFirst(t *testing.T) {
 	// Where the protection does not exist, the operator must be told.
 	if warned := bytes.Contains(out, []byte("this platform has no protection")); warned != (runtime.GOOS != "linux") {
 		t.Errorf("warned about missing protection = %v on %s\n%s", warned, runtime.GOOS, out)
+	}
+}
+
+func clearCustodyEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"BACKEND", "FILE", "KEY_FILE", "CREATE", "PASSPHRASE_FILE", "1PASSWORD_REFERENCE", "ALLOW_UNSEALED"} {
+		t.Setenv("CHUVAR_CUSTODY_"+name, "")
+	}
+}
+
+func TestMasterKeyBackend_RefusesWhatItShould(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"nothing configured", nil, "CHUVAR_CUSTODY_BACKEND is not set"},
+		{"plaintext file without the override", map[string]string{
+			"CHUVAR_CUSTODY_BACKEND": "file",
+		}, "set CHUVAR_CUSTODY_ALLOW_UNSEALED=1"},
+		{"passphrase stored beside the key", map[string]string{
+			"CHUVAR_CUSTODY_BACKEND":         "age",
+			"CHUVAR_CUSTODY_FILE":            "/nonexistent/master.age",
+			"CHUVAR_CUSTODY_PASSPHRASE_FILE": "/nonexistent/passphrase",
+		}, "set CHUVAR_CUSTODY_ALLOW_UNSEALED=1"},
+		{"age must not fall back to the plaintext key's path", map[string]string{
+			"CHUVAR_CUSTODY_BACKEND": "age",
+		}, "requires CHUVAR_CUSTODY_FILE"},
+		{"the old variable is refused, not ignored", map[string]string{
+			"CHUVAR_CUSTODY_BACKEND":        "file",
+			"CHUVAR_CUSTODY_ALLOW_UNSEALED": "1",
+			"CHUVAR_CUSTODY_KEY_FILE":       "/somewhere/master.key",
+		}, "CHUVAR_CUSTODY_KEY_FILE is no longer read"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearCustodyEnv(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			_, err := masterKeyBackend()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("masterKeyBackend() error = %v, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestMasterKeyBackend_AcceptsASealedBackend(t *testing.T) {
+	clearCustodyEnv(t)
+	t.Setenv("CHUVAR_CUSTODY_BACKEND", "1password")
+	t.Setenv("CHUVAR_CUSTODY_1PASSWORD_REFERENCE", "op://vault/item/field")
+	b, err := masterKeyBackend()
+	if err != nil {
+		t.Fatalf("masterKeyBackend() error = %v", err)
+	}
+	if b.Name() != "1password" || !b.Sealed() {
+		t.Errorf("backend = %s, sealed %v; want 1password, true", b.Name(), b.Sealed())
+	}
+}
+
+// openSealedStore must go through masterKeyBackend, or the refusals above guard
+// nothing. Both cases stop before the database is touched.
+func TestOpenSealedStore_UsesTheConfiguredBackend(t *testing.T) {
+	clearCustodyEnv(t)
+	if _, err := openSealedStore(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_BACKEND is not set") {
+		t.Errorf("unconfigured: error = %v, want a refusal naming CHUVAR_CUSTODY_BACKEND", err)
+	}
+
+	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
+	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
+	t.Setenv("CHUVAR_CUSTODY_FILE", filepath.Join(t.TempDir(), "missing.key"))
+	if _, err := openSealedStore(context.Background(), nil); !errors.Is(err, custody.ErrNoKeyFile) || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_CREATE=1") {
+		t.Errorf("missing file: error = %v, want ErrNoKeyFile and how to create one", err)
 	}
 }

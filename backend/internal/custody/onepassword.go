@@ -41,8 +41,8 @@ import (
 //     (`op signin`) so a session/biometric-unlock is available — see
 //     https://developer.1password.com/docs/cli/get-started/.
 //  2. Create an item holding KeyLen (32) bytes of key material, base64
-//     encoded, in some field — e.g. `op item create --category=password
-//     --title=chuvar-master-key --vault=Private password=<base64>`.
+//     encoded, in some field. Paste it into the 1Password app rather than
+//     passing it to `op item create`: any user can read command arguments.
 //  3. Set Reference to that item's secret-reference URI, e.g.
 //     "op://Private/chuvar-master-key/password" (`op read` accepts this
 //     form directly — see `op read --help`).

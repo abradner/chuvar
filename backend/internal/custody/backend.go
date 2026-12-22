@@ -51,14 +51,16 @@ type Backend interface {
 	Sealed() bool
 }
 
+// ErrNoKeyFile means a file-based backend found nothing at its path and was not
+// allowed to create a key there.
+var ErrNoKeyFile = errors.New("custody: no key file")
+
 // FileBackend reads the master key from a file on local disk.
 //
-// DOOR WEDGED OPEN: the file is plaintext today, so this backend reports
-// Sealed() == false. It exists in this form deliberately — it establishes the
-// envelope, the key's storage location, and every call site, so that adding
-// the real ceremony (age encryption under a passphrase, prompted at boot) is a
-// change to this one type rather than a change to the system. Until that lands,
-// anything that can read the key file can unseal chuvar's secrets, and the
+// DOOR WEDGED OPEN: the file is plaintext, so this backend reports
+// Sealed() == false and BackendFromEnv refuses it without an explicit
+// development override. Use AgeBackend or OnePasswordBackend for anything else.
+// Anything that can read the key file can unseal chuvar's secrets, and the
 // protection this provides is limited to attackers who reach the database
 // without reaching the filesystem — a stolen backup, a `pgdata` scrape, or a
 // process holding DB credentials and nothing else. That is a real adversary
@@ -92,8 +94,7 @@ func DefaultKeyPath() (string, error) {
 
 func (b *FileBackend) Name() string { return "file" }
 
-// Sealed is false for as long as the key file is plaintext. See the type's doc
-// comment; this is the honest answer, not a placeholder.
+// Sealed is false because the key file is plaintext. See the type's doc comment.
 func (b *FileBackend) Sealed() bool { return false }
 
 func (b *FileBackend) path() (string, error) {
@@ -121,7 +122,7 @@ func (b *FileBackend) Unseal(ctx context.Context) ([]byte, error) {
 			// nothing sealed under the original, so "just create it" is the wrong
 			// instinct when the real cause is a key that went missing. Callers
 			// that know minting is safe (a first run) say so in their own message.
-			return nil, fmt.Errorf("custody: no key file at %s", path)
+			return nil, fmt.Errorf("%w at %s", ErrNoKeyFile, path)
 		}
 		return b.create(path)
 	case err != nil:
@@ -232,7 +233,7 @@ func (b *FileBackend) warnUnsealed(path string) {
 	slog.Warn("custody: DOOR WEDGED OPEN — master key is stored in plaintext and this "+
 		"deployment is NOT sealed at rest against anyone who can read the filesystem as this "+
 		"user; suitable for development and low-value PoC secrets only",
-		"backend", b.Name(), "path", path, "ticket", "E7")
+		"backend", b.Name(), "path", path)
 }
 
 // Ephemeral is an in-memory backend that mints a fresh key per instance. For

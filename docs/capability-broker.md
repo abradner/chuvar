@@ -569,9 +569,12 @@ calling subject is resolved server-side from that token on every request — it 
 self-declared by whoever spawns the process (`MCP_SUBJECT` is gone). This closes one item of
 the zero-ambient-authority floor named in "Interim state" above ("the direct database
 credential out of agent reach"); the other two items listed there (custody-held database
-password rotation; reviewer-factor secrets sealed beyond the current plaintext master key —
-see `docs/operations.md`, "⚠️ Not sealed at rest yet") remain open, so capability grants stay
-blocked on those, not on this one anymore. See `docs/operations.md`'s "Minting and deploying an
+password rotation; reviewer-factor secrets sealed beyond the current plaintext master key)
+remain open, so capability grants stay
+blocked on those, not on this one anymore. *(Update 2026-12-22: `apiserver` now refuses an
+unsealed master key unless a development override is set. The second item is met on a deployment
+that runs without the override and whose key was never in a plaintext file; nothing checks the
+latter. See `docs/operations.md`, "The master key". The custody-held database password remains open.)* See `docs/operations.md`'s "Minting and deploying an
 agent token" for the operational procedure, and `docs/decisions.md`'s 2026-08-13 entry for the
 rejected alternatives and accepted costs behind the specific shape this took (separate table,
 separate listener, unconditional strong factor on mint).
