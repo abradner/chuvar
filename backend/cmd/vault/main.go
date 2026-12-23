@@ -94,6 +94,15 @@ func run(args []string) error {
 
 const phraseSaved = "The recovery phrase is saved. Clear this window, including what has scrolled off the top."
 
+// cleanUp follows whatever retires a key. Only the database owner can do it.
+const cleanUp = `Postgres's files still hold a copy that
+it opens. To remove that, run this now, as the database owner:
+
+    go run ./cmd/migrate
+
+Then make a new backup. Copies made before that may still open with it, and so may
+Postgres's write-ahead log for a while (docs/operations.md, "What stays on the disk").`
+
 type app struct {
 	st  *store.Store
 	out io.Writer
@@ -278,8 +287,8 @@ func (a *app) retire(ctx context.Context, id string, withoutPhrase bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(a.out, "Retired. That key no longer opens this database. It still opens any copy made before now, and may be\n"+
-		"the only thing that does: make a new backup, and keep the old key until every older backup is gone.")
+	fmt.Fprintln(a.out, "Retired: chuvar no longer accepts that key. "+cleanUp)
+	fmt.Fprintln(a.out, "The old key may be the only thing that opens an older backup: keep it until every one is gone.")
 	return a.showActiveKeys(ctx)
 }
 
@@ -355,8 +364,8 @@ func (a *app) newRecoveryPhrase(ctx context.Context) error {
 		return err
 	}
 	fmt.Fprintln(a.out, phraseSaved)
-	fmt.Fprintln(a.out, "Any earlier phrase is retired, though it still opens copies of the database made before now.\n"+
-		"Make a new backup, and keep the earlier phrase until every older backup is gone.")
+	fmt.Fprintln(a.out, "Any earlier phrase is retired: chuvar no longer accepts it. "+cleanUp)
+	fmt.Fprintln(a.out, "Keep the earlier phrase until every older backup is gone.")
 	return nil
 }
 

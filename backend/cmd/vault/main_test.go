@@ -146,6 +146,7 @@ func TestInit_ThenReplaceTheCustodyKey(t *testing.T) {
 	s.answer = func(string) string { return phrase }
 	retired := s.mustRun("retire", oldID)
 	require.Contains(t, retired, "Retire any you do not recognise")
+	require.Contains(t, retired, "go run ./cmd/migrate")
 	require.Contains(t, retired, activeIDs(t, st, store.FactorCustody)[0])
 	require.NoError(t, s.opens())
 	s.useKey(custody.MasterKeyPrefix, "old.key", false)
@@ -182,7 +183,9 @@ func TestNewRecoveryPhrase_ReplacesTheOldOne(t *testing.T) {
 	s.useKey(custody.MasterKeyPrefix, "master.key", true)
 	first := phrasePattern.FindString(s.mustRun("init"))
 	s.useKey(custody.MasterKeyPrefix, "master.key", false)
-	second := phrasePattern.FindString(s.mustRun("new-recovery-phrase"))
+	out := s.mustRun("new-recovery-phrase")
+	require.Contains(t, out, "go run ./cmd/migrate")
+	second := phrasePattern.FindString(out)
 	require.NotEqual(t, first, second)
 	require.Len(t, activeIDs(t, st, store.FactorRecovery), 1)
 
