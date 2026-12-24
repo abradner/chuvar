@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -201,9 +203,9 @@ func TestReplaceKeys_ASecondRunDoesNotBringTheStolenKeyBack(t *testing.T) {
 	// After a second theft. That run is cut off first, and repeated without the option.
 	s.useKey(custody.NewMasterKeyPrefix, "third.key", true)
 	works := s.st
-	s.st = store.New(breakingPool(t, false))
+	s.st = store.New(breakingPool(t, false, nil))
 	_, err := s.run("replace-keys", "-again")
-	require.ErrorContains(t, err, "run this again with the same options")
+	require.ErrorContains(t, err, "Run this again with the same options")
 	s.st = works
 	refused()
 	require.NoError(t, os.Remove(s.useKey(custody.NewMasterKeyPrefix, "third.key", true)))
@@ -285,6 +287,11 @@ func TestReplaceKeys_SlowIsNotStalled(t *testing.T) {
 	defer keys.Destroy()
 	_, err = store.NewSealed(pool, keys).RequestGrant(ctx, "agent", []string{"home"}, "", "facts", nil, "x")
 	require.NoError(t, err)
+	// Rows of one page, which together take longer than replaceStall.
+	for _, content := range []string{"y", "z"} {
+		_, _, err = store.NewSealed(pool, keys).ProposeDiff(ctx, "agent", content, []string{"home"}, nil, nil, nil)
+		require.NoError(t, err)
+	}
 	_, err = pool.Exec(ctx, `CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.6); RETURN NEW; END $$;
 		CREATE TRIGGER slow BEFORE UPDATE ON staged_diffs FOR EACH ROW EXECUTE FUNCTION slow();
 		CREATE TRIGGER slow BEFORE UPDATE ON grant_requests FOR EACH ROW EXECUTE FUNCTION slow()`)
@@ -357,7 +364,7 @@ func TestReplaceKeys_AnswerLost(t *testing.T) {
 	for name, committed := range map[string]bool{"after the commit": true, "before the commit": false} {
 		t.Run(name, func(t *testing.T) {
 			s, _, oldPhrase := stolenKeySession(t)
-			s.st = store.New(breakingPool(t, committed))
+			s.st = store.New(breakingPool(t, committed, nil))
 			out, err := s.run("replace-keys")
 			phrase := phrasePattern.FindString(out)
 			if !committed {
@@ -370,6 +377,8 @@ func TestReplaceKeys_AnswerLost(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Contains(t, out, "The database did not confirm it")
+			require.Contains(t, out, "If it has more than the new key and its phrase")
+			require.NotContains(t, out, "No other key or phrase opens")
 			require.Contains(t, out, phraseSaved)
 			require.ErrorIs(t, s.opens(), store.ErrFactorNotEnrolled)
 			require.NoError(t, phraseOpens(t, s.st, phrase))
@@ -377,15 +386,140 @@ func TestReplaceKeys_AnswerLost(t *testing.T) {
 	}
 }
 
+// While the answer is missing, someone else can change which keys work. That says nothing
+// about what this run did.
+func TestReplaceKeys_AnswerLostAndKeysChanged(t *testing.T) {
+	swapped := func(s *session) {
+		s.useKey(custody.MasterKeyPrefix, "new.key", false)
+		s.useKey(custody.NewMasterKeyPrefix, "old.key", false)
+	}
+	for name, tt := range map[string]struct {
+		committed     bool
+		withoutPhrase bool
+		meanwhile     func(s *session, run func(...string))
+		want          []string
+	}{
+		"replaced, and the old key enrolled again": {
+			committed: true,
+			meanwhile: func(s *session, run func(...string)) { swapped(s); run("add-key") },
+			want:      []string{"this run did replace every key", "with another new key"},
+		},
+		"replaced, and then a newer phrase": {
+			committed: true,
+			meanwhile: func(s *session, run func(...string)) { swapped(s); run("new-recovery-phrase") },
+			want:      []string{"this run did replace every key", "go on from step 4", "with another new key"},
+		},
+		"not replaced, but the new key added and the old one retired": {
+			withoutPhrase: true,
+			meanwhile: func(s *session, run func(...string)) {
+				old := activeIDs(s.t, s.st, store.FactorCustody)[0]
+				s.useKey(custody.NewMasterKeyPrefix, "new.key", false)
+				run("add-key")
+				swapped(s)
+				run("retire", "-without-recovery-phrase", old)
+			},
+			want: []string{"this run changed nothing", "no longer opens the vault"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var s *session
+			var args []string
+			if tt.withoutPhrase {
+				st, _ := testStore(t)
+				s = newSession(t, st)
+				s.useKey(custody.MasterKeyPrefix, "old.key", true)
+				s.mustRun("init", "-without-recovery-phrase")
+				s.useKey(custody.MasterKeyPrefix, "old.key", false)
+				s.useKey(custody.NewMasterKeyPrefix, "new.key", true)
+				args = []string{"-without-recovery-phrase"}
+			} else {
+				s, _, _ = stolenKeySession(t)
+			}
+			s.answer = func(string) string {
+				shown := phrasePattern.FindAllString(s.out.String(), -1)
+				return shown[len(shown)-1]
+			}
+			other := s.app
+			s.st = store.New(breakingPool(t, tt.committed, func() {
+				tt.meanwhile(s, func(args ...string) {
+					require.NoError(t, other.dispatch(context.Background(), args[0], args[1:]))
+				})
+			}))
+			out, err := s.run(append([]string{"replace-keys"}, args...)...)
+			for _, want := range tt.want {
+				require.ErrorContains(t, err, want)
+			}
+			if tt.committed {
+				require.NotContains(t, err.Error(), "throw it away")
+				require.NotContains(t, err.Error(), "changed nothing")
+				return
+			}
+			require.NotContains(t, out, "the keys were replaced")
+		})
+	}
+}
+
+func TestReplaceKeys_AnswerLostWithoutAPhrase(t *testing.T) {
+	st, _ := testStore(t)
+	s := newSession(t, st)
+	s.useKey(custody.MasterKeyPrefix, "old.key", true)
+	s.mustRun("init", "-without-recovery-phrase")
+	s.useKey(custody.MasterKeyPrefix, "old.key", false)
+	s.useKey(custody.NewMasterKeyPrefix, "new.key", true)
+	s.st = store.New(breakingPool(t, true, nil))
+	require.Contains(t, s.mustRun("replace-keys", "-without-recovery-phrase"), "If it has more than the new key, someone")
+	require.ErrorIs(t, s.opens(), store.ErrFactorNotEnrolled)
+}
+
+// Another command can make a phrase after this one has looked for one.
+func TestReplaceKeys_WithoutAPhraseKeepsOneMadeMeanwhile(t *testing.T) {
+	st, _ := testStore(t)
+	s := newSession(t, st)
+	s.useKey(custody.MasterKeyPrefix, "old.key", true)
+	s.mustRun("init", "-without-recovery-phrase")
+	s.useKey(custody.MasterKeyPrefix, "old.key", false)
+	s.useKey(custody.NewMasterKeyPrefix, "new.key", true)
+	key, _, err := openCustodyKey(context.Background(), custody.MasterKeyPrefix, false)
+	require.NoError(t, err)
+	defer key.Destroy()
+	phrase, err := custody.NewRecoveryPhrase()
+	require.NoError(t, err)
+	recovery, err := custody.RecoveryKey(phrase)
+	require.NoError(t, err)
+	defer recovery.Destroy()
+	s.app.out = &onText{Writer: s.out, text: "Encrypting everything again", do: func() {
+		require.NoError(t, st.ReplaceRecoveryPhrase(context.Background(), key, recovery))
+	}}
+	_, err = s.run("replace-keys", "-without-recovery-phrase")
+	require.ErrorIs(t, err, errPhraseNeedsNew)
+	require.NoError(t, s.opens())
+	require.NoError(t, phraseOpens(t, st, phrase))
+}
+
+// onText calls do when text is written.
+type onText struct {
+	io.Writer
+	text string
+	do   func()
+}
+
+func (w *onText) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte(w.text)) {
+		w.do()
+	}
+	return w.Writer.Write(b)
+}
+
 // breakingPool loses its connection at the commit that would replace the keys:
-// before the database is asked to, or after it was but before it answers.
-func breakingPool(t *testing.T, afterCommit bool) *pgxpool.Pool {
+// before the database is asked to, or after it was but before it answers. meanwhile, if
+// there is one, runs before the command learns of it.
+func breakingPool(t *testing.T, afterCommit bool, meanwhile func()) *pgxpool.Pool {
 	t.Helper()
 	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
-	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		return &breakingConn{Conn: conn, afterCommit: afterCommit}, err
+	// Not DialFunc: with TLS that one sees only what is encrypted already.
+	cfg.ConnConfig.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
+		return &breakingConn{Conn: conn, afterCommit: afterCommit, meanwhile: meanwhile}, nil
 	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	require.NoError(t, err)
@@ -396,6 +530,7 @@ func breakingPool(t *testing.T, afterCommit bool) *pgxpool.Pool {
 type breakingConn struct {
 	net.Conn
 	afterCommit, replacing bool
+	meanwhile              func()
 }
 
 func (c *breakingConn) Write(b []byte) (int, error) {
@@ -403,48 +538,67 @@ func (c *breakingConn) Write(b []byte) (int, error) {
 	if !c.replacing || !bytes.Contains(b, []byte("commit")) {
 		return c.Conn.Write(b)
 	}
-	defer c.Conn.Close() //nolint:errcheck // broken on purpose
+	n, err := 0, net.ErrClosed
 	if c.afterCommit {
-		return c.Conn.Write(b)
+		n, err = c.Conn.Write(b)
 	}
-	return 0, net.ErrClosed
+	_ = c.Conn.Close() // broken on purpose
+	if c.meanwhile != nil {
+		c.meanwhile()
+	}
+	return n, err
 }
 
-// Which keys work decides it, and only for an answer that was lost: without a
+// The run's own record decides what it did, and only for an answer that was lost. Without a
 // recovery phrase, add-key and retire could leave the same keys working.
 func TestReplacementFate(t *testing.T) {
-	s, _, _ := stolenKeySession(t)
+	s, pool, _ := stolenKeySession(t)
 	works, _, err := openCustodyKey(context.Background(), custody.MasterKeyPrefix, false)
 	require.NoError(t, err)
 	defer works.Destroy()
+	_, err = pool.Exec(context.Background(), `INSERT INTO audit_log (event_type, subject, detail)
+		VALUES ('vault_keys_replaced', 'x', '{"custody_key": "saved"}')`)
+	require.NoError(t, err)
 	fails := randomKey(t)
-	lost := store.ErrCommitUnconfirmed
+	lost, saved, not := store.ErrCommitUnconfirmed, "saved", "not saved"
+	const did, step4, throw = "this run did replace every key", "go on from step 4", "throw it away"
 	for name, tt := range map[string]struct {
 		cause                error
+		record               string
 		current, key, phrase *custody.Key
-		want                 string
+		want, never          []string
 	}{
-		"replaced":                      {lost, fails, works, works, ""},
-		"replaced, no phrase":           {lost, fails, works, nil, ""},
-		"refused, not lost":             {store.ErrFactorNotEnrolled, fails, works, nil, "no longer opens"},
-		"old key still works":           {lost, works, works, nil, "still opens"},
-		"the phrase is not this run's":  {lost, fails, works, fails, "no longer opens"},
-		"the new key is not this run's": {lost, fails, fails, nil, "no longer opens"},
+		"replaced":                   {lost, saved, fails, works, works, nil, nil},
+		"replaced, no phrase":        {lost, saved, fails, works, nil, nil, nil},
+		"no record, but its phrase":  {lost, not, fails, works, works, nil, nil},
+		"the old key works again":    {lost, saved, works, works, works, []string{did}, []string{step4, throw, "vault recover"}},
+		"another phrase since":       {lost, saved, fails, works, fails, []string{did, step4}, []string{throw}},
+		"another new key since":      {lost, saved, fails, fails, nil, []string{did}, []string{step4, throw, "vault recover"}},
+		"only the new phrase":        {lost, saved, fails, fails, works, []string{did, "vault recover with the phrase"}, []string{step4, throw}},
+		"refused, not lost":          {store.ErrFactorNotEnrolled, saved, fails, works, nil, []string{"changed nothing", "no longer opens"}, []string{did, throw}},
+		"only the keys look like it": {lost, not, fails, works, nil, []string{"changed nothing", "no longer opens"}, []string{did, throw}},
+		"not replaced":               {lost, not, works, fails, fails, []string{"changed nothing", "still opens", throw}, []string{did}},
 	} {
-		err := s.replacementFate(context.Background(), tt.cause, tt.current, store.NewFactors{Custody: tt.key, Recovery: tt.phrase})
-		if tt.want == "" {
+		err := s.replacementFate(context.Background(), tt.cause, tt.current, store.NewFactors{Custody: tt.key, Recovery: tt.phrase},
+			store.Replacement{CustodyKey: tt.record})
+		if tt.want == nil {
 			require.NoError(t, err, name)
 			continue
 		}
 		require.ErrorIs(t, err, tt.cause, name)
-		require.ErrorContains(t, err, tt.want, name)
+		for _, text := range tt.want {
+			require.ErrorContains(t, err, text, name)
+		}
+		for _, text := range tt.never {
+			require.NotContains(t, err.Error(), text, name)
+		}
 	}
 }
 
 func TestReplacementFate_Unknown(t *testing.T) {
 	s, _, _ := stolenKeySession(t)
 	setSaveTimeout(t, time.Nanosecond)
-	err := s.replacementFate(context.Background(), context.DeadlineExceeded, randomKey(t), store.NewFactors{Custody: randomKey(t)})
+	err := s.replacementFate(context.Background(), context.DeadlineExceeded, randomKey(t), store.NewFactors{Custody: randomKey(t)}, store.Replacement{})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "Keep both custody keys")
 }

@@ -65,6 +65,9 @@ var (
 	// ErrRecoveryNotProven means a custody key was to be retired without showing
 	// that the recovery phrase works.
 	ErrRecoveryNotProven = errors.New("store: retiring a custody key needs the recovery phrase, to prove it works")
+	// ErrPhraseNeedsNew means the keys were to be replaced without a new recovery phrase,
+	// although the vault has one that works.
+	ErrPhraseNeedsNew = errors.New("store: this vault has a recovery phrase, and it would stop working with nothing in its place")
 	// ErrNotCustodyKey means RetireKey was given something else's id.
 	ErrNotCustodyKey = errors.New("store: that is not a custody key")
 	// ErrDataKeyMissing means the vault opened but holds no data key for the

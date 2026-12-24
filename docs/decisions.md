@@ -50,6 +50,8 @@ copy opens too (point 9 of the sealed-vault entry below, and issue #166).
   old key, and nobody could open what it went on to seal. So a write holds the row of
   its data key until it commits, and is refused if the id has changed. There is one way
   to seal a value for a write, and it goes through that check.
+- *A run's own record says whether it was saved.* If the database's answer gets lost, the
+  keys that work do not show it: another command can have changed them since.
 
 **Rejected alternatives.**
 - *Sealing in batches, each value naming its key*, which issue #166 expected. It could

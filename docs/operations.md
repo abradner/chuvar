@@ -272,19 +272,28 @@ one. chuvar has no tested steps for this yet, so keep the old server's storage u
 ### Restoring a dump on another server
 
 A dump has chuvar's tables and the rights on them, but not the roles that have those rights: these belong to the
-server. Without the roles, the restore reports errors and leaves the rights out. So create them first, as the owner:
+server. Without the roles, the restore reports errors and leaves the rights out. So create them first, as the owner. With your
+own `psql`, keep `-v ON_ERROR_STOP=1 -1`: then it stops at the first error and changes nothing.
 
-```sql
+```sh
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar <<'SQL'
 CREATE ROLE chuvar_app NOLOGIN;
 CREATE ROLE chuvar_agent NOLOGIN;
 CREATE ROLE chuvar_broker NOLOGIN;
 COMMENT ON ROLE chuvar_app IS 'chuvar-role for database chuvar';
 COMMENT ON ROLE chuvar_agent IS 'chuvar-role for database chuvar';
 COMMENT ON ROLE chuvar_broker IS 'chuvar-role for database chuvar';
+SQL
 ```
 
-The comment is the stamp from "Roles are cluster-global", above, and ends with the name of your database. Then restore as the owner,
-into an empty database, and leave out neither the owners nor the rights:
+The comment is the stamp from "Roles are cluster-global", above, and ends with the name of your database.
+
+**If it says that a role already exists, don't restore.** The restore would give that role the rights on your data, and whoever has its password
+could use them. Only if you know that the roles are your own, leave this step out and go on: on the server that the dump came from, or if you
+made them here yourself in an earlier try at this. Otherwise they belong to another chuvar on this server, or were left behind by one: use a
+server of its own.
+
+Then restore as the owner, into an empty database, and leave out neither the owners nor the rights:
 
 ```sh
 docker compose exec -T postgres pg_restore -U chuvar -d chuvar --exit-on-error < chuvar.dump

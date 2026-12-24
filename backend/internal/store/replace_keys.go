@@ -5,17 +5,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
 // NewFactors are the only keys that open the vault after ReplaceKeys. Recovery may
-// be nil, which leaves the custody key as the only way in.
+// be nil only if the vault has no recovery phrase now. The custody key is then the only
+// way in.
 type NewFactors struct {
 	Custody  *custody.Key
 	Label    string
 	Recovery *custody.Key
+}
+
+// Replacement is what one run of ReplaceKeys did. With ErrCommitUnconfirmed it is what
+// that run may have done; ReplacementSaved tells.
+type Replacement struct {
+	Values     int    // how many values were sealed again
+	CustodyKey string // the id that this run gave the new custody key
 }
 
 // ReplaceKeys replaces every key the vault has and seals every value again. It is
@@ -33,17 +42,18 @@ type NewFactors struct {
 // (docs/operations.md, "If a key was stolen"). An error means nothing changed,
 // except ErrCommitUnconfirmed.
 //
-// progress is called now and then with the number of values done so far, out of
-// twice the number returned: each is sealed, then read back.
-func (s *Store) ReplaceKeys(ctx context.Context, opener *custody.Key, with NewFactors, progress func(done int)) (int, error) {
+// progress is called before each value, and before each page of them is read, with the
+// number of values done so far, out of twice Values: each is sealed, then read back.
+func (s *Store) ReplaceKeys(ctx context.Context, opener *custody.Key, with NewFactors, progress func(done int)) (Replacement, error) {
 	return s.replaceKeys(ctx, opener, with, progress, sealPageSize)
 }
 
-func (s *Store) replaceKeys(ctx context.Context, opener *custody.Key, with NewFactors, progress func(int), pageSize int32) (values int, err error) {
+func (s *Store) replaceKeys(ctx context.Context, opener *custody.Key, with NewFactors, progress func(int), pageSize int32) (Replacement, error) {
 	if with.Custody == nil {
-		return 0, errors.New("store: replace keys: no new custody key supplied")
+		return Replacement{}, errors.New("store: replace keys: no new custody key supplied")
 	}
-	err = s.vaultTx(ctx, func(q *sqlcgen.Queries) error {
+	var run Replacement
+	err := s.vaultTx(ctx, func(q *sqlcgen.Queries) error {
 		oldRoot, by, err := openRootKey(ctx, q, opener)
 		if err != nil {
 			return err
@@ -55,6 +65,12 @@ func (s *Store) replaceKeys(ctx context.Context, opener *custody.Key, with NewFa
 		retiring, err := q.ListKEKWrappings(ctx)
 		if err != nil {
 			return fmt.Errorf("store: list vault keys: %w", err)
+		}
+		// Looked for in here, because another command can have made one a moment ago.
+		if with.Recovery == nil && slices.ContainsFunc(retiring, func(w sqlcgen.KekWrapping) bool {
+			return w.Kind == FactorRecovery && w.RetiredAt == nil
+		}) {
+			return ErrPhraseNeedsNew
 		}
 
 		rootRaw, err := custody.GenerateKey()
@@ -74,7 +90,7 @@ func (s *Store) replaceKeys(ctx context.Context, opener *custody.Key, with NewFa
 		if err := replaceDataKeys(ctx, q, oldRoot, root, oldKeys, newKeys); err != nil {
 			return err
 		}
-		values, err = eachSealedValue(ctx, q, pageSize, progress, func(purpose string, b custody.Binding, sealed []byte) ([]byte, error) {
+		values, err := eachSealedValue(ctx, q, pageSize, progress, func(purpose string, b custody.Binding, sealed []byte) ([]byte, error) {
 			plain, err := oldKeys[purpose].OpenAAD(sealed, b)
 			if err != nil {
 				return nil, fmt.Errorf("does not open, so nothing was changed. Sealing the rest again would hide "+
@@ -116,12 +132,28 @@ func (s *Store) replaceKeys(ctx context.Context, opener *custody.Key, with NewFa
 		}); err != nil {
 			return err
 		}
+		run = Replacement{Values: values, CustodyKey: first.ID}
 		return proveReplacement(ctx, q, with, values, pageSize, func(done int) { progress(values + done) })
 	})
-	if err != nil {
-		return 0, err
+	if err != nil && !errors.Is(err, ErrCommitUnconfirmed) {
+		return Replacement{}, err
 	}
-	return values, nil
+	return run, err
+}
+
+// ReplacementSaved reports whether a run that ended in ErrCommitUnconfirmed was saved after
+// all. Which keys work does not show that, because other commands can change them. The
+// run's record does: its id was new, and nobody else had seen it if it was not saved.
+// It waits for the run's transaction to end, like everything that takes the vault's lock.
+func (s *Store) ReplacementSaved(ctx context.Context, run Replacement) (saved bool, err error) {
+	err = s.vaultTx(ctx, func(q *sqlcgen.Queries) error {
+		saved, err = q.KeysReplacedWith(ctx, run.CustodyKey)
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("store: look for this replacement of the keys: %w", err)
+	}
+	return saved, nil
 }
 
 // KeysReplacedWith reports whether ReplaceKeys enrolled this custody key. That it opens
@@ -266,6 +298,7 @@ func eachSealedValue(ctx context.Context, q *sqlcgen.Queries, pageSize int32, pr
 	do func(purpose string, b custody.Binding, sealed []byte) ([]byte, error)) (n int, err error) {
 	// visit replaces *sealed and reports whether it changed.
 	visit := func(purpose string, b custody.Binding, sealed *[]byte) (bool, error) {
+		progress(n)
 		if *sealed == nil {
 			return false, nil
 		}

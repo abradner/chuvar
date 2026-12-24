@@ -91,12 +91,12 @@ func sealedValues(t *testing.T, pool *pgxpool.Pool) map[custody.Binding][]byte {
 
 func ignoreProgress(int) {}
 
-func (v stolenVault) replace(t *testing.T) (NewFactors, int) {
+func (v stolenVault) replace(t *testing.T) (NewFactors, Replacement) {
 	t.Helper()
 	with := NewFactors{Custody: testSecretKey(t), Label: "new", Recovery: testSecretKey(t)}
-	n, err := v.owner.replaceKeys(context.Background(), v.custodyKey, with, ignoreProgress, 3)
+	run, err := v.owner.replaceKeys(context.Background(), v.custodyKey, with, ignoreProgress, 3)
 	require.NoError(t, err)
-	return with, n
+	return with, run
 }
 
 func TestReplaceKeys_SealsEverythingAgain(t *testing.T) {
@@ -106,8 +106,9 @@ func TestReplaceKeys_SealsEverythingAgain(t *testing.T) {
 
 	var progress []int
 	with := NewFactors{Custody: testSecretKey(t), Label: "new", Recovery: testSecretKey(t)}
-	n, err := v.owner.replaceKeys(ctx, v.custodyKey, with, func(done int) { progress = append(progress, done) }, 3)
+	run, err := v.owner.replaceKeys(ctx, v.custodyKey, with, func(done int) { progress = append(progress, done) }, 3)
 	require.NoError(t, err)
+	n := run.Values
 	require.Equal(t, len(before), n)
 	require.IsIncreasing(t, append([]int{-1}, dedupe(progress)...))
 	require.LessOrEqual(t, progress[len(progress)-1], 2*n)
@@ -252,7 +253,7 @@ func TestReplaceKeys_WaitsForAWriteInProgress(t *testing.T) {
 	sl, err := v.before.sealer(ctx, q, DataKeyPurposeVault)
 	require.NoError(t, err)
 
-	with := NewFactors{Custody: testSecretKey(t), Label: "new"}
+	with := NewFactors{Custody: testSecretKey(t), Label: "new", Recovery: testSecretKey(t)}
 	done := make(chan error, 1)
 	go func() {
 		_, err := v.owner.ReplaceKeys(ctx, v.custodyKey, with, ignoreProgress)
@@ -331,7 +332,7 @@ func TestReplaceKeys_WaitsForEveryKindOfWrite(t *testing.T) {
 			wrote, replaced := make(chan error, 1), make(chan error, 1)
 			go func() { wrote <- tt.write(ctx, v.before) }()
 			requireWaiting(t, v.pool, "advisory", "")
-			with := NewFactors{Custody: testSecretKey(t), Label: "new"}
+			with := NewFactors{Custody: testSecretKey(t), Label: "new", Recovery: testSecretKey(t)}
 			go func() {
 				_, err := v.owner.ReplaceKeys(ctx, v.custodyKey, with, ignoreProgress)
 				replaced <- err
@@ -399,7 +400,7 @@ func TestReplaceKeys_WhateverTheDefaultIsolation(t *testing.T) {
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	sl, err := v.before.sealer(ctx, v.before.q.WithTx(tx), DataKeyPurposeVault)
 	require.NoError(t, err)
-	with := NewFactors{Custody: testSecretKey(t), Label: "new"}
+	with := NewFactors{Custody: testSecretKey(t), Label: "new", Recovery: testSecretKey(t)}
 	done := make(chan error, 1)
 	go func() {
 		_, err := New(pool).ReplaceKeys(ctx, v.custodyKey, with, ignoreProgress)
@@ -458,7 +459,7 @@ func TestReplaceKeys_GivesUpWaitingForAWrite(t *testing.T) {
 	defer tx.Rollback(ctx) //nolint:errcheck // always rolled back
 	_, err = v.before.sealer(ctx, v.before.q.WithTx(tx), DataKeyPurposeVault)
 	require.NoError(t, err)
-	_, err = v.owner.ReplaceKeys(ctx, v.custodyKey, NewFactors{Custody: testSecretKey(t)}, ignoreProgress)
+	_, err = v.owner.ReplaceKeys(ctx, v.custodyKey, NewFactors{Custody: testSecretKey(t), Recovery: testSecretKey(t)}, ignoreProgress)
 	require.ErrorIs(t, err, ErrVaultBusy)
 }
 
@@ -494,6 +495,9 @@ func TestReplaceKeys_FailureChangesNothing(t *testing.T) {
 		"new key is the stolen one": {want: "already enrolled", with: func(_ *testing.T, v stolenVault) NewFactors { return NewFactors{Custody: v.custodyKey} }},
 		"new phrase is the stolen one": {want: "already enrolled", with: func(t *testing.T, v stolenVault) NewFactors {
 			return NewFactors{Custody: testSecretKey(t), Recovery: v.recovery}
+		}},
+		"phrase without a new one": {want: ErrPhraseNeedsNew.Error(), with: func(t *testing.T, _ stolenVault) NewFactors {
+			return NewFactors{Custody: testSecretKey(t)}
 		}},
 		"no new key": {want: "no new custody key", with: func(*testing.T, stolenVault) NewFactors { return NewFactors{} }},
 	} {
@@ -554,10 +558,39 @@ func TestReplaceKeys_ReadsBackWhatWasStored(t *testing.T) {
 	}
 }
 
+// The connection can be gone while the database still works on the commit.
+func TestReplacementSaved_WaitsForTheRunToEnd(t *testing.T) {
+	v := newStolenVault(t, 1)
+	ctx := context.Background()
+	tx, err := v.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	_, err = tx.Exec(ctx, `LOCK TABLE kek_wrappings IN SHARE ROW EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO audit_log (event_type, subject, detail) VALUES ('vault_keys_replaced', 'x', '{"custody_key": "mine"}')`)
+	require.NoError(t, err)
+	type answer struct {
+		saved bool
+		err   error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		saved, err := v.owner.ReplacementSaved(ctx, Replacement{CustodyKey: "mine"})
+		got <- answer{saved, err}
+	}()
+	requireWaiting(t, v.pool, "", "kek_wrappings")
+	require.NoError(t, tx.Commit(ctx))
+	require.Equal(t, answer{saved: true}, <-got)
+
+	saved, err := v.owner.ReplacementSaved(ctx, Replacement{CustodyKey: "another"})
+	require.NoError(t, err)
+	require.False(t, saved)
+}
+
 func TestReplaceKeys_IsAudited(t *testing.T) {
 	v := newStolenVault(t, 1)
 	old := activeWrappings(t, v.owner)
-	_, n := v.replace(t)
+	_, run := v.replace(t)
 	events := keyRows(t, v.pool, `SELECT event_type || ' ' || count(*), convert_to(min(subject), 'UTF8') FROM audit_log
 		WHERE event_type LIKE 'vault_key%' GROUP BY event_type`)
 	actor := []byte("vault-key:" + old[0].ID)
@@ -567,5 +600,5 @@ func TestReplaceKeys_IsAudited(t *testing.T) {
 	require.Equal(t, map[string][]byte{"vault_keys_replaced 1": actor, "vault_key_added 3": actor, "vault_key_retired 2": actor}, events)
 	var detail string
 	require.NoError(t, v.pool.QueryRow(context.Background(), `SELECT detail->>'values' FROM audit_log WHERE event_type = 'vault_keys_replaced'`).Scan(&detail))
-	require.Equal(t, strconv.Itoa(n), detail)
+	require.Equal(t, strconv.Itoa(run.Values), detail)
 }

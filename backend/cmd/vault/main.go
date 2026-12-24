@@ -327,6 +327,9 @@ var replaceStall = 2 * time.Minute
 
 var errStalled = errors.New("the database stopped answering")
 
+var errPhraseNeedsNew = errors.New("nothing was changed: this vault has a recovery phrase, and it would stop working with " +
+	"nothing in its place. Leave out -without-recovery-phrase")
+
 func (a *app) replaceKeys(ctx context.Context, withoutPhrase, again bool) error {
 	current, err := openCurrentKey(ctx)
 	if err != nil {
@@ -372,8 +375,7 @@ nothing, and its key and phrase open nothing. Run it again with -again.`, custod
 			return err
 		}
 		if hasPhrase {
-			return errors.New("nothing was changed: this vault has a recovery phrase, and it would stop working with " +
-				"nothing in its place. Leave out -without-recovery-phrase")
+			return errPhraseNeedsNew
 		}
 	}
 	added, label, created, err := openOrCreateKey(ctx, custody.NewMasterKeyPrefix, true)
@@ -401,19 +403,27 @@ nothing, and its key and phrase open nothing. Run it again with -again.`, custod
 		}
 		defer with.Recovery.Destroy()
 	}
-	values, err := a.reseal(ctx, current, with)
+	only := "No other key or phrase opens this database now."
+	run, err := a.reseal(ctx, current, with)
+	if errors.Is(err, store.ErrPhraseNeedsNew) { // made since the look above
+		return errPhraseNeedsNew
+	}
 	if err != nil {
-		if err := a.replacementFate(ctx, err, current, with); err != nil {
+		if err := a.replacementFate(ctx, err, current, with, run); err != nil {
 			return err
 		}
-		fmt.Fprintln(a.out, "The database did not confirm it, but the new key opens the vault, so the keys were replaced.")
+		fmt.Fprintln(a.out, "The database did not confirm it at first, but the keys were replaced.")
+		only = "Look at the list below. If it has more than the new key, someone added that since."
+		if with.Recovery != nil {
+			only = "Look at the list below. If it has more than the new key and its phrase, someone added that since."
+		}
 	} else {
-		fmt.Fprintf(a.out, "Every key is replaced, and %d values are encrypted again.\n", values)
+		fmt.Fprintf(a.out, "Every key is replaced, and %d values are encrypted again.\n", run.Values)
 	}
 	if with.Recovery != nil {
 		fmt.Fprintln(a.out, phraseSaved)
 	}
-	fmt.Fprintln(a.out, "\nNo other key or phrase opens this database now."+finishReplacing)
+	fmt.Fprintln(a.out, "\n"+only+finishReplacing)
 	return a.showActiveKeys(ctx)
 }
 
@@ -482,7 +492,7 @@ Did you yourself finish a replacement then, after the latest theft, and make thi
 }
 
 // reseal runs ReplaceKeys, says how far it is, and gives up if it stops moving.
-func (a *app) reseal(ctx context.Context, current *custody.Key, with store.NewFactors) (int, error) {
+func (a *app) reseal(ctx context.Context, current *custody.Key, with store.NewFactors) (store.Replacement, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stall := time.AfterFunc(replaceStall, func() { cancel(errStalled) })
@@ -490,7 +500,7 @@ func (a *app) reseal(ctx context.Context, current *custody.Key, with store.NewFa
 	said := time.Now()
 	fmt.Fprintln(a.out, "Encrypting everything again. You can stop this at any moment. Then keep the old and the new keys and phrases\n"+
 		"until you have run it again with the same options: it will say which key works.")
-	values, err := a.st.ReplaceKeys(ctx, current, with, func(done int) {
+	run, err := a.st.ReplaceKeys(ctx, current, with, func(done int) {
 		stall.Reset(replaceStall)
 		if time.Since(said) > 5*time.Second {
 			said = time.Now()
@@ -500,14 +510,14 @@ func (a *app) reseal(ctx context.Context, current *custody.Key, with store.NewFa
 	if err != nil && errors.Is(context.Cause(ctx), errStalled) {
 		err = fmt.Errorf("%w: %w", errStalled, err)
 	}
-	return values, err
+	return run, err
 }
 
-// replacementFate finds out what an error from ReplaceKeys means. It returns nil if
-// this run did replace the keys: the database can commit and the answer still get
-// lost. It asks which keys work instead of guessing, because another command can
-// have changed them while this one ran.
-func (a *app) replacementFate(ctx context.Context, cause error, current *custody.Key, with store.NewFactors) error {
+// replacementFate finds out what an error from ReplaceKeys means. It returns nil if this
+// run did replace the keys, and they work: the database can commit and the answer still get
+// lost. What this run did and which keys work now are two questions, because another
+// command can have changed the keys while this one ran.
+func (a *app) replacementFate(ctx context.Context, cause error, current *custody.Key, with store.NewFactors, run store.Replacement) error {
 	ctx, cancel := context.WithTimeout(ctx, saveTimeout)
 	defer cancel()
 	var checkErr error
@@ -518,25 +528,69 @@ func (a *app) replacementFate(ctx context.Context, cause error, current *custody
 		}
 		return err == nil
 	}
+	replaced := false
+	if errors.Is(cause, store.ErrCommitUnconfirmed) {
+		replaced, checkErr = a.st.ReplacementSaved(ctx, run)
+	}
 	oldKey, newKey := opens(current), opens(with.Custody)
 	newPhrase := with.Recovery == nil || opens(with.Recovery)
+	if with.Recovery != nil && newPhrase {
+		replaced = true // nobody else could enrol the phrase that this run made
+	}
 	switch {
 	case checkErr != nil:
 		return fmt.Errorf("%w\nit is not known which keys work now (%w). Keep both custody keys and both "+
 			"recovery phrases. When the database answers again, run this again with the same options: it will "+
 			"say which key works", cause, checkErr)
-	case errors.Is(cause, store.ErrCommitUnconfirmed) && newKey && newPhrase && !oldKey:
+	case replaced && newKey && newPhrase && !oldKey:
 		return nil
-	case oldKey:
-		return fmt.Errorf("%w\nthis run changed nothing, and the key in use still opens the vault. A recovery phrase "+
-			"shown above was not saved; throw it away, and run this again with the same options. If it says again that a "+
-			"data key does not open, see step 3 of \"If a key was stolen\" in docs/operations.md", cause)
-	default:
-		return fmt.Errorf("%w\nthis run changed nothing, but the key in use no longer opens the vault: something else "+
-			"replaced it in the meantime, such as another run of this command. A recovery phrase shown above does not "+
-			"work; use the key and the phrase from that other run. If you know of none, someone else is in the "+
-			"database: do steps 1 and 2 of \"If a key was stolen\" in docs/operations.md", cause)
+	case replaced:
+		return changedSince(cause, oldKey, newKey, with.Recovery != nil, newPhrase)
 	}
+	phrase := ""
+	if with.Recovery != nil {
+		phrase = " The recovery phrase shown above was not saved and opens nothing; throw it away."
+	}
+	if oldKey {
+		return fmt.Errorf("%w\nthis run changed nothing, and the key in use still opens the vault.%s Run this again "+
+			"with the same options. If it says again that a data key does not open, see step 3 of \"If a key was "+
+			"stolen\" in docs/operations.md", cause, phrase)
+	}
+	return fmt.Errorf("%w\nthis run changed nothing, but the key in use no longer opens the vault: something else "+
+		"changed the keys in the meantime, such as another run of this command.%s Use the key and the phrase from "+
+		"that other command. If you know of none, someone else is in the database: do steps 1 and 2 of \"If a key was "+
+		"stolen\" in docs/operations.md", cause, phrase)
+}
+
+// changedSince is for a run that did replace every key, after which something else changed
+// them before this command could look.
+func changedSince(cause error, oldKey, newKey, madePhrase, newPhrase bool) error {
+	now := func(opens bool) string {
+		if opens {
+			return "opens the vault"
+		}
+		return "does not open the vault"
+	}
+	phrase := ""
+	if madePhrase {
+		phrase = "\n  - the recovery phrase shown above " + now(newPhrase) + ";"
+	}
+	next := "Someone else may be in the database"
+	switch {
+	case madePhrase && newPhrase && !newKey && !oldKey:
+		next = "The phrase still opens the vault. Point " + custody.MasterKeyPrefix + "_* at a key that never opened this vault, run\n" +
+			"vault recover with the phrase, and then, because someone else may be in the database"
+	case newKey && !oldKey:
+		next = "If you made another recovery phrase just now, keep that one and go on from step 4 of \"If a key was stolen\" in\n" +
+			"docs/operations.md, with the new key. Otherwise someone else may be in the database"
+	}
+	return fmt.Errorf(`%w
+this run did replace every key, but something else has changed them since. Now:
+  - the key described by %s_* %s;
+  - the key described by %s_* %s;%s
+Keep all of them. %s:
+do "If a key was stolen" from step 1, with another new key`,
+		cause, custody.MasterKeyPrefix, now(oldKey), custody.NewMasterKeyPrefix, now(newKey), phrase, next)
 }
 
 func (a *app) hasRecoveryPhrase(ctx context.Context) (bool, error) {
