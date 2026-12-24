@@ -51,6 +51,13 @@ func TestOpen_RefusesWhenOthersCanAddToPublic(t *testing.T) {
 		{`SELECT`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, "every role (PUBLIC) can create things in public"},
 		{`GRANT CREATE ON SCHEMA public TO chuvar_test_other`, `REVOKE CREATE ON SCHEMA public FROM chuvar_test_other`, "chuvar_test_other can create things in public"},
 		{`GRANT TRIGGER ON facts TO chuvar_test_other`, `REVOKE TRIGGER ON facts FROM chuvar_test_other`, "chuvar_test_other can put triggers on public.facts"},
+		{`GRANT REFERENCES ON facts TO chuvar_test_other`, `REVOKE REFERENCES ON facts FROM chuvar_test_other`, "chuvar_test_other can tie tables of its own to public.facts"},
+		{`GRANT REFERENCES (id) ON facts TO chuvar_test_other`, `REVOKE REFERENCES ON facts FROM chuvar_test_other`, "chuvar_test_other can tie tables of its own to public.facts"},
+		{`ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO chuvar_test_other`, `ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM chuvar_test_other`,
+			"chuvar_test_other will have TRIGGER or REFERENCES on every new table of chuvar"},
+		{`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT REFERENCES ON TABLES TO chuvar_test_other`,
+			`ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE REFERENCES ON TABLES FROM chuvar_test_other`,
+			"chuvar_test_other will have TRIGGER or REFERENCES on every new table of chuvar"},
 	} {
 		execAll(t, admin, c.grant)
 		err := openAndClose(t)
@@ -59,6 +66,33 @@ func TestOpen_RefusesWhenOthersCanAddToPublic(t *testing.T) {
 		execAll(t, admin, c.revoke)
 		require.NoError(t, openAndClose(t), "after %s", c.revoke)
 	}
+}
+
+// A company that hosts Postgres may give every role such rights on what its own superuser makes, and nobody else can change that.
+func TestOpen_AcceptsDefaultsOfAnotherSuperuser(t *testing.T) {
+	admin, _ := plantedDB(t)
+	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `CREATE ROLE chuvar_test_company SUPERUSER`)
+	t.Cleanup(func() { execAll(t, admin, `DROP OWNED BY chuvar_test_company`, `DROP ROLE chuvar_test_company`) })
+	execAll(t, admin, `ALTER DEFAULT PRIVILEGES FOR ROLE chuvar_test_company IN SCHEMA public GRANT ALL ON TABLES TO chuvar_test_other, PUBLIC`,
+		`ALTER DEFAULT PRIVILEGES FOR ROLE chuvar_test_company GRANT ALL ON TABLES TO chuvar_test_other`)
+	require.NoError(t, openAndClose(t))
+}
+
+// Otherwise whoever has a service's password could keep that service down.
+func TestOpen_AcceptsAServicesOwnDefaults(t *testing.T) {
+	admin, other := plantedDB(t)
+	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
+	execAll(t, other, `ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO PUBLIC`)
+	pool, err := Open(context.Background(), other.Config().ConnString())
+	require.NoError(t, err)
+	pool.Close()
+}
+
+func TestOpen_AcceptsQuotedIdentifiers(t *testing.T) {
+	admin, _ := plantedDB(t)
+	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `ALTER ROLE CURRENT_USER SET quote_all_identifiers = on`)
+	t.Cleanup(func() { execAll(t, admin, `ALTER ROLE CURRENT_USER RESET quote_all_identifiers`) })
+	require.NoError(t, openAndClose(t))
 }
 
 // The right may be gone, and what was made with it still there.
@@ -75,7 +109,33 @@ func TestOpen_RefusesWhatOthersMade(t *testing.T) {
 		"a type, and so any cast": {``, `CREATE TYPE public.kind AS ENUM ('x')`, "type public.kind belongs to chuvar_test_other"},
 		"a trigger": {`GRANT TRIGGER ON facts TO chuvar_test_other; CREATE SCHEMA planted; GRANT ALL ON SCHEMA planted TO chuvar_test_other`,
 			`CREATE FUNCTION planted.f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER planted BEFORE UPDATE ON facts FOR EACH ROW EXECUTE FUNCTION planted.f()`,
-			"trigger planted on public.facts runs a function of chuvar_test_other"},
+			"trigger planted on public.facts is not chuvar's"},
+		"a trigger's condition": {`GRANT TRIGGER ON facts TO chuvar_test_other; CREATE SCHEMA planted; GRANT ALL ON SCHEMA planted TO chuvar_test_other`,
+			`CREATE FUNCTION planted.f() RETURNS bool LANGUAGE sql AS 'SELECT false';
+			CREATE TRIGGER planted BEFORE UPDATE ON facts FOR EACH ROW WHEN (planted.f()) EXECUTE FUNCTION suppress_redundant_updates_trigger()`,
+			"trigger planted on public.facts is not chuvar's"},
+		"a trigger's arguments": {`GRANT TRIGGER ON facts TO chuvar_test_other`,
+			`CREATE TRIGGER planted BEFORE UPDATE ON facts FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger('x')`,
+			"trigger planted on public.facts is not chuvar's"},
+		"a foreign key": {`GRANT REFERENCES (id) ON facts TO chuvar_test_other; CREATE SCHEMA planted; GRANT ALL ON SCHEMA planted TO chuvar_test_other`,
+			`CREATE TABLE planted.mine (id uuid CONSTRAINT tie REFERENCES facts (id) ON DELETE CASCADE)`,
+			"table constraint tie on planted.mine ties a table outside public to public.facts"},
+		"a trigger's condition, with an operator": {`GRANT TRIGGER ON facts TO chuvar_test_other`,
+			`CREATE TRIGGER planted BEFORE UPDATE ON facts FOR EACH ROW WHEN (NEW.content = 'x') EXECUTE FUNCTION suppress_redundant_updates_trigger()`,
+			"trigger planted on public.facts is not chuvar's"},
+		"chuvar's own trigger with a condition, changed": {`GRANT TRIGGER ON grants TO chuvar_test_other`,
+			`CREATE OR REPLACE TRIGGER grants_notify_revoked AFTER UPDATE ON grants FOR EACH ROW WHEN (NEW.subject = 'x')
+			EXECUTE FUNCTION suppress_redundant_updates_trigger()`,
+			"trigger grants_notify_revoked on public.grants is not chuvar's"},
+		"chuvar's own trigger, switched off": {`GRANT TRIGGER ON grants TO chuvar_test_other`,
+			`CREATE OR REPLACE TRIGGER grants_notify_revoked AFTER UPDATE OF revoked_at ON grants FOR EACH ROW WHEN (false) EXECUTE FUNCTION chuvar_notify_grant_revoked()`,
+			"trigger grants_notify_revoked on public.grants is not chuvar's"},
+		"what chuvar's own trigger runs, changed by whoever owned it": {`ALTER FUNCTION chuvar_notify_grant_revoked() OWNER TO chuvar_test_other`,
+			`CREATE OR REPLACE FUNCTION public.chuvar_notify_grant_revoked() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'`,
+			"function public.chuvar_notify_grant_revoked() is not as chuvar made it"},
+		"its name on another table": {`GRANT TRIGGER ON facts TO chuvar_test_other`,
+			`CREATE TRIGGER grants_notify_revoked BEFORE UPDATE ON facts FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()`,
+			"trigger grants_notify_revoked on public.facts is not chuvar's"},
 		"a name made for a terminal":             {``, "CREATE TABLE public.\"x\x1b[2J\" ()", `table public."x?[2J" belongs to chuvar_test_other`},
 		"another schema":                         {`CREATE SCHEMA planted; GRANT ALL ON SCHEMA planted TO chuvar_test_other`, `CREATE TABLE planted.mine ()`, ""},
 		"something temporary":                    {``, `CREATE TEMPORARY TABLE facts ()`, ""},
@@ -83,9 +143,19 @@ func TestOpen_RefusesWhatOthersMade(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			admin, other := plantedDB(t)
+			var ours string
+			require.NoError(t, admin.QueryRow(context.Background(), `SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'grants_notify_revoked'`).Scan(&ours))
+			var function string
+			require.NoError(t, admin.QueryRow(context.Background(), `SELECT pg_get_functiondef('chuvar_notify_grant_revoked()'::regprocedure)`).Scan(&function))
+			// Triggers belong to nobody, so they stay when their maker's things are dropped.
+			t.Cleanup(func() {
+				execAll(t, admin, `DROP TRIGGER IF EXISTS planted ON facts`, `DROP TRIGGER IF EXISTS grants_notify_revoked ON facts`, `DROP TRIGGER grants_notify_revoked ON grants`,
+					`ALTER FUNCTION chuvar_notify_grant_revoked() OWNER TO CURRENT_USER`, function, ours)
+			})
 			execAll(t, admin, c.admin)
 			execAll(t, other, c.other)
-			execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `REVOKE TRIGGER ON facts FROM chuvar_test_other`)
+			execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `REVOKE TRIGGER, REFERENCES ON facts, grants FROM chuvar_test_other`,
+				`ALTER FUNCTION chuvar_notify_grant_revoked() OWNER TO CURRENT_USER`)
 			err := openAndClose(t)
 			if c.want == "" {
 				require.NoError(t, err)
@@ -386,6 +456,59 @@ func TestOpen_WaitsForAStatementThatHangs(t *testing.T) {
 	require.ErrorContains(t, openAndClose(t), "function public.pg_advisory_lock(pg_catalog.text) belongs to chuvar_test_other")
 }
 
+// What only the owner can attach to its tables may use something of another role's, which that role can change later.
+func TestOpen_RefusesWhatUsesThingsOfOthers(t *testing.T) {
+	const function = `function planted.f(pg_catalog.text) is used from public or by an event trigger, and belongs to chuvar_test_other`
+	for name, c := range map[string]struct{ attach, detach, want string }{
+		"nothing":            {`SELECT 1`, `SELECT 1`, ""},
+		"a default":          {`ALTER TABLE facts ALTER COLUMN content SET DEFAULT planted.f('')`, `ALTER TABLE facts ALTER COLUMN content DROP DEFAULT`, function},
+		"a generated column": {`ALTER TABLE facts ADD COLUMN planted text GENERATED ALWAYS AS (planted.f(content)) STORED`, `ALTER TABLE facts DROP COLUMN planted`, function},
+		"a constraint":       {`ALTER TABLE facts ADD CONSTRAINT planted CHECK (planted.f(content) IS NOT NULL)`, `ALTER TABLE facts DROP CONSTRAINT planted`, function},
+		"a policy":           {`CREATE POLICY planted ON facts USING (planted.f(content) IS NOT NULL)`, `DROP POLICY planted ON facts`, function},
+		"a rule":             {`CREATE RULE planted AS ON UPDATE TO facts DO ALSO SELECT planted.f('')`, `DROP RULE planted ON facts`, function},
+		"an index":           {`CREATE INDEX planted ON facts (planted.f(content))`, `DROP INDEX planted`, function},
+		"an index's filter":  {`CREATE INDEX planted ON facts (id) WHERE planted.f(content) IS NOT NULL`, `DROP INDEX planted`, function},
+		"statistics":         {`CREATE STATISTICS planted ON (planted.f(content)) FROM facts`, `DROP STATISTICS planted`, function},
+		"a view":             {`CREATE VIEW planted_view AS SELECT planted.f('')`, `DROP VIEW planted_view`, function},
+		"a function's body":  {`CREATE FUNCTION public.planted_sql() RETURNS text RETURN planted.f('')`, `DROP FUNCTION public.planted_sql()`, function},
+		"an operator":        {`CREATE OPERATOR public.=== (RIGHTARG = text, FUNCTION = planted.f)`, `DROP OPERATOR public.=== (NONE, text)`, function},
+		"a function in between": {`CREATE FUNCTION planted.between() RETURNS text RETURN planted.f(''); ALTER TABLE facts ALTER COLUMN content SET DEFAULT planted.between()`,
+			`ALTER TABLE facts ALTER COLUMN content DROP DEFAULT`, function},
+		"an event trigger": {`CREATE EVENT TRIGGER planted ON ddl_command_end EXECUTE FUNCTION planted.event()`, `DROP EVENT TRIGGER planted`,
+			"function planted.event() is used from public or by an event trigger, and belongs to chuvar_test_other"},
+		"a domain": {`ALTER TABLE facts ADD COLUMN planted planted.checked`, `ALTER TABLE facts DROP COLUMN planted`,
+			"type planted.checked is used from public or by an event trigger, and belongs to chuvar_test_other"},
+		"a collation": {`ALTER TABLE facts ADD COLUMN planted text COLLATE planted.mine`, `ALTER TABLE facts DROP COLUMN planted`,
+			"collation planted.mine is used from public or by an event trigger, and belongs to chuvar_test_other"},
+		"a parent table": {`ALTER TABLE facts INHERIT planted.parent`, `ALTER TABLE facts NO INHERIT planted.parent`,
+			"table planted.parent is used from public or by an event trigger, and belongs to chuvar_test_other"},
+		"a trigger that is off": {`ALTER TABLE grants DISABLE TRIGGER grants_notify_revoked`, `ALTER TABLE grants ENABLE TRIGGER grants_notify_revoked`,
+			"trigger grants_notify_revoked on public.grants is switched off"},
+		"no trigger": {`DROP TRIGGER grants_notify_revoked ON grants`,
+			`CREATE TRIGGER grants_notify_revoked AFTER UPDATE OF revoked_at ON grants FOR EACH ROW WHEN (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL)
+			EXECUTE FUNCTION chuvar_notify_grant_revoked()`, "trigger grants_notify_revoked on public.grants is missing"},
+		"a child table": {`CREATE TABLE planted.child () INHERITS (facts)`, `DROP TABLE planted.child`, "table planted.child is outside public and a child of public.facts"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			admin, other := plantedDB(t)
+			execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `CREATE SCHEMA planted`, `GRANT ALL ON SCHEMA planted TO chuvar_test_other`)
+			execAll(t, other, `CREATE FUNCTION planted.f(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1'`,
+				`CREATE FUNCTION planted.event() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'`,
+				`CREATE DOMAIN planted.checked AS text CHECK (planted.f(VALUE) IS NOT NULL)`, `CREATE COLLATION planted.mine FROM "C"`, `CREATE TABLE planted.parent ()`)
+			require.NoError(t, openAndClose(t), "nothing uses them yet")
+			t.Cleanup(func() { execAll(t, admin, c.detach) })
+			execAll(t, admin, c.attach)
+			err := openAndClose(t)
+			if c.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrPlanted)
+			require.ErrorContains(t, err, c.want)
+		})
+	}
+}
+
 // Otherwise two of chuvar's own programs that share a role would keep each other from starting.
 func TestOpen_DoesNotWaitForWhoeverCouldBecomeItsRole(t *testing.T) {
 	ctx := context.Background()
@@ -441,6 +564,50 @@ func TestOpen_DoesNotWaitForWhoeverCouldBecomeItsRole(t *testing.T) {
 	}
 }
 
+// A new name, or none, does not end a transaction.
+func TestOpen_WaitsForARoleThatIsRenamed(t *testing.T) {
+	ctx := context.Background()
+	before := plantedTimeout
+	plantedTimeout = time.Second
+	t.Cleanup(func() { plantedTimeout = before })
+	admin, other := plantedDB(t)
+	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
+	reading, err := other.Begin(ctx)
+	require.NoError(t, err)
+	defer reading.Rollback(ctx) //nolint:errcheck // nothing in it
+	opened := make(chan error, 1)
+	go func() { opened <- openAndClose(t) }()
+	time.Sleep(300 * time.Millisecond)
+	execAll(t, admin, `ALTER ROLE chuvar_test_other RENAME TO chuvar_test_renamed`)
+	defer execAll(t, admin, `ALTER ROLE chuvar_test_renamed RENAME TO chuvar_test_other`)
+	require.ErrorContains(t, <-opened, "chuvar_test_other (process ", "with the old name, so it had looked before")
+}
+
+// They cannot become the owner, and have the right to add things only through a role that can.
+func TestOpen_RefusesRightsThroughATrustedRole(t *testing.T) {
+	admin, _ := plantedDB(t)
+	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `CREATE ROLE chuvar_test_between`)
+	t.Cleanup(func() { execAll(t, admin, `DROP OWNED BY chuvar_test_between`, `DROP ROLE chuvar_test_between`) })
+	execAll(t, admin, `GRANT chuvar TO chuvar_test_between WITH SET TRUE, INHERIT FALSE`, `GRANT CREATE ON SCHEMA public TO chuvar_test_between`)
+	require.NoError(t, openAndClose(t))
+	execAll(t, admin, `GRANT chuvar_test_between TO chuvar_test_other WITH SET FALSE, INHERIT TRUE`)
+	require.ErrorContains(t, openAndClose(t), "chuvar_test_other can act as the owner of the database")
+}
+
+func TestOpen_LeavesOutTheMigrationLibrarysOptions(t *testing.T) {
+	url, sep := testDatabaseURL(t), "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	url += sep + "x-statement-timeout=60000"
+	pool, err := Open(context.Background(), url)
+	require.NoError(t, err)
+	pool.Close()
+	require.NoError(t, Migrate(url))
+	require.NoError(t, RewriteKeyTables(context.Background(), url))
+	require.NoError(t, LookAgain(context.Background(), url))
+}
+
 // Dropping a role does not end its sessions.
 func TestOpen_WaitsForARoleThatIsGone(t *testing.T) {
 	ctx := context.Background()
@@ -467,6 +634,20 @@ func TestLookAgain(t *testing.T) {
 	require.ErrorContains(t, err, "table public.later belongs to chuvar_test_other")
 	execAll(t, admin, `DROP TABLE later`)
 	require.NoError(t, LookAgain(ctx, testDatabaseURL(t)))
+
+	// Not being able to look is not a finding.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	unknown := func(err error) {
+		t.Helper()
+		require.ErrorContains(t, err, "it is not known whether something changed")
+		require.NotErrorIs(t, err, ErrPlanted)
+		require.NotContains(t, err.Error(), "SOMETHING CHANGED")
+	}
+	unknown(LookAgain(gone, testDatabaseURL(t)))
+	execAll(t, admin, `REVOKE SELECT ON pg_catalog.pg_trigger FROM PUBLIC`)
+	defer execAll(t, admin, `GRANT SELECT ON pg_catalog.pg_trigger TO PUBLIC`)
+	unknown(LookAgain(ctx, other.Config().ConnString()))
 }
 
 // Neither the check's own queries nor the migrations' library may run any of it.

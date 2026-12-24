@@ -68,7 +68,7 @@ func rewrite(ctx context.Context, databaseURL string, tables []string, alone boo
 	if err != nil {
 		return ErrAddress
 	}
-	cfg.RuntimeParams["search_path"] = searchPath
+	setOptions(cfg)
 	var report vacuumReport
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { report.add(n) }
 	conn, err := pgx.ConnectConfig(ctx, cfg)

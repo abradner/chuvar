@@ -936,6 +936,8 @@ transaction that is open: then someone may have the new passwords too. A role th
    SET search_path = pg_catalog, pg_temp;
    ```
 
+   If you are a superuser, also run `SET event_triggers = off;`, so that nobody's event trigger runs while you work.
+
    If that step also sends you to "Take back what a thief gave themselves", do that after step 6 here, in a new `psql`.
 
 2. **Take the right away.** Use the role that the message names:
@@ -955,6 +957,8 @@ transaction that is open: then someone may have the new passwords too. A role th
    | The message says | The statement |
    |---|---|
    | `can put triggers on public.facts` | `REVOKE TRIGGER ON public.facts FROM the_role;` |
+   | `can tie tables of its own to public.facts` | `REVOKE REFERENCES ON public.facts FROM the_role;` |
+   | `will have TRIGGER or REFERENCES on every new table of the_owner` | `ALTER DEFAULT PRIVILEGES FOR ROLE the_owner REVOKE TRIGGER, REFERENCES ON TABLES FROM the_role;`, and the same with `IN SCHEMA public` before `REVOKE` |
    | `can act as the owner of the database` | `REVOKE the_owner FROM the_role;`, or `ALTER ROLE the_role NOSUPERUSER;`, or if it owns the database, `ALTER DATABASE chuvar OWNER TO the_owner;` |
    | the same, for a role that should count as the owner | `GRANT the_owner TO the_role WITH SET TRUE;` |
    | `schema public belongs to the_role` | `ALTER SCHEMA public OWNER TO pg_database_owner;`, then `GRANT CREATE ON SCHEMA public TO pg_database_owner;` |
@@ -964,11 +968,48 @@ transaction that is open: then someone may have the new passwords too. A role th
    `SET ROLE that_role;`, the same statement again, and then `RESET ROLE;`. Without a superuser, first run
    `GRANT that_role TO CURRENT_USER WITH SET TRUE;`. If Postgres refuses that, ask the company.
 
-   A role that could act as the owner can have made things that now belong to the owner, and no check can tell those from
-   yours. If you did not give it that yourself, follow "After someone had the owner's password", above, instead of the rest of this.
+   The check covers what a role could leave behind with rights that can be granted on chuvar's things, on the schema `public` or on the
+   database. If a role other than the owner ever owned anything of chuvar's, no check can tell what it left there: restore. The same goes for
+   a role that could act as the owner, unless you gave it that yourself. "After someone had the owner's password", above, says how. Follow that instead of the rest of this.
 3. **Run `DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate`.** It now lists what is already there, and whose it is. Go through steps 4 to 6 for
    each, until it lists nothing. For `schema public belongs to`, use the table in step 2.
-4. **Something that you made yourself**: move it to a schema of its own, as a superuser or as the role that it belongs to.
+
+   **Never drop a table or a sequence, whoever it belongs to:** Postgres may do that at once, and what was in it is gone. Move it out of the way
+   instead, as steps 5 and 6 show. For anything else that you drop in those steps, never add `CASCADE`, and never do what a `HINT` of Postgres's suggests. If Postgres refuses to drop
+   something because others depend on it, go by what it names:
+   - *A trigger*, such as `trigger t on table facts`: that is on the list too, so drop the trigger first. But if it is `grants_notify_revoked on
+     table grants`, stop: the thing is chuvar's, see step 4.
+   - *Something that you added yourself*, such as a view, a function, an event trigger, an index or a constraint: drop that first, and nothing else.
+   - *An extension* (`because extension vector requires it`): leave both. If the role is one of yours, let it count as the owner, as the table in step 2 shows.
+   - *Anything else, above all a table or a column:* **drop nothing. That could delete your data.** Someone who owned that table tied the two together,
+     so restore, as "After someone had the owner's password", above, says.
+4. **If something of chuvar's own is on the list, don't drop it and don't move it.** These tables are chuvar's:
+
+   `agent_tokens`, `audit_log`, `capability_grant_identities`, `capability_grant_tokens`, `data_keys`, `enrollment_latch`,
+   `fact_scopes`, `facts`, `grant_requests`, `grant_scopes`, `grants`, `kek_wrappings`, `propose_write_rate_limits`,
+   `reviewer_tokens`, `schema_migrations`, `signing_policies`, `staged_diffs`, `webauthn_challenges`, `webauthn_credentials`.
+
+   So are the function `chuvar_notify_grant_revoked` and the trigger `grants_notify_revoked` on `public.grants`.
+
+   - *They belong to another role, and you restored this database from a dump:* that was done as the wrong role. Restore it again as the
+     owner, into an empty database. **Don't drop the present one:** the dump lacks whatever was stored after it was made. Rename it, as step 3 of
+     "If a key was stolen", below, shows, but to `chuvar_kept`. There are no tested steps for moving newer data over. If you need that data, or no longer
+     have the dump, stop here, and leave chuvar stopped and the database as it is.
+   - *They belong to another role otherwise, or the function is `not as chuvar made it`, or the trigger `is switched off` or `is missing`:* a role owned something of
+     chuvar's. Restore, as "After someone had the owner's password", above, says. The exceptions: if the role is one of yours and should count as
+     the owner, use the table in step 2. If you switched the trigger off yourself, switch it on:
+     `ALTER TABLE public.grants ENABLE TRIGGER grants_notify_revoked;`. If you have just dropped it yourself, make it again, as below. If it is missing after a restore,
+     that stopped halfway: restore again into an empty database.
+   - *The trigger `is not chuvar's`:* someone changed it. Run `DROP TRIGGER grants_notify_revoked ON public.grants;`, and then make it again as the owner:
+
+     ```sql
+     CREATE TRIGGER grants_notify_revoked AFTER UPDATE OF revoked_at ON public.grants FOR EACH ROW
+       WHEN (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL)
+       EXECUTE FUNCTION public.chuvar_notify_grant_revoked();
+     ```
+
+     Then go on with step 6, because someone has the password of a role that had this right.
+5. **Something that you made yourself**: move it to a schema of its own, as a superuser or as the role that it belongs to.
 
    ```sql
    CREATE SCHEMA mine;
@@ -978,18 +1019,22 @@ transaction that is open: then someone may have the new passwords too. A role th
    Without a superuser, become that role for the second line: `GRANT CREATE, USAGE ON SCHEMA mine TO the_role;`,
    `GRANT the_role TO CURRENT_USER WITH SET TRUE;`, `SET ROLE the_role;`, and `RESET ROLE;` after it.
 
-   A trigger can't be moved: `trigger t on public.facts runs a function of the_role` stays on the list until you drop it, with
-   `DROP TRIGGER t ON public.facts;`. If you need it, read what its function does, and make both again as the owner.
+   These can't be moved, so they stay on the list until you drop them:
 
-5. **Something that you don't know**: someone has the password of the role that owns it. Drop the thing, for example with
-   `DROP FUNCTION public.f(text);` or `DROP TRIGGER t ON public.facts;`. **Never add `CASCADE`**, although Postgres suggests it: that can delete
-   chuvar's own tables. Don't read from a table or view that you don't know: that can run its owner's code. If Postgres says
-   that something else depends on it, look at that first. If you left out step 4 of "Shut everyone else out", do it now: whoever has
-   that password must not get back in.
-6. **If chuvar's own tables are on the list**, the dump was restored as the wrong role. Restore it again as the
-   owner, into an empty database. **Don't drop the present one:** the dump lacks whatever was stored after it was made. Rename it, as step 3 of
-   "If a key was stolen", below, shows. There are no tested steps for moving newer data over. If you need that data, or no longer
-   have the dump, stop here, and leave chuvar stopped and the database as it is.
+   | The message says | The statement |
+   |---|---|
+   | `trigger t on public.facts is not chuvar's` | `DROP TRIGGER t ON public.facts;` |
+   | `table constraint c on mine.t ties a table outside public to public.facts` | `ALTER TABLE mine.t DROP CONSTRAINT c;` |
+   | `table mine.t is outside public and a child of public.facts` | `ALTER TABLE mine.t NO INHERIT public.facts;` |
+   | `event trigger e belongs to the_role` | `DROP EVENT TRIGGER e;`, as a superuser |
+
+   `function mine.f() is used from public or by an event trigger` names what is used, not what uses it. `DROP FUNCTION mine.f();` says what does,
+   and drops nothing as long as something does. If that is a view, a function or an event trigger of your own, drop it first. Otherwise go by the list before step 4.
+   If it is a table that is used from public, restore, as "After someone had the owner's password", above, says.
+6. **Something that you don't know**: someone has the password of the role that owns it. Drop it, for example with
+   `DROP FUNCTION public.f(text);` or `DROP TRIGGER t ON public.facts;`, or with a statement from the table in step 5. If it is a table, a view or a sequence, move it out of the way instead:
+   `CREATE SCHEMA quarantine;`, and `ALTER TABLE public.x SET SCHEMA quarantine;`, which also works for a view and a sequence. If a type can't be dropped because such a table uses it, move it too: `ALTER TYPE public.kind SET SCHEMA quarantine;`. Don't read from a table or view that you moved: that can run its owner's code.
+   If you left out step 4 of "Shut everyone else out", do it now: whoever has that password must not get back in.
 7. **Do step 6 of "Shut everyone else out".** That lets the others back in and starts chuvar. If another section sent you
    here, only let the others back in.
 
@@ -1003,6 +1048,9 @@ the others are back in, before you start chuvar.
 
 **If it says `SOMETHING CHANGED WHILE THIS RAN`**, someone got in between, and their code may have run with the owner's rights. Treat it as a
 break-in by someone with the owner's password: see "After someone had the owner's password", above. Keep a copy of the database to look at.
+
+If it says that the last look at the database failed, nobody knows yet. Run the same command again: it looks first. If it then refuses because
+of the schema `public`, treat that as `SOMETHING CHANGED WHILE THIS RAN`.
 
 ## brokerd's signing key
 

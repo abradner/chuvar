@@ -60,10 +60,22 @@ from every role, but only in new databases.
   - Members of predefined roles such as `pg_execute_server_program` are not the owner either, though some could get as far by a detour.
   - `chuvar_app`, `chuvar_agent` and `chuvar_broker` never count as the owner, whatever they were given.
   - There is one definition, `trusted` in `internal/db/planted.go`, and every check of chuvar's that asks this uses it.
+- *Postgres's own schema, `pg_catalog`, is not looked at.* Only a superuser can let a role make things there, and that is as good as making it a
+  superuser: every query uses that schema, the check's too.
 - *It refuses anything before Postgres 18.* The migrations need 18, and before 16 Postgres cannot answer who may become whom.
 - *First who can add something, then who has begun to, then what is there.* In another order, something could arrive in between.
   "Begun" is every transaction that others have open, also one that has only read: a statement can hang on a lock after Postgres
   has looked at its rights, and add something much later.
+- *It follows what chuvar's things use.* A default, a constraint, a policy, an index or a function in `public` may use something from another
+  schema. `pg_depend` knows, except for what a function names only in the text of its body. All of that has to belong to the owner too, as does what the event triggers use.
+- *The only trigger let through is chuvar's own, word for word.* Postgres does not record who made a trigger. A migration that adds one changes
+  the check too.
+- *No foreign key or child table outside `public` may hang on chuvar's tables.* What happens to chuvar's row goes on to the other table and
+  what is attached there. So `REFERENCES` counts like `TRIGGER`, also on one column, and also as a default for new tables.
+- *Its claim has a limit.* The check covers what a role could leave behind with rights that can be granted on chuvar's things, on the schema
+  `public` or on the database. If a role other than the owner ever owned anything of chuvar's, no check can tell what it left there: restore.
+  It also compares the text of chuvar's one function and looks whether its trigger is there and on, but that does not prove that a former
+  owner left nothing.
 - *It waits only for roles that would gain by it.* Whoever can become the role that a program connects as gets no more rights from running
   something as that role. So the owner waits for everyone, but `apiserver` and `vault` don't wait for each other.
 - *`cmd/migrate` looks once more at the end.* That prevents nothing, but nobody then goes on without knowing.
@@ -73,11 +85,15 @@ from every role, but only in new databases.
 - *A safe search path in every query.* Each new query would have to remember it, the migrations' library cannot have it,
   and a table or trigger does not depend on the path at all.
 - *Taking the right away automatically.* It could break something of the operator's, and hide that someone used it.
+- *A list of what must not be attached to chuvar's tables.* It would be as good as our memory of what Postgres can attach.
 - *Checking only in `cmd/migrate`.* The quick start connects `apiserver` as the owner, and so can `vault`.
 
 **Accepted costs.**
 - A database that comes from Postgres 14 or older needs one `REVOKE` first.
 - An operator's own tables in `public` must move if they belong to another role than the owner.
+- An operator can't have a trigger of their own on a table in `public`, or a foreign key from another schema to chuvar's tables.
+- The address has to lead to one database. The migrations' library connects by itself after the check, so an address that
+  spreads connections over several servers could take it to one that was not checked.
 - `cmd/migrate` gives up while another role has a transaction open for more than ten seconds, a long job of chuvar's own too.
   Whoever has a service's password can do that on purpose. That password already lets them do worse, and the guide shuts them out.
 - A session that became the owner while it was allowed to stays that when the right is taken away. The check cannot see it, so the

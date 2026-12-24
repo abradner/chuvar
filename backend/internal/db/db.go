@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,12 @@ var migrationsFS embed.FS
 // searchPath is where chuvar's tables are. By default a schema named after the role would come first, and the address
 // or a setting on the role could name others.
 const searchPath = "public"
+
+// setOptions leaves out the options that are for the migrations' library (x-...), which Postgres would refuse.
+func setOptions(cfg *pgx.ConnConfig) {
+	maps.DeleteFunc(cfg.RuntimeParams, func(name, _ string) bool { return strings.HasPrefix(name, "x-") })
+	cfg.RuntimeParams["search_path"] = searchPath
+}
 
 // Open connects to Postgres and returns a ready-to-use pool. It does not run
 // migrations — call Migrate separately so callers can control when schema changes
@@ -56,7 +63,7 @@ func open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, ErrAddress
 	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = searchPath
+	setOptions(cfg.ConnConfig)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("db: creating connection pool: %w", redactPassword(err, databaseURL))

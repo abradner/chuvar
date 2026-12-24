@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"testing"
@@ -178,4 +179,12 @@ func TestRun_NoFalseAlarmWhenNothingRan(t *testing.T) {
 	err = run(false) // this takes as long as it waits for open transactions
 	require.ErrorContains(t, err, "transaction open for a while")
 	require.NotContains(t, err.Error(), "SOMETHING CHANGED")
+}
+
+func TestBoth(t *testing.T) {
+	failed, unknown := errors.New("a migration failed"), errors.New("the last look failed")
+	require.NoError(t, both(nil, nil))
+	require.Equal(t, failed, both(failed, nil))
+	require.Equal(t, unknown, both(nil, unknown))
+	require.EqualError(t, both(failed, unknown), "the last look failed; and before that: a migration failed")
 }

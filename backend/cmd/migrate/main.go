@@ -18,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -53,13 +54,15 @@ func run(rewriteSealed bool) error {
 		err = cleanUp(cfg.DatabaseURL, rewriteSealed)
 	}
 	again := db.LookAgain(context.Background(), cfg.DatabaseURL)
-	if err != nil && errors.Is(again, db.ErrPlanted) {
-		return fmt.Errorf("%w; and before that: %w", again, err)
+	return both(err, again)
+}
+
+// both puts what may be a break-in first.
+func both(err, again error) error {
+	if err == nil || again == nil {
+		return cmp.Or(err, again)
 	}
-	if err != nil {
-		return err
-	}
-	return again
+	return fmt.Errorf("%w; and before that: %w", again, err)
 }
 
 // cleanUp removes what old values leave in Postgres's files.
