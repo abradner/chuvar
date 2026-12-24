@@ -82,6 +82,9 @@ is how you confirm it took effect for the services that do hold a database crede
 
 ### Rotating the database password
 
+If someone else may have the password, do "Shut everyone else out", below, instead: a new password ends no session. Run this
+in the directory that `docker-compose.yml` is in, because `.env` belongs next to it.
+
 The compose file interpolates `${CHUVAR_DB_PASSWORD:-chuvar_dev_only}`. The fallback exists
 so a fresh clone runs with no setup; it is checked in, so treat it as public.
 
@@ -91,13 +94,12 @@ so a fresh clone runs with no setup; it is checked in, so treat it as public.
 # makes a duplicate silently authoritative).
 NEW_PW="$(openssl rand -hex 32)"
 
-docker compose exec -T postgres psql -U chuvar -d chuvar \
-  -c "ALTER ROLE chuvar WITH PASSWORD '$NEW_PW';"
+printf "ALTER ROLE chuvar WITH PASSWORD '%s';\n" "$NEW_PW" |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U chuvar -d chuvar &&
 
-touch .env
-sed -i '/^CHUVAR_DB_PASSWORD=/d' .env
-printf 'CHUVAR_DB_PASSWORD=%s\n' "$NEW_PW" >> .env
-chmod 600 .env
+touch .env &&
+(umask 077; { grep -v '^CHUVAR_DB_PASSWORD=' .env || true; printf 'CHUVAR_DB_PASSWORD=%s\n' "$NEW_PW"; } > .env.new) &&
+mv .env.new .env &&
 
 docker compose up -d --force-recreate postgres
 unset NEW_PW
@@ -118,6 +120,191 @@ DATABASE_URL_FILE=~/.config/chuvar/apiserver.url go run ./cmd/apiserver
 
 `DATABASE_URL_FILE` wins over `DATABASE_URL` when both are set, and the service refuses to
 start if the file is group- or world-readable.
+
+Put the owner's address in `~/.config/chuvar/owner.url` in the same way, for `cmd/migrate`. Give it to that one command only, as
+this guide does. If you set it for the whole terminal, an `apiserver` that you start there later runs as the owner.
+
+### Shut everyone else out
+
+Do this when someone may have a database password, or when another part of this guide sends you here. A new
+password alone doesn't shut anyone out. It ends no session, and from an open one, in any database on the server, a role
+can change its own password and settings again. So first nobody gets in, and only then do you change anything.
+
+**First decide what they may have had. When unsure, assume that they had it.**
+
+- *They can still run programs as your user on this machine:* end that first, or work from another machine. They can do everything that you can,
+  and nothing below stops them.
+- *They could read files as your user:* they have every password, key and token in those files, `.env` included. If `brokerd`'s
+  signing key was among them, see step 7 of "If a key was stolen", below, before you start `brokerd`.
+- *You never set `CHUVAR_DB_PASSWORD`, or `apiserver` warned at the start that it connects as a `SUPERUSER`:* count the owner's
+  password as known. This is not about you if nobody had anything, for instance after a restore of an old dump, or if this is already the new
+  server with new passwords.
+- *They may have had the owner's password, or another superuser's:* this section is not enough, because they could have changed anything, the
+  database server included. Follow "After someone had the owner's password", below, instead.
+
+If you are interrupted, start again at step 1. Every step can be repeated.
+
+1. **Stop chuvar**: every `apiserver` and `brokerd`, and whatever else of yours uses the database.
+2. **Let only the owner in, and only from the server itself.** The file `pg_hba.conf` says who may connect, and a
+   restart ends every session:
+
+   ```sh
+   docker compose exec -u postgres postgres sh -c 'cd "$PGDATA" && { [ -e pg_hba.before ] || cp -p pg_hba.conf pg_hba.before; } && echo "local all chuvar trust" > pg_hba.conf' &&
+   docker compose restart postgres
+   ```
+
+   `local` is the socket inside the container, so only someone who can already run `docker` here gets in. If Postgres doesn't
+   run in the compose file, `SHOW hba_file;` says where the file is. Keep a copy, leave only a `local` line for the owner in it, and one for the superuser if that is
+   another role, with the method that they have now. Then restart Postgres.
+3. **Check that you are alone.** From here on, use `psql` like this:
+
+   ```sh
+   docker compose exec postgres psql -U chuvar -d chuvar
+   ```
+
+   ```sql
+   SELECT pid, usename, datname FROM pg_stat_activity WHERE usename IS NOT NULL AND datname IS NOT NULL AND pid <> pg_backend_pid();
+   SELECT gid, owner, database FROM pg_prepared_xacts;
+   SELECT type, database, user_name, auth_method FROM pg_hba_file_rules;
+   ```
+
+   The third shows who may connect: it has to be only what step 2 left there. The first two have to be empty, except for sessions of the
+   company that hosts your Postgres. The health check can show up in the first for a moment,
+   so ask again. If anyone else is there, step 2 did not work. The second one lists transactions that someone prepared and left behind. They survive a restart and keep their locks. Postgres
+   allows them only if `max_prepared_transactions` was raised from 0, and chuvar never uses them, so end each with
+   `ROLLBACK PREPARED 'the gid';`, connected to the database in its last column.
+4. **Give every role a new password, and remove the settings that someone may have left on it.** Leave this out only if you are sure that nobody
+   has a password.
+
+   ```sql
+   ALTER ROLE chuvar_app RESET ALL;
+   ALTER ROLE chuvar_app IN DATABASE chuvar RESET ALL;
+   ALTER ROLE chuvar_app WITH PASSWORD 'generate-a-real-one';
+   ```
+
+   Do the same for `chuvar_broker`, and for each other role of yours that `SELECT rolname FROM pg_roles WHERE rolcanlogin;` lists. To
+   keep a password out of `psql`'s history, use `\password chuvar_app` for the last line. For `chuvar_agent`, which nothing uses, and for a role that you don't know, use
+   `ALTER ROLE the_role NOLOGIN;` instead. The owner's password goes last: only the first block of "Rotating the database password", above.
+   Find out how the old password got out, or the new one will go the same way.
+5. **Do the work that another section sent you here for**, if it says to do it now. "If a key was stolen" does not: go on with step 6. If
+   the work needs `cmd/migrate`, put the owner's new password in `~/.config/chuvar/owner.url` (the end of "Rotating the database password", above, shows how),
+   and let the owner in over the network first:
+
+   ```sh
+   docker compose exec -u postgres postgres sh -c 'echo "host all chuvar all scram-sha-256" >> "$PGDATA/pg_hba.conf"'
+   docker compose exec postgres psql -U chuvar -d chuvar -c 'SELECT pg_reload_conf()'
+   ```
+
+   If someone may have had `apiserver`'s password, also do "Take back what a thief gave themselves", below, now or
+   at the latest before you start chuvar.
+6. **Let the others back in**, put the new passwords in their addresses, and start chuvar:
+
+   ```sh
+   docker compose exec -u postgres postgres sh -c 'cd "$PGDATA" && mv pg_hba.before pg_hba.conf'
+   docker compose restart postgres
+   ```
+
+   If the first line says that there is no `pg_hba.before`, this step was already done.
+
+**If you can't change that file or restart Postgres**, for instance because a company hosts it, do this instead of step 2. First write down which
+roles may log in: `SELECT rolname FROM pg_roles WHERE rolcanlogin;`. If you start again, keep that first list. Then do this for each of them, except your own and the company's:
+
+```sql
+ALTER ROLE chuvar_app NOLOGIN;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'chuvar_app';
+```
+
+`NOLOGIN` comes first, because a role can't take that back itself, unless it may manage roles. Repeat the second line until it finds nothing twice in a
+row, a few seconds apart: a login that had already begun can still arrive. If Postgres doesn't let you end a session, restart the server
+from the company's page. Then go on with step 3, and use your own way to run `psql` as the owner. In step 4, go by the list that you wrote down, because
+these roles no longer show up as able to log in, and leave the company's roles alone. In steps 3, 5 and 6, leave out what is about `pg_hba.conf`.
+For step 6, use `ALTER ROLE chuvar_app LOGIN;`, but only for a role that got a new password in step 4.
+
+This way is weaker. It does not stop someone who has your own password or that of another role that may manage roles, nor a
+role that you missed. And until its last session has ended, a role can still do everything that it is allowed to.
+
+### Take back what a thief gave themselves
+
+`apiserver`'s database password is enough to add devices, agent tokens and grants, and to change most of what is stored. A
+stolen device can do much of that too, through `apiserver`. A new password removes none of it. So do this before you start chuvar again,
+after the thief has been shut out. Don't go by labels or dates, because these can be false too.
+
+1. Remove every device: follow "The procedure" under "Recovery: every enrolled device is lost", below, both of its steps. Skip "Try these first" there, and
+   come back here when you reach "Immediately afterwards".
+2. Set a new `REVIEWER_BOOTSTRAP_TOKEN` for `apiserver` now, or whoever knows the old one could enrol a device before
+   you do. If you use `REVIEWER_BOOTSTRAP_TOKEN_FILE`, change that file: it wins over the other.
+3. As the database owner, revoke every agent token and every grant:
+
+   ```sql
+   UPDATE agent_tokens SET revoked_at = now() WHERE revoked_at IS NULL;
+   UPDATE grants SET revoked_at = now() WHERE revoked_at IS NULL;
+   ```
+
+4. Let the others back in, if you have not yet (step 6 of "Shut everyone else out"), but don't start chuvar. Run `vault status`, with
+   `apiserver`'s new password. Exactly one custody key and one recovery phrase should be active, unless you keep more on purpose or have no
+   phrase. If there are more, or if you retired one of them or don't know it, do "If a key was stolen", below, before you start chuvar.
+
+After you have started chuvar:
+
+- Enrol a device at once. Then enrol the others, make new agent tokens, approve the grants that you still want, and
+  give `approver` and `pushbridge` new tokens.
+- Look through the facts, the open proposals and requests, and the signing policies: they may have been added or changed. `sealed_now` in `apiserver`'s log
+  can show that ("When sealed copies do not match", below). In `audit_log` the role can add false entries, but not change or remove any.
+
+### After someone had the owner's password
+
+Set up a new server from a backup that was made before the theft and that the thief could not have changed. If you have none, leave chuvar stopped and
+keep the old storage: this guide has no safe way to go on with a database that the thief could change as its owner. If a company hosts your Postgres, make a new
+server there instead of steps 1 and 2. If the thief could run programs on this machine, use another
+one. chuvar has no tested steps for this yet, so keep the old server's storage until everything works. Then destroy it, or lock it away: a stolen key still opens it.
+
+1. Stop chuvar and the old server: `docker compose stop postgres`. Write down its project name, which `docker compose ls -a` shows. **Never use `docker compose down -v`**, which deletes its data.
+2. In the `.env` next to `docker-compose.yml`, put a new owner's password in `CHUVAR_DB_PASSWORD`, and add a line `COMPOSE_PROJECT_NAME=chuvar-new`, with a name
+   that you never used before. The new server then gets storage of its own. Leave both lines there: without them, compose would
+   start the old server, or the new one with the stolen password. Run `docker compose up -d postgres` from that directory, and check with
+   `docker compose ls` that the new name is the one running. If you have to start again later, do it from here, with another name.
+3. Follow the next section, with the backup from before the theft, and give each role a new password.
+4. Point `CHUVAR_CUSTODY_*` at a key that opens that backup, which can be an older one than you use now. If a key may have been stolen too, go on with
+   "If a key was stolen", below, from its step 3. That backup still opens with the stolen key.
+5. Do "Take back what a thief gave themselves", above, in every case: the backup also brings back what you revoked after it was made. Then
+   start chuvar.
+
+### Restoring a dump on another server
+
+A dump has chuvar's tables and the rights on them, but not the roles that have those rights: these belong to the
+server. Without the roles, the restore reports errors and leaves the rights out. So create them first, as the owner. With your
+own `psql`, keep `-v ON_ERROR_STOP=1 -1`: then it stops at the first error and changes nothing.
+
+```sh
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar <<'SQL'
+CREATE ROLE chuvar_app NOLOGIN;
+CREATE ROLE chuvar_agent NOLOGIN;
+CREATE ROLE chuvar_broker NOLOGIN;
+COMMENT ON ROLE chuvar_app IS 'chuvar-role for database chuvar';
+COMMENT ON ROLE chuvar_agent IS 'chuvar-role for database chuvar';
+COMMENT ON ROLE chuvar_broker IS 'chuvar-role for database chuvar';
+SQL
+```
+
+The comment is the stamp from "Roles are cluster-global", above, and ends with the name of your database.
+
+**If it says that a role already exists, don't restore.** The restore would give that role the rights on your data, and whoever has its password
+could use them. Only if you know that the roles are your own, leave this step out and go on: on the server that the dump came from, or if you
+made them here yourself in an earlier try at this. Otherwise they belong to another chuvar on this server, or were left behind by one: use a
+server of its own.
+
+Then restore as the owner, into an empty database, and leave out neither the owners nor the rights:
+
+```sh
+docker compose exec -T postgres pg_restore -U chuvar -d chuvar --exit-on-error < chuvar.dump
+```
+
+That is for a dump made with `docker compose exec -T postgres pg_dump -U chuvar -Fc chuvar > chuvar.dump`. Afterwards run
+`cmd/migrate` with the owner's address and its new password, and give `chuvar_app` and `chuvar_broker` their passwords as in
+"Provisioning", above. Leave out `chuvar_agent` there: nothing uses it.
+
+**If you have already restored it without the roles**, create them now, and restore again into an empty database. Creating them alone does not
+bring the rights back.
 
 ### What this does and does not do
 
@@ -452,8 +639,8 @@ change to the readable text. Find out which.
 
 ### Replacing the custody key
 
-Do this to move from a plaintext file to `age` or 1Password, or whenever the key
-may have been seen. Something works at every step, so you can stop anywhere and
+Do this to move from a plaintext file to `age` or 1Password. If the key may have
+been seen, do "If a key was stolen", below, instead. Something works at every step, so you can stop anywhere and
 run the same command again.
 
 1. Describe the new key with `CHUVAR_CUSTODY_NEW_BACKEND`,
@@ -489,20 +676,128 @@ still open a copy of the database's files, also one made since you retired it.
 **This does not undo a theft.** Someone who has the old key *and* a copy of the
 database from before you retired it can still open that copy, and the data keys in
 it are the ones still in use, so they could open any later copy they get as well.
-There is no command to replace a data key yet (issue #166). If you think both were taken, stop
-them reaching the database (its password, its backups) and then re-enrol every
-device ("Recovery: every enrolled device is lost", below), so that the secrets
-they hold no longer approve anything. Someone who can write to the database as
-`chuvar_app` or its owner can also put a saved copy of a retired key's row back.
+Someone who can write to the database as `chuvar_app` or its owner can also put a
+saved copy of a retired key's row back. The next section is for that.
+
+### If a key was stolen
+
+`vault replace-keys` replaces everything that opens the vault: the custody key, the
+recovery phrase, the root key and the data keys. Then it encrypts every sealed value
+again. No key or phrase from before opens the database after that, nor any dump that is
+made after it. Postgres's own files keep old values for longer: see step 5.
+
+First decide what the thief may have had, with the list at the start of "Shut everyone else out", above. If that includes the owner's
+password, begin with "After someone had the owner's password", also above.
+
+1. Stop every `apiserver`. One that is left running keeps the old keys. Once they are
+   replaced it refuses to enrol a device or take a fact, a proposal or a request. But
+   one built before `vault replace-keys` existed does not notice: it goes on encrypting
+   with the old key, without an error, and nobody can open what it stores. Stop
+   `brokerd` too: step 5 needs the database to itself.
+2. Stop the thief reaching the database. Do steps 1 to 6 of "Shut everyone else out", but don't start chuvar
+   at the end. Its step 5 has nothing for you to do. Then move the backups to a place that the thief can't
+   reach, and make one more: it is the only way back from step 3.
+3. Describe a new custody key with `CHUVAR_CUSTODY_NEW_*`, as for "Replacing the
+   custody key". It has to be one that never opened this vault, which chuvar cannot
+   check: a stolen key that you retired or replaced earlier would open it again. Leave
+   `CHUVAR_CUSTODY_*` on the current key. If that is lost, run `vault recover` first, as in "If the custody key is lost", below. Then
+   don't start `apiserver`, and use yet another new key here. Then:
+
+   ```sh
+   CHUVAR_CUSTODY_NEW_CREATE=1 go run ./cmd/vault replace-keys
+   ```
+
+   It shows a new recovery phrase and asks you to type it back.
+
+   **If it asks whether you finished a replacement yourself,** answer for yourself, because it can't know. It found a record
+   of one in `audit_log`, and each of chuvar's database passwords is enough to add a false one. If you are not sure, do what it
+   says under "No, or not sure".
+
+   **If it says that neither key opens the vault, or that a data key does not open,** first check that `CHUVAR_CUSTODY_*` describes the
+   key that `apiserver` last started with; after `vault recover`, the key that it added; after a restore, the key of that backup. If it does, and you did not replace the keys yourself, the thief may have damaged them. Then
+   there are two ways on. Either way, do step 6 in any case.
+
+   *Restore a backup from before the theft that the thief could not have changed.* You lose what was stored since. chuvar's roles are still there, so all you need is an empty
+   database. Make one with `docker compose exec postgres psql -U chuvar -d postgres`:
+
+   ```sql
+   ALTER DATABASE chuvar RENAME TO chuvar_damaged;
+   CREATE DATABASE chuvar;
+   ```
+
+   Then use the `pg_restore` command from "Restoring a dump on another server", above, and run `cmd/migrate` as the owner (step 5 shows
+   how to give it the owner's address; leave out `-rewrite-sealed`). Point
+   `CHUVAR_CUSTODY_*` at the key that was in use when the backup was made, and do this step again.
+
+   *Or start the vault again.* For now that loses only the devices, but it keeps whatever the thief changed. First point `CHUVAR_CUSTODY_*`
+   at a key that never opened this vault. `vault init` does not read the `NEW_` settings, and **would take the stolen key without a word**.
+   Do steps 1 to 4 of the list under "If the custody key is lost", below, with `CHUVAR_CUSTODY_CREATE=1` for `vault init` if that key does
+   not exist yet. Don't start `apiserver`. Skip step 4 here and go on with step 5.
+4. Move the new settings to `CHUVAR_CUSTODY_*`, without `_CREATE`, but do not start
+   `apiserver` yet. **From step 3 on, never run `vault recover` while `CHUVAR_CUSTODY_*`
+   still describes the old key.** It enrols the key it finds there, so the stolen key
+   would open the vault again.
+5. As the database owner, rewrite the tables. First put the owner's address, with the new password, in the file that the command
+   below names (the end of "Rotating the database password", above, shows how). Until then Postgres's files still hold
+   the old encrypted values and the old locked keys, which someone who copies the
+   files could open with a stolen key. It refuses while anything else is connected.
+
+   ```sh
+   DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate -rewrite-sealed
+   ```
+
+   It cannot reach the write-ahead log or freed disk space ("What stays on the disk",
+   below). If the thief may have the disk, or get it, move to a new database as
+   described there. Do step 6 first, because the move starts `apiserver`.
+6. If the thief may have had a copy of the database, they have the secrets that your
+   devices use now, and encrypting those again does not change them. The old devices still
+   work, but for the thief too. So do "Take back what a thief gave themselves", above, before `apiserver` starts. Do the same if they may have had
+   `apiserver`'s password or one of your devices.
+7. Start `apiserver`. If you did step 6, enrol a device at once. Then start `brokerd`, unless the thief may have had its
+   signing key too: with that they can sign commits without `brokerd`. In that case first remove its public key everywhere
+   that trusts it, and make a new key at a new path ("brokerd's signing key", below).
+8. Make a new backup. Every older one still opens with the old keys, so destroy them,
+   or lock them away together with the old key. If you made `chuvar_damaged` in step 3, the old keys open that too: run
+   `DROP DATABASE chuvar_damaged;`.
+
+You can stop step 3 at any moment, or lose the machine: either everything was replaced
+or nothing was. **Keep the old and the new custody key, and both phrases, until you have
+run the command again.** It then says which key works, and asks what step 3 describes. If it was cut off just after it
+finished, only the new ones do. Once every key was replaced, it replaces them again only
+with `-again`. If that run is cut off, repeat it with `-again`. After a run that was cut off it can
+say that the new key was there already. That is expected, as long as you made that key for this.
+
+It locks the tables while it works and needs free disk space for a second copy of every
+sealed value. It changes nothing if it finds a value that does not open, because sealing
+the rest again would hide that one is lost. It names the row. Restore that value from a
+backup made with the same data key, or give it up as the owner and run the command again:
+
+- For a device after a theft, do "Take back what a thief gave themselves", above, first. Otherwise set its `totp_secret_enc` to `NULL`. Then revoke it and enrol it again
+  from another device. If there is no other, follow "Recovery: every enrolled device is
+  lost", below.
+- For a fact, a proposal or a request, first check that you trust its readable text, as
+  in "When sealed copies do not match", above. Then set every `_enc` column of that row
+  to `NULL`, and `apiserver` seals the readable text again when it starts.
+
+There is no undo. Going back means restoring a backup from before, with the old keys,
+the stolen one included.
+
+It cannot take back what the thief could already read. And while facts, proposals and
+justifications are also stored readable, it protects only the devices' secrets.
+`brokerd`'s signing key is separate, and `replace-keys` does not touch it: see step 7.
 
 ### Replacing the recovery phrase
+
+If someone else may have seen the phrase, this is not enough: with an old copy of the
+database it opens as much as a stolen key. Do "If a key was stolen", above, instead.
 
 ```sh
 go run ./cmd/vault new-recovery-phrase
 ```
 
 The earlier phrase stops working at the same moment, except on older copies. Run
-`go run ./cmd/migrate` again and make a new backup, as in steps 4 and 5 above. Keep the
+`go run ./cmd/migrate` again and make a new backup, as in steps 4 and 5 of
+"Replacing the custody key". Keep the
 earlier phrase until every older backup is gone. To check that you still have a working phrase, run
 `vault recover` with your current custody key configured: it answers "The recovery
 phrase works".
@@ -515,23 +810,25 @@ can still be, and what removes it:
 | Place | What removes it |
 |---|---|
 | The tables with the vault's locked keys, and Postgres's statistics | `cmd/migrate`, each time it runs. If Postgres kept old rows, it says so, and what to look for. |
-| The other tables | `VACUUM (FULL, VERBOSE)` on the table, as the owner, with chuvar stopped. It has to report 0 dead row versions that cannot be removed. |
+| The other tables with encrypted values | `cmd/migrate -rewrite-sealed`, with chuvar stopped. If Postgres kept old rows, it fails, and says what to look for. |
 | The write-ahead log | Nothing chuvar runs. Postgres overwrites it in time, which can take very long on a quiet database. A copy of the data directory includes it, so make backups with `pg_dump`. An archive of it, if you set one up, keeps it for as long as the archive exists. |
 | Freed disk space | Nothing chuvar runs. It lasts until something else uses the space. |
 | Postgres's own log | Nothing chuvar runs. It can hold parts of a row when storing it fails, and whole values if you turn statement logging on. Leave that off. |
 
 So if someone could get at the disk later, do not rely on cleaning up. Move to a new
 database on fresh, encrypted storage: a dump carries only the current values, none of
-these. It does not carry the `chuvar_*` roles, so create those first. Destroy the old
+these. It does not carry the `chuvar_*` roles, so create those first ("Restoring a dump on another server", above). Destroy the old
 storage only after the restore has finished without an error, `apiserver` has started on
 the new database, and `vault recover` has accepted the recovery phrase there. This guide
 has no tested steps for the move yet.
 
 If someone may already have a copy, moving is not enough. The data keys that they can
-open in it are the ones the new database uses too, and chuvar cannot replace those yet
-(issue #166). Do what "This does not undo a theft", above, says.
+open in it are the ones the new database uses too. Replace them before you make the dump:
+see "If a key was stolen", above.
 
 ### If the custody key is lost
+
+If someone else may have the key, begin with "If a key was stolen", above: its step 3 says when to come here.
 
 With the recovery phrase, point `CHUVAR_CUSTODY_*` at a new key and run:
 
@@ -545,8 +842,9 @@ Without the phrase, sealed secrets are unrecoverable — that is what sealing me
 Nothing in the database can open them, and no procedure here can either. What
 remains is to start the vault again, in this order:
 
-1. Stop `apiserver`. Anything it still writes, whether a device, a fact, a proposal
-   or a request, would be sealed under a key that step 3 deletes, without an error.
+1. Stop `apiserver`. It still has the keys that step 3 deletes, so afterwards it would
+   refuse to store a device, a fact, a proposal or a request. One built before
+   `vault replace-keys` existed would store them without an error, and lose them.
 2. Do steps 1 and 2 of "Recovery: every enrolled device is lost", below, but do
    not start `apiserver` yet.
 3. As the database owner, delete the keys and everything only they could open. For

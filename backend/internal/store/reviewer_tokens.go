@@ -63,17 +63,6 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	if err != nil {
 		return ReviewerToken{}, fmt.Errorf("store: new reviewer token id: %w", err)
 	}
-	var sealed []byte
-	if totpSecret != "" {
-		if s.keys.Secrets == nil {
-			return ReviewerToken{}, errors.New("store: cannot enroll a TOTP secret without a sealing key " +
-				"(build the Store with NewSealed) — refusing to store it in the clear")
-		}
-		if sealed, err = s.keys.Secrets.SealAAD([]byte(totpSecret), totpBinding(id.String())); err != nil {
-			return ReviewerToken{}, fmt.Errorf("store: seal totp secret: %w", err)
-		}
-	}
-
 	// Insert and (when a factor is actually enrolled) latch in one transaction:
 	// the durable ever-enrolled signal must never be able to lag the row that
 	// justifies it. If the row committed but the latch did not, a factor reset
@@ -90,6 +79,16 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
 
+	var sealed []byte
+	if totpSecret != "" {
+		sl, err := s.sealer(ctx, qtx, DataKeyPurposeSecrets)
+		if err != nil {
+			return ReviewerToken{}, err
+		}
+		if sealed, err = sl.key.SealAAD([]byte(totpSecret), totpBinding(id.String())); err != nil {
+			return ReviewerToken{}, fmt.Errorf("store: seal totp secret: %w", err)
+		}
+	}
 	row, err := qtx.InsertReviewerToken(ctx, sqlcgen.InsertReviewerTokenParams{
 		ID:            id.String(),
 		Label:         label,
@@ -175,7 +174,7 @@ func (s *Store) VerifyReviewerTOTP(ctx context.Context, tokenID, code string) (b
 	if len(sealed) == 0 {
 		return false, nil
 	}
-	if s.keys.Secrets == nil {
+	if s.keys.Secrets.Key == nil {
 		return false, errors.New("store: cannot verify TOTP without a sealing key " +
 			"(build the Store with NewSealed)")
 	}

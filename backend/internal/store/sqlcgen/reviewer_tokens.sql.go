@@ -177,7 +177,7 @@ type ReplaceReviewerTOTPSecretParams struct {
 	TotpSecretEnc []byte
 }
 
-// Only for sealing the same secret again (Store.InitVault).
+// Only for sealing the same secret again (Store.InitVault, Store.ReplaceKeys).
 func (q *Queries) ReplaceReviewerTOTPSecret(ctx context.Context, arg ReplaceReviewerTOTPSecretParams) (int64, error) {
 	result, err := q.db.Exec(ctx, replaceReviewerTOTPSecret, arg.ID, arg.TotpSecretEnc)
 	if err != nil {

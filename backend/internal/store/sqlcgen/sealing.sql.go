@@ -134,6 +134,125 @@ func (q *Queries) ListGrantRequestsToCheck(ctx context.Context, arg ListGrantReq
 	return items, nil
 }
 
+const listSealedDiffs = `-- name: ListSealedDiffs :many
+SELECT id, content_enc FROM staged_diffs
+WHERE content_enc IS NOT NULL AND ($1::uuid IS NULL OR id > $1::uuid)
+ORDER BY id LIMIT $2::int
+`
+
+type ListSealedDiffsParams struct {
+	After *string
+	Lim   int32
+}
+
+type ListSealedDiffsRow struct {
+	ID         string
+	ContentEnc []byte
+}
+
+func (q *Queries) ListSealedDiffs(ctx context.Context, arg ListSealedDiffsParams) ([]ListSealedDiffsRow, error) {
+	rows, err := q.db.Query(ctx, listSealedDiffs, arg.After, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSealedDiffsRow
+	for rows.Next() {
+		var i ListSealedDiffsRow
+		if err := rows.Scan(&i.ID, &i.ContentEnc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSealedFacts = `-- name: ListSealedFacts :many
+
+SELECT id, content_enc, summary_enc, embedding_enc FROM facts
+WHERE (content_enc IS NOT NULL OR summary_enc IS NOT NULL OR embedding_enc IS NOT NULL)
+  AND ($1::uuid IS NULL OR id > $1::uuid)
+ORDER BY id LIMIT $2::int
+`
+
+type ListSealedFactsParams struct {
+	After *string
+	Lim   int32
+}
+
+type ListSealedFactsRow struct {
+	ID           string
+	ContentEnc   []byte
+	SummaryEnc   []byte
+	EmbeddingEnc []byte
+}
+
+// The rest is for Store.ReplaceKeys, which seals every value again under a new
+// key. It reads all rows that hold a sealed value, whatever else is missing.
+func (q *Queries) ListSealedFacts(ctx context.Context, arg ListSealedFactsParams) ([]ListSealedFactsRow, error) {
+	rows, err := q.db.Query(ctx, listSealedFacts, arg.After, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSealedFactsRow
+	for rows.Next() {
+		var i ListSealedFactsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContentEnc,
+			&i.SummaryEnc,
+			&i.EmbeddingEnc,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSealedGrantRequests = `-- name: ListSealedGrantRequests :many
+SELECT id, justification_enc FROM grant_requests
+WHERE justification_enc IS NOT NULL AND ($1::uuid IS NULL OR id > $1::uuid)
+ORDER BY id LIMIT $2::int
+`
+
+type ListSealedGrantRequestsParams struct {
+	After *string
+	Lim   int32
+}
+
+type ListSealedGrantRequestsRow struct {
+	ID               string
+	JustificationEnc []byte
+}
+
+func (q *Queries) ListSealedGrantRequests(ctx context.Context, arg ListSealedGrantRequestsParams) ([]ListSealedGrantRequestsRow, error) {
+	rows, err := q.db.Query(ctx, listSealedGrantRequests, arg.After, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSealedGrantRequestsRow
+	for rows.Next() {
+		var i ListSealedGrantRequestsRow
+		if err := rows.Scan(&i.ID, &i.JustificationEnc); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnsealedDiffs = `-- name: ListUnsealedDiffs :many
 SELECT id, content FROM staged_diffs
 WHERE content_enc IS NULL AND ($1::uuid IS NULL OR id > $1::uuid)
@@ -252,6 +371,55 @@ func (q *Queries) ListUnsealedGrantRequests(ctx context.Context, arg ListUnseale
 		return nil, err
 	}
 	return items, nil
+}
+
+const resealDiff = `-- name: ResealDiff :exec
+UPDATE staged_diffs SET content_enc = $1 WHERE id = $2
+`
+
+type ResealDiffParams struct {
+	ContentEnc []byte
+	ID         string
+}
+
+func (q *Queries) ResealDiff(ctx context.Context, arg ResealDiffParams) error {
+	_, err := q.db.Exec(ctx, resealDiff, arg.ContentEnc, arg.ID)
+	return err
+}
+
+const resealFact = `-- name: ResealFact :exec
+UPDATE facts SET content_enc = $1, summary_enc = $2, embedding_enc = $3 WHERE id = $4
+`
+
+type ResealFactParams struct {
+	ContentEnc   []byte
+	SummaryEnc   []byte
+	EmbeddingEnc []byte
+	ID           string
+}
+
+func (q *Queries) ResealFact(ctx context.Context, arg ResealFactParams) error {
+	_, err := q.db.Exec(ctx, resealFact,
+		arg.ContentEnc,
+		arg.SummaryEnc,
+		arg.EmbeddingEnc,
+		arg.ID,
+	)
+	return err
+}
+
+const resealGrantRequest = `-- name: ResealGrantRequest :exec
+UPDATE grant_requests SET justification_enc = $1 WHERE id = $2
+`
+
+type ResealGrantRequestParams struct {
+	JustificationEnc []byte
+	ID               string
+}
+
+func (q *Queries) ResealGrantRequest(ctx context.Context, arg ResealGrantRequestParams) error {
+	_, err := q.db.Exec(ctx, resealGrantRequest, arg.JustificationEnc, arg.ID)
+	return err
 }
 
 const sealDiffRow = `-- name: SealDiffRow :execrows

@@ -66,7 +66,7 @@ func activeWrappings(t *testing.T, s *Store) []KeyWrapping {
 }
 
 func TestVault_AnyEnrolledFactorReachesTheSameDataKey(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	custodyKey, recovery := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, custodyKey, recovery)
 
@@ -77,7 +77,7 @@ func TestVault_AnyEnrolledFactorReachesTheSameDataKey(t *testing.T) {
 }
 
 func TestUnlockDataKey_RefusesAVaultThatWasNeverInitialised(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	_, err := s.UnlockDataKey(ctx, testSecretKey(t), DataKeyPurposeSecrets)
 	require.ErrorIs(t, err, ErrVaultNotInitialised)
@@ -89,7 +89,7 @@ func TestUnlockDataKey_RefusesAVaultThatWasNeverInitialised(t *testing.T) {
 }
 
 func TestUnlockDataKey_RequiresAFactor(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	initVault(t, s, testSecretKey(t), nil)
 	_, err := s.UnlockDataKey(context.Background(), nil, DataKeyPurposeSecrets)
 	require.ErrorContains(t, err, "no key supplied")
@@ -98,7 +98,7 @@ func TestUnlockDataKey_RequiresAFactor(t *testing.T) {
 // A database from before kek_wrappings holds data keys sealed directly under the
 // custody key. What they sealed must still open.
 func TestInitVault_MovesExistingDataKeys(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	custodyKey, sealed := seedOldStyleDataKey(t, pool)
 
@@ -166,7 +166,7 @@ func unlocked(t *testing.T, pool *pgxpool.Pool, factor *custody.Key) *Store {
 // Devices enrolled before the vault existed keep working, and their secrets end
 // up bound to their rows like new ones.
 func TestInitVault_BindsExistingTOTPSecrets(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "")
 	require.NoError(t, err)
@@ -191,6 +191,7 @@ func TestInitVault_UnreadableTOTPSecretChangesNothing(t *testing.T) {
 	require.NoError(t, err)
 	b, err := s.CreateReviewerToken(ctx, "broken", "token-b", totpSecretB) // sealed under an unrelated key
 	require.NoError(t, err)
+	forgetDataKeys(t, pool)
 	custodyKey, _ := seedOldStyleDataKey(t, pool, oldStyleSecret{a.ID, totpSecretA})
 	before := storedTOTPSecret(t, pool, a.ID)
 
@@ -237,20 +238,28 @@ func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
 	require.False(t, ok)
 }
 
+func forgetDataKeys(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `TRUNCATE data_keys`)
+	require.NoError(t, err)
+}
+
 // Without the data key that sealed them, enrolled secrets are lost. Making a new
 // key would hide that until someone's code is refused.
 func TestInitVault_RefusesWhenTheKeyOfExistingSecretsIsGone(t *testing.T) {
-	s, _ := testStore(t)
+	s, pool := testStore(t)
 	_, err := s.CreateReviewerToken(context.Background(), "a", "token-a", totpSecretA)
 	require.NoError(t, err)
+	forgetDataKeys(t, pool)
 	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
 	require.Empty(t, activeWrappings(t, s))
 }
 
 func TestInitVault_RefusesWhenTheKeyOfExistingContentIsGone(t *testing.T) {
-	s, _ := testStore(t)
+	s, pool := testStore(t)
 	_, err := s.RequestGrant(context.Background(), "agent", []string{"home"}, "", "facts", nil, "x")
 	require.NoError(t, err)
+	forgetDataKeys(t, pool)
 	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
 	require.Empty(t, activeWrappings(t, s))
 }
@@ -268,7 +277,7 @@ func TestVerifyReviewerTOTP_RefusesASecretFromAnotherRow(t *testing.T) {
 }
 
 func TestInitVault_WrongCustodyKeyChangesNothing(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	custodyKey, sealed := seedOldStyleDataKey(t, pool)
 
 	err := s.InitVault(context.Background(), testSecretKey(t), testLabel, nil)
@@ -280,7 +289,7 @@ func TestInitVault_WrongCustodyKeyChangesNothing(t *testing.T) {
 }
 
 func TestInitVault_RefusesASecondTime(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	key := testSecretKey(t)
 	initVault(t, s, key, nil)
 	sealed := sealWith(t, s, key)
@@ -294,7 +303,7 @@ func TestInitVault_RefusesASecondTime(t *testing.T) {
 // Replacing a custody key, step by step. At every point some key works, which is
 // what makes an interruption harmless (issue #88).
 func TestReplaceCustodyKey(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	ctx := context.Background()
 	oldKey, newKey := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, oldKey, nil)
@@ -321,7 +330,7 @@ func TestReplaceCustodyKey(t *testing.T) {
 }
 
 func TestAddCustodyKey_NeedsAnEnrolledFactor(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	initVault(t, s, testSecretKey(t), nil)
 	added := testSecretKey(t)
 	_, err := s.AddCustodyKey(context.Background(), testSecretKey(t), added, "x")
@@ -332,7 +341,7 @@ func TestAddCustodyKey_NeedsAnEnrolledFactor(t *testing.T) {
 // The rule that keeps the vault openable: nobody can retire the key they are
 // holding, so after any retirement the key that authorised it still works.
 func TestRetireKey_RefusesTheKeyInUse(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	ctx := context.Background()
 	key, recovery := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, key, recovery)
@@ -352,7 +361,7 @@ func TestRetireKey_RefusesTheKeyInUse(t *testing.T) {
 // Clearing a wrapped key cannot be undone, so everything that is supposed to
 // work afterwards has to be shown to work first.
 func TestRetireKey_ProvesWhatRemains(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	oldKey, newKey, recovery := testSecretKey(t), testSecretKey(t), testSecretKey(t)
 	initVault(t, s, oldKey, recovery)
@@ -394,7 +403,7 @@ func TestRetireKey_ProvesWhatRemains(t *testing.T) {
 }
 
 func TestRetireKey_KeepsTheRowAndClearsTheKey(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	oldKey, newKey := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, oldKey, nil)
@@ -411,7 +420,7 @@ func TestRetireKey_KeepsTheRowAndClearsTheKey(t *testing.T) {
 }
 
 func TestReplaceRecoveryPhrase_RetiresEarlierOnes(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	ctx := context.Background()
 	key, first, second := testSecretKey(t), testSecretKey(t), testSecretKey(t)
 	initVault(t, s, key, first)
@@ -428,7 +437,7 @@ func TestReplaceRecoveryPhrase_RetiresEarlierOnes(t *testing.T) {
 // Someone who can write to the database but holds no key must not be able to
 // make one row's key stand in for another's, or relabel a phrase as a custody key.
 func TestVaultKeysAreBoundToTheirRows(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	key, recovery := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, key, recovery)
@@ -456,7 +465,7 @@ func TestVaultKeysAreBoundToTheirRows(t *testing.T) {
 // A replacement would open nothing the old one sealed, so making one quietly
 // would turn a lost key into a normal-looking start.
 func TestUnlockDataKey_MissingDataKeyIsAnError(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	key := testSecretKey(t)
 	initVault(t, s, key, nil)
@@ -471,7 +480,7 @@ func TestUnlockDataKey_MissingDataKeyIsAnError(t *testing.T) {
 }
 
 func TestVaultChange_GivesUpWaitingForALock(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	key := testSecretKey(t)
 	initVault(t, s, key, nil)
@@ -496,7 +505,7 @@ func TestVaultChange_GivesUpWaitingForALock(t *testing.T) {
 // Every use and change of the vault's keys that succeeds leaves an audit row
 // naming the key that authorised it.
 func TestVaultEventsAreAudited(t *testing.T) {
-	s, pool := testStore(t)
+	s, pool := emptyVault(t)
 	ctx := context.Background()
 	oldKey, newKey, phrase, newPhrase := testSecretKey(t), testSecretKey(t), testSecretKey(t), testSecretKey(t)
 	initVault(t, s, oldKey, phrase)
@@ -529,7 +538,7 @@ func TestVaultEventsAreAudited(t *testing.T) {
 // Two initialisations at once must not each create a root key: the one whose key
 // is not kept has to be told so.
 func TestInitVault_ConcurrentCallsLeaveOneVault(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	const racers = 6
 	keys := make([]*custody.Key, racers)
 	errs := make([]error, racers)
@@ -562,7 +571,7 @@ func TestInitVault_ConcurrentCallsLeaveOneVault(t *testing.T) {
 // Two operators replacing the only key at once must not be able to retire each
 // other's: whichever comes second no longer holds an enrolled key.
 func TestRetireKey_ConcurrentRetirementsLeaveOneKey(t *testing.T) {
-	s, _ := testStore(t)
+	s, _ := emptyVault(t)
 	ctx := context.Background()
 	a, b := testSecretKey(t), testSecretKey(t)
 	initVault(t, s, a, nil)
@@ -616,7 +625,7 @@ func TestUnsealedStoreRefusesSecretWork(t *testing.T) {
 	t.Run("enroll", func(t *testing.T) {
 		_, err := unsealed.CreateReviewerToken(ctx, "device", "token-a", "JBSWY3DPEHPK3PXP")
 		require.Error(t, err, "CreateReviewerToken with a secret succeeded on an unsealed Store")
-		require.ErrorContains(t, err, "in the clear")
+		require.ErrorContains(t, err, `without the "secrets" data key`)
 	})
 
 	// A token with no secret is unaffected: nothing needs sealing, so requiring

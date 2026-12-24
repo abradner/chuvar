@@ -98,11 +98,21 @@ func (s *Store) RequestGrant(ctx context.Context, subject string, scopes []strin
 	if err != nil {
 		return GrantRequest{}, err
 	}
-	justificationEnc, err := s.seal(sealedJustification, id, []byte(justification))
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return GrantRequest{}, fmt.Errorf("store: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	qtx := s.q.WithTx(tx)
+	sl, err := s.sealer(ctx, qtx, DataKeyPurposeVault)
 	if err != nil {
 		return GrantRequest{}, err
 	}
-	row, err := s.q.InsertGrantRequest(ctx, sqlcgen.InsertGrantRequestParams{
+	justificationEnc, err := sl.seal(sealedJustification, id, []byte(justification))
+	if err != nil {
+		return GrantRequest{}, err
+	}
+	row, err := qtx.InsertGrantRequest(ctx, sqlcgen.InsertGrantRequestParams{
 		ID:                  id,
 		Subject:             subject,
 		RequestedScopes:     scopes,
@@ -114,6 +124,9 @@ func (s *Store) RequestGrant(ctx context.Context, subject string, scopes []strin
 	})
 	if err != nil {
 		return GrantRequest{}, fmt.Errorf("store: insert grant request: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return GrantRequest{}, fmt.Errorf("store: commit tx: %w", err)
 	}
 	// Built from inputs plus the three generated columns, for the same reason as
 	// ProposeDiff: a wide RETURNING would require the agent role to hold SELECT

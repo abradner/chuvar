@@ -34,7 +34,7 @@ func (q *Queries) AnySealedSecret(ctx context.Context) (bool, error) {
 }
 
 const getDataKey = `-- name: GetDataKey :one
-SELECT purpose, wrapped_key, created_at, rotated_at FROM data_keys WHERE purpose = $1
+SELECT purpose, wrapped_key, created_at, rotated_at, id FROM data_keys WHERE purpose = $1
 `
 
 func (q *Queries) GetDataKey(ctx context.Context, purpose string) (DataKey, error) {
@@ -45,8 +45,27 @@ func (q *Queries) GetDataKey(ctx context.Context, purpose string) (DataKey, erro
 		&i.WrappedKey,
 		&i.CreatedAt,
 		&i.RotatedAt,
+		&i.ID,
 	)
 	return i, err
+}
+
+const holdDataKey = `-- name: HoldDataKey :one
+SELECT id FROM data_keys WHERE purpose = $1 AND id = $2 FOR SHARE
+`
+
+type HoldDataKeyParams struct {
+	Purpose string
+	ID      string
+}
+
+// Whether id is still the data key for purpose. It stays so until the caller's
+// transaction ends: FOR SHARE makes ReplaceDataKey wait, and the reverse.
+func (q *Queries) HoldDataKey(ctx context.Context, arg HoldDataKeyParams) (string, error) {
+	row := q.db.QueryRow(ctx, holdDataKey, arg.Purpose, arg.ID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
 }
 
 const insertDataKey = `-- name: InsertDataKey :exec
@@ -67,7 +86,7 @@ func (q *Queries) InsertDataKey(ctx context.Context, arg InsertDataKeyParams) er
 }
 
 const listDataKeys = `-- name: ListDataKeys :many
-SELECT purpose, wrapped_key, created_at, rotated_at FROM data_keys ORDER BY purpose
+SELECT purpose, wrapped_key, created_at, rotated_at, id FROM data_keys ORDER BY purpose
 `
 
 func (q *Queries) ListDataKeys(ctx context.Context) ([]DataKey, error) {
@@ -84,6 +103,7 @@ func (q *Queries) ListDataKeys(ctx context.Context) ([]DataKey, error) {
 			&i.WrappedKey,
 			&i.CreatedAt,
 			&i.RotatedAt,
+			&i.ID,
 		); err != nil {
 			return nil, err
 		}
@@ -93,6 +113,63 @@ func (q *Queries) ListDataKeys(ctx context.Context) ([]DataKey, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockDataKeys = `-- name: LockDataKeys :many
+SELECT purpose, wrapped_key, created_at, rotated_at, id FROM data_keys ORDER BY purpose FOR UPDATE
+`
+
+// For Store.ReplaceKeys: waits for every write that is sealing something, and
+// holds up the ones that come after.
+func (q *Queries) LockDataKeys(ctx context.Context) ([]DataKey, error) {
+	rows, err := q.db.Query(ctx, lockDataKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DataKey
+	for rows.Next() {
+		var i DataKey
+		if err := rows.Scan(
+			&i.Purpose,
+			&i.WrappedKey,
+			&i.CreatedAt,
+			&i.RotatedAt,
+			&i.ID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const replaceDataKey = `-- name: ReplaceDataKey :one
+UPDATE data_keys SET id = uuidv7(), wrapped_key = $2, rotated_at = now() WHERE purpose = $1
+RETURNING purpose, wrapped_key, created_at, rotated_at, id
+`
+
+type ReplaceDataKeyParams struct {
+	Purpose    string
+	WrappedKey []byte
+}
+
+// Puts a new data key in place of the old one. Whatever the old one sealed has to
+// be sealed again in the same transaction.
+func (q *Queries) ReplaceDataKey(ctx context.Context, arg ReplaceDataKeyParams) (DataKey, error) {
+	row := q.db.QueryRow(ctx, replaceDataKey, arg.Purpose, arg.WrappedKey)
+	var i DataKey
+	err := row.Scan(
+		&i.Purpose,
+		&i.WrappedKey,
+		&i.CreatedAt,
+		&i.RotatedAt,
+		&i.ID,
+	)
+	return i, err
 }
 
 const rewrapDataKey = `-- name: RewrapDataKey :execrows

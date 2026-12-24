@@ -1,28 +1,38 @@
 package store
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
+	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
 // Keys are the data keys a Store seals columns with.
 type Keys struct {
 	// Secrets seals reviewer TOTP secrets.
-	Secrets *custody.Key
+	Secrets DataKey
 	// Vault seals what chuvar was told: facts, proposals, justifications.
-	Vault *custody.Key
+	Vault DataKey
+}
+
+// DataKey is a data key and the id of its row in data_keys. The id is how a write
+// finds out that the key has been replaced since the Store got it.
+type DataKey struct {
+	ID string
+	*custody.Key
 }
 
 // Destroy wipes both keys.
 func (k Keys) Destroy() {
-	for _, key := range []*custody.Key{k.Secrets, k.Vault} {
-		if key != nil {
+	for _, key := range []DataKey{k.Secrets, k.Vault} {
+		if key.Key != nil {
 			key.Destroy()
 		}
 	}
@@ -76,15 +86,43 @@ func newRowID() (string, error) {
 	return id.String(), nil
 }
 
-// seal encrypts plain for one column of one row. Without a key it refuses:
-// leaving the sealed column empty would look like a row nobody has sealed yet.
-func (s *Store) seal(c sealedColumn, rowID string, plain []byte) ([]byte, error) {
-	if s.keys.Vault == nil {
-		return nil, fmt.Errorf("store: cannot write %s.%s without the vault key (build the Store with NewSealed)", c.table, c.column)
+// ErrDataKeyReplaced means this process unlocked the vault before
+// Store.ReplaceKeys ran. What it would seal now, nobody could open.
+var ErrDataKeyReplaced = errors.New("store: the vault's keys have been replaced since this process started; " +
+	"restart it with the new custody key")
+
+// sealer encrypts what one transaction writes. Store.sealer is the only way to
+// get one, so nothing is sealed under a key that has been replaced.
+type sealer struct{ key *custody.Key }
+
+// sealer returns the sealer for the transaction q belongs to, and holds off a
+// replacement of the key until that transaction ends. Call it before the
+// transaction locks anything else, or it and Store.ReplaceKeys can deadlock.
+//
+// Without a key it refuses: leaving a sealed column empty would look like a row
+// nobody has sealed yet, and writing a secret readable is what sealing prevents.
+func (s *Store) sealer(ctx context.Context, q *sqlcgen.Queries, purpose string) (sealer, error) {
+	key := s.keys.Vault
+	if purpose == DataKeyPurposeSecrets {
+		key = s.keys.Secrets
 	}
+	if key.Key == nil {
+		return sealer{}, fmt.Errorf("store: cannot write a sealed value without the %q data key (build the Store with NewSealed)", purpose)
+	}
+	switch _, err := q.HoldDataKey(ctx, sqlcgen.HoldDataKeyParams{Purpose: purpose, ID: key.ID}); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return sealer{}, ErrDataKeyReplaced
+	case err != nil:
+		return sealer{}, fmt.Errorf("store: check the %q data key: %w", purpose, err)
+	}
+	return sealer{key: key.Key}, nil
+}
+
+// seal encrypts plain for one column of one row.
+func (sl sealer) seal(c sealedColumn, rowID string, plain []byte) ([]byte, error) {
 	padded := pad(plain)
 	defer clear(padded)
-	sealed, err := s.keys.Vault.SealAAD(padded, c.binding(rowID))
+	sealed, err := sl.key.SealAAD(padded, c.binding(rowID))
 	if err != nil {
 		return nil, fmt.Errorf("store: seal %s.%s: %w", c.table, c.column, err)
 	}
@@ -93,7 +131,7 @@ func (s *Store) seal(c sealedColumn, rowID string, plain []byte) ([]byte, error)
 
 // open reverses seal.
 func (s *Store) open(c sealedColumn, rowID string, sealed []byte) ([]byte, error) {
-	if s.keys.Vault == nil {
+	if s.keys.Vault.Key == nil {
 		return nil, fmt.Errorf("store: cannot read %s.%s without the vault key (build the Store with NewSealed)", c.table, c.column)
 	}
 	padded, err := s.keys.Vault.OpenAAD(sealed, c.binding(rowID))
@@ -107,17 +145,17 @@ func (s *Store) open(c sealedColumn, rowID string, sealed []byte) ([]byte, error
 // embedding are nil if the fact has none.
 type sealedFact struct{ content, summary, embedding []byte }
 
-func (s *Store) sealFact(id, content, summary string, embedding []float32) (out sealedFact, err error) {
-	if out.content, err = s.seal(sealedFactContent, id, []byte(content)); err != nil {
+func (sl sealer) sealFact(id, content, summary string, embedding []float32) (out sealedFact, err error) {
+	if out.content, err = sl.seal(sealedFactContent, id, []byte(content)); err != nil {
 		return sealedFact{}, err
 	}
 	if summary != "" {
-		if out.summary, err = s.seal(sealedFactSummary, id, []byte(summary)); err != nil {
+		if out.summary, err = sl.seal(sealedFactSummary, id, []byte(summary)); err != nil {
 			return sealedFact{}, err
 		}
 	}
 	if len(embedding) > 0 {
-		if out.embedding, err = s.seal(sealedFactEmbedding, id, encodeEmbedding(embedding)); err != nil {
+		if out.embedding, err = sl.seal(sealedFactEmbedding, id, encodeEmbedding(embedding)); err != nil {
 			return sealedFact{}, err
 		}
 	}

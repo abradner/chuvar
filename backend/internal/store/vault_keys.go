@@ -65,6 +65,9 @@ var (
 	// ErrRecoveryNotProven means a custody key was to be retired without showing
 	// that the recovery phrase works.
 	ErrRecoveryNotProven = errors.New("store: retiring a custody key needs the recovery phrase, to prove it works")
+	// ErrPhraseNeedsNew means the keys were to be replaced without a new recovery phrase,
+	// although the vault has one that works.
+	ErrPhraseNeedsNew = errors.New("store: this vault has a recovery phrase, and it would stop working with nothing in its place")
 	// ErrNotCustodyKey means RetireKey was given something else's id.
 	ErrNotCustodyKey = errors.New("store: that is not a custody key")
 	// ErrDataKeyMissing means the vault opened but holds no data key for the
@@ -72,6 +75,9 @@ var (
 	ErrDataKeyMissing = errors.New("store: a data key is missing from this vault")
 	// ErrVaultBusy means another session held the vault's keys for too long.
 	ErrVaultBusy = errors.New("store: another session is holding the vault's keys")
+	// ErrCommitUnconfirmed means a change to the vault's keys was ready and the
+	// database did not say whether it was saved. Any other error means it was not.
+	ErrCommitUnconfirmed = errors.New("store: the database did not confirm the change")
 	// ErrNoSuchFactor means no live wrapping has the given id.
 	ErrNoSuchFactor = errors.New("store: no active key has that id")
 )
@@ -114,8 +120,11 @@ var vaultLockTimeout = 10 * time.Second
 // vaultTx runs fn in a transaction holding the one lock every change to the
 // vault's keys takes. Without it two initialisations could each create a root
 // key, or two factors could each retire the other.
+//
+// READ COMMITTED is asked for because it may not be the default: ReplaceKeys waits
+// for writes in progress, and an older snapshot would not show it what they wrote.
 func (s *Store) vaultTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return fmt.Errorf("store: begin tx: %w", err)
 	}
@@ -124,19 +133,24 @@ func (s *Store) vaultTx(ctx context.Context, fn func(q *sqlcgen.Queries) error) 
 		return fmt.Errorf("store: set lock timeout: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `LOCK TABLE kek_wrappings IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.LockNotAvailable {
-			return fmt.Errorf("%w: %w", ErrVaultBusy, err)
-		}
-		return fmt.Errorf("store: lock vault keys: %w", err)
+		return busyOr(err, "lock vault keys")
 	}
 	if err := fn(s.q.WithTx(tx)); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit tx: %w", err)
+		return fmt.Errorf("%w: %w", ErrCommitUnconfirmed, err)
 	}
 	return nil
+}
+
+// busyOr returns ErrVaultBusy if err means a lock did not come free in time.
+func busyOr(err error, doing string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.LockNotAvailable {
+		return fmt.Errorf("%w: %w", ErrVaultBusy, err)
+	}
+	return fmt.Errorf("store: %s: %w", doing, err)
 }
 
 // logVaultEvent records who changed or used the vault's keys. The actor is the
@@ -452,38 +466,38 @@ func (s *Store) AddMissingDataKeys(ctx context.Context, opener *custody.Key) ([]
 }
 
 // UnlockDataKey opens the vault with factor and returns the data key for purpose.
-func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose string) (*custody.Key, error) {
+func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose string) (DataKey, error) {
 	// One snapshot, so the root key and the data key belong together. No lock:
 	// this only reads the keys, and a restart should not wait for an operator.
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
-		return nil, fmt.Errorf("store: begin tx: %w", err)
+		return DataKey{}, fmt.Errorf("store: begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	q := s.q.WithTx(tx)
 
 	rootRaw, wrapping, err := openRoot(ctx, q, factor)
 	if err != nil {
-		return nil, err
+		return DataKey{}, err
 	}
 	root, err := custody.NewKey(rootRaw)
 	if err != nil {
-		return nil, err
+		return DataKey{}, err
 	}
 	defer root.Destroy()
 
 	row, err := q.GetDataKey(ctx, purpose)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("%w: %q. If an older version initialised this vault, run `vault upgrade`, which "+
+		return DataKey{}, fmt.Errorf("%w: %q. If an older version initialised this vault, run `vault upgrade`, which "+
 			"adds it only if nothing was sealed with it; otherwise restore data_keys from a backup", ErrDataKeyMissing, purpose)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("store: get data key %q: %w", purpose, err)
+		return DataKey{}, fmt.Errorf("store: get data key %q: %w", purpose, err)
 	}
 	dataKey, err := root.UnwrapAAD(row.WrappedKey, dataKeyBinding(purpose))
 	if err != nil {
 		// The root key is right, or openRoot would have failed.
-		return nil, fmt.Errorf("store: the vault opened but its %q data key did not, so that row is damaged "+
+		return DataKey{}, fmt.Errorf("store: the vault opened but its %q data key did not, so that row is damaged "+
 			"or was changed by something other than chuvar: %w", purpose, err)
 	}
 	err = logVaultEvent(ctx, q, "vault_unlocked", wrapping.ID, map[string]string{"purpose": purpose, "kind": wrapping.Kind})
@@ -492,9 +506,9 @@ func (s *Store) UnlockDataKey(ctx context.Context, factor *custody.Key, purpose 
 	}
 	if err != nil {
 		dataKey.Destroy()
-		return nil, fmt.Errorf("store: record vault unlock: %w", err)
+		return DataKey{}, fmt.Errorf("store: record vault unlock: %w", err)
 	}
-	return dataKey, nil
+	return DataKey{ID: row.ID, Key: dataKey}, nil
 }
 
 // createMissingDataKeys creates a data key for every purpose not in present,

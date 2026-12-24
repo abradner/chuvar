@@ -334,6 +334,9 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 		t.Fatalf("db.Open() error = %v", err)
 	}
 	defer pool.Close()
+	if _, err := pool.Exec(ctx, `TRUNCATE data_keys`); err != nil { // as before the first vault init
+		t.Fatalf("clearing data_keys: %v", err)
+	}
 
 	dir := t.TempDir()
 	useKeyFile := func(name string) *custody.Key {
@@ -385,6 +388,9 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 		t.Fatalf("db.Open() error = %v", err)
 	}
 	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `TRUNCATE data_keys`); err != nil { // as before the first vault init
+		t.Fatalf("clearing data_keys: %v", err)
+	}
 	clearCustodyEnv(t)
 	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
 	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")

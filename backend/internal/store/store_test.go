@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/require"
@@ -21,7 +22,26 @@ import (
 // thing that looks right and silently isn't; a mock wouldn't catch that). They run
 // against docker-compose's local instance and are skipped if DATABASE_URL isn't
 // set, per AGENTS.md's testing note preferring integration-level coverage.
+//
+// The Store holds working data keys. The database only knows their ids: tests that
+// open or change the vault itself start from emptyVault.
 func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
+	t.Helper()
+	s, pool := emptyVault(t)
+	registerKeys(t, pool, s.keys)
+	return s, pool
+}
+
+// registerKeys makes keys the database's current ones.
+func registerKeys(t *testing.T, pool *pgxpool.Pool, keys Keys) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `INSERT INTO data_keys (purpose, id, wrapped_key) VALUES ($1, $2, '\x00'), ($3, $4, '\x00')
+		ON CONFLICT (purpose) DO UPDATE SET id = excluded.id`, DataKeyPurposeSecrets, keys.Secrets.ID, DataKeyPurposeVault, keys.Vault.ID)
+	require.NoError(t, err)
+}
+
+// emptyVault is testStore for a database in which `vault init` has not run yet.
+func emptyVault(t *testing.T) (*Store, *pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
@@ -90,7 +110,11 @@ func serviceRolePool(t *testing.T) *pgxpool.Pool {
 
 // testKeys mints data keys scoped to a single test.
 func testKeys(t *testing.T) Keys {
-	return Keys{Secrets: testSecretKey(t), Vault: testSecretKey(t)}
+	return Keys{Secrets: testDataKey(t), Vault: testDataKey(t)}
+}
+
+func testDataKey(t *testing.T) DataKey {
+	return DataKey{ID: uuid.NewString(), Key: testSecretKey(t)}
 }
 
 // testSecretKey mints a data-encryption key scoped to a single test.

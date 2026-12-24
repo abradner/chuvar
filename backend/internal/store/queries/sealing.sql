@@ -42,3 +42,31 @@ UPDATE grant_requests SET justification_enc = @justification_enc WHERE id = @id 
 SELECT id, justification, justification_enc FROM grant_requests
 WHERE sqlc.narg(after)::uuid IS NULL OR id > sqlc.narg(after)::uuid
 ORDER BY id LIMIT sqlc.arg(lim)::int;
+
+-- The rest is for Store.ReplaceKeys, which seals every value again under a new
+-- key. It reads all rows that hold a sealed value, whatever else is missing.
+
+-- name: ListSealedFacts :many
+SELECT id, content_enc, summary_enc, embedding_enc FROM facts
+WHERE (content_enc IS NOT NULL OR summary_enc IS NOT NULL OR embedding_enc IS NOT NULL)
+  AND (sqlc.narg(after)::uuid IS NULL OR id > sqlc.narg(after)::uuid)
+ORDER BY id LIMIT sqlc.arg(lim)::int;
+
+-- name: ResealFact :exec
+UPDATE facts SET content_enc = @content_enc, summary_enc = @summary_enc, embedding_enc = @embedding_enc WHERE id = @id;
+
+-- name: ListSealedDiffs :many
+SELECT id, content_enc FROM staged_diffs
+WHERE content_enc IS NOT NULL AND (sqlc.narg(after)::uuid IS NULL OR id > sqlc.narg(after)::uuid)
+ORDER BY id LIMIT sqlc.arg(lim)::int;
+
+-- name: ResealDiff :exec
+UPDATE staged_diffs SET content_enc = @content_enc WHERE id = @id;
+
+-- name: ListSealedGrantRequests :many
+SELECT id, justification_enc FROM grant_requests
+WHERE justification_enc IS NOT NULL AND (sqlc.narg(after)::uuid IS NULL OR id > sqlc.narg(after)::uuid)
+ORDER BY id LIMIT sqlc.arg(lim)::int;
+
+-- name: ResealGrantRequest :exec
+UPDATE grant_requests SET justification_enc = @justification_enc WHERE id = @id;

@@ -86,6 +86,9 @@ type Querier interface {
 	// same named param twice cleanly in this position (same issue worked around in
 	// facts.sql's SearchFacts).
 	HasActiveDuplicateContent(ctx context.Context, arg HasActiveDuplicateContentParams) (bool, error)
+	// Whether id is still the data key for purpose. It stays so until the caller's
+	// transaction ends: FOR SHARE makes ReplaceDataKey wait, and the reverse.
+	HoldDataKey(ctx context.Context, arg HoldDataKeyParams) (string, error)
 	// Atomically increments subject's counter for the given fixed window and
 	// returns the post-increment count. ON CONFLICT DO UPDATE, not a separate
 	// SELECT-then-INSERT/UPDATE: Postgres serializes concurrent upserts against
@@ -125,6 +128,8 @@ type Querier interface {
 	// The caller supplies the id, because content_enc is sealed for this row.
 	InsertStagedDiff(ctx context.Context, arg InsertStagedDiffParams) (InsertStagedDiffRow, error)
 	InsertWebAuthnCredential(ctx context.Context, arg InsertWebAuthnCredentialParams) (WebauthnCredential, error)
+	// For Store.KeysReplacedWith.
+	KeysReplacedWith(ctx context.Context, custodyKey string) (bool, error)
 	ListAgentTokens(ctx context.Context) ([]ListAgentTokensRow, error)
 	ListDataKeys(ctx context.Context) ([]DataKey, error)
 	ListDiffsToCheck(ctx context.Context, arg ListDiffsToCheckParams) ([]ListDiffsToCheckRow, error)
@@ -173,6 +178,11 @@ type Querier interface {
 	ListKEKWrappings(ctx context.Context) ([]KekWrapping, error)
 	ListReviewerTOTPSecrets(ctx context.Context) ([]ListReviewerTOTPSecretsRow, error)
 	ListReviewerTokens(ctx context.Context) ([]ListReviewerTokensRow, error)
+	ListSealedDiffs(ctx context.Context, arg ListSealedDiffsParams) ([]ListSealedDiffsRow, error)
+	// The rest is for Store.ReplaceKeys, which seals every value again under a new
+	// key. It reads all rows that hold a sealed value, whatever else is missing.
+	ListSealedFacts(ctx context.Context, arg ListSealedFactsParams) ([]ListSealedFactsRow, error)
+	ListSealedGrantRequests(ctx context.Context, arg ListSealedGrantRequestsParams) ([]ListSealedGrantRequestsRow, error)
 	// Explicit-bound (not paginated) listing for the /api/events SSE poll loop
 	// (internal/api/events.go's streamEvents): that loop re-runs a status query
 	// every eventPollInterval per connected client and needs a snapshot of
@@ -214,6 +224,9 @@ type Querier interface {
 	ListWebAuthnCredentialsForReviewer(ctx context.Context, reviewerTokenID string) ([]WebauthnCredential, error)
 	LoadGrantRequestForUpdate(ctx context.Context, id string) (LoadGrantRequestForUpdateRow, error)
 	LoadStagedDiffForUpdate(ctx context.Context, id string) (LoadStagedDiffForUpdateRow, error)
+	// For Store.ReplaceKeys: waits for every write that is sealing something, and
+	// holds up the ones that come after.
+	LockDataKeys(ctx context.Context) ([]DataKey, error)
 	LockTargetFact(ctx context.Context, id string) (*time.Time, error)
 	LookupActiveAgentToken(ctx context.Context, tokenHash []byte) (LookupActiveAgentTokenRow, error)
 	LookupActiveReviewerToken(ctx context.Context, tokenHash []byte) (LookupActiveReviewerTokenRow, error)
@@ -235,8 +248,14 @@ type Querier interface {
 	// today (both API and MCP hardcode kind='memory'), so this filter is a latch
 	// closed before the door exists, not a live fix.
 	RenewGrant(ctx context.Context, arg RenewGrantParams) (Grant, error)
-	// Only for sealing the same secret again (Store.InitVault).
+	// Puts a new data key in place of the old one. Whatever the old one sealed has to
+	// be sealed again in the same transaction.
+	ReplaceDataKey(ctx context.Context, arg ReplaceDataKeyParams) (DataKey, error)
+	// Only for sealing the same secret again (Store.InitVault, Store.ReplaceKeys).
 	ReplaceReviewerTOTPSecret(ctx context.Context, arg ReplaceReviewerTOTPSecretParams) (int64, error)
+	ResealDiff(ctx context.Context, arg ResealDiffParams) error
+	ResealFact(ctx context.Context, arg ResealFactParams) error
+	ResealGrantRequest(ctx context.Context, arg ResealGrantRequestParams) error
 	// Clears the wrapped key and keeps the row.
 	RetireKEKWrapping(ctx context.Context, id string) (int64, error)
 	ReviewerHasActiveWebAuthnCredential(ctx context.Context, reviewerTokenID string) (bool, error)

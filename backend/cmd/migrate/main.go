@@ -13,11 +13,15 @@
 //
 // It then rewrites the tables that hold the vault's locked keys, so that no old
 // copy stays in their files. That takes the owner's rights, which nothing else has,
-// so `vault retire` asks the operator to run this again.
+// so `vault retire` asks the operator to run this again. After `vault replace-keys`,
+// -rewrite-sealed does the same for everything that was encrypted, with chuvar stopped.
 package main
 
 import (
 	"context"
+	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -26,13 +30,15 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	rewriteSealed := flag.Bool("rewrite-sealed", false, "also remove old encrypted values from Postgres's files; stop chuvar first")
+	flag.Parse()
+	if err := run(*rewriteSealed); err != nil {
 		slog.Error("migrate: fatal", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(rewriteSealed bool) error {
 	// config.Load rather than reading DATABASE_URL directly, so this binary
 	// fails the same way as every other one when it is unset.
 	cfg, err := config.Load()
@@ -46,6 +52,17 @@ func run() error {
 
 	slog.Info("migrate: schema is current")
 
+	if rewriteSealed {
+		err := db.RewriteSealedTables(context.Background(), cfg.DatabaseURL)
+		if errors.Is(err, db.ErrOthersConnected) {
+			return fmt.Errorf("nothing was rewritten; stop chuvar and close every psql, then run this again: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("old encrypted values may still be in Postgres's files: %w", err)
+		}
+		slog.Info("migrate: no old encrypted value or key is left in the tables' files")
+		return nil
+	}
 	// Not an error: the schema is what a deploy waits for.
 	if err := db.RewriteKeyTables(context.Background(), cfg.DatabaseURL); err != nil {
 		slog.Warn("migrate: copies of retired keys may still be in Postgres's files; see the error, then run this again", "error", err)
