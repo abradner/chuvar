@@ -27,6 +27,88 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-24 — Correction: when `vault replace-keys` asks for `-again`
+
+**"After a theft, every key is replaced at once" (2026-12-22) says that once every key was replaced, the command runs
+again only with `-again`. That holds only while the custody key that the replacement made is the one in use.** After
+`vault add-key` and a switch to that key it does not ask. It only warns if the new key was there already, because that
+key must never have opened the vault. The rest of that entry stands.
+
+**Status:** standing. Whether it should ask in that case too is issue #180.
+
+---
+
+## 2026-12-23 — Nothing of chuvar's uses a database in which other roles can put things in `public`
+
+**Before a program of chuvar's runs anything on the database, it checks that nobody but the owner can make things in the
+schema `public`, waits for what others had begun, and checks that nothing there belongs to anyone else. Otherwise it
+stops, changes nothing, and lists what it found.**
+
+**Context.** chuvar's tables are in `public`, so its queries, its migrations and the library that runs those have that
+schema on their search path. Postgres picks the function or operator that fits its arguments best, from every schema on
+the path, and a trigger or a view runs its owner's code. Whatever another role leaves there can therefore run with the rights of
+whoever is connected, and for `cmd/migrate` that is the owner. Postgres 15 took the right to create things in `public` away
+from every role, but only in new databases.
+
+**What was decided.**
+- *One check, in `db.Open`.* `apiserver`, `vault`, `brokerd` and `cmd/migrate` all connect there, so a new command has it too.
+- *"The owner" is whoever may become the owner of the database, or a superuser, with `SET ROLE`.* They can do all this anyway, so they
+  gain nothing by leaving something there. Being a member is not enough, because a membership can be given without any rights.
+  - Whoever has the owner's rights without being able to become it (`INHERIT` but not `SET`) can add things, and is refused.
+  - Whoever may only hand out the membership (`ADMIN`) is like any other role. They can take the rest themselves, and
+    then count as the owner. Postgres does not let them if the owner is a superuser, so `ADMIN` alone proves nothing.
+  - Members of predefined roles such as `pg_execute_server_program` are not the owner either, though some could get as far by a detour.
+  - `chuvar_app`, `chuvar_agent` and `chuvar_broker` never count as the owner, whatever they were given.
+  - There is one definition, `trusted` in `internal/db/planted.go`, and every check of chuvar's that asks this uses it.
+- *Postgres's own schema, `pg_catalog`, is not looked at.* Only a superuser can let a role make things there, and that is as good as making it a
+  superuser: every query uses that schema, the check's too.
+- *It refuses anything before Postgres 18.* The migrations need 18, and before 16 Postgres cannot answer who may become whom.
+- *First who can add something, then who has begun to, then what is there.* In another order, something could arrive in between.
+  "Begun" is every transaction that others have open, also one that has only read: a statement can hang on a lock after Postgres
+  has looked at its rights, and add something much later.
+- *It follows what chuvar's things use.* A default, a constraint, a policy, an index or a function in `public` may use something from another
+  schema. `pg_depend` knows, except for what a function names only in the text of its body. All of that has to belong to the owner too, as does what the event triggers use.
+- *The only trigger let through is chuvar's own, word for word.* Postgres does not record who made a trigger. A migration that adds one changes
+  the check too.
+- *No foreign key or child table outside `public` may hang on chuvar's tables.* What happens to chuvar's row goes on to the other table and
+  what is attached there. So `REFERENCES` counts like `TRIGGER`, also on one column, and also as a default for new tables.
+- *Its claim has a limit.* The check covers what a role could leave behind with rights that can be granted on chuvar's things, on the schema
+  `public` or on the database. If a role other than the owner ever owned anything of chuvar's, no check can tell what it left there: restore.
+  It also compares the text of chuvar's one function and looks whether its trigger is there and on, but that does not prove that a former
+  owner left nothing.
+- *It waits only for roles that would gain by it.* Whoever can become the role that a program connects as gets no more rights from running
+  something as that role. So the owner waits for everyone, but `apiserver` and `vault` don't wait for each other.
+- *`cmd/migrate` looks once more at the end.* That prevents nothing, but nobody then goes on without knowing.
+- *The connection has only `public` on its path.* By default a schema named after the role comes first. Older versions followed that, so chuvar's
+  tables can be in such a schema. If they are, and `public` has none, every program refuses and names the schema: otherwise `cmd/migrate`
+  would start a second, empty store. It refuses only for tables of whoever counts as the owner, because anyone who can make a schema could otherwise keep
+  chuvar from starting. For others, and if `public` has tables of chuvar's too, it only warns: they can be a copy. Nothing moves the tables.
+- *The version is only ever read from `public.schema_migrations`.* An address that names another table for the migrations' library
+  (`x-migrations-table`) is refused, because the check would not have looked at that one.
+
+**Rejected alternatives.**
+- *A safe search path in every query.* Each new query would have to remember it, the migrations' library cannot have it,
+  and a table or trigger does not depend on the path at all.
+- *Taking the right away automatically.* It could break something of the operator's, and hide that someone used it.
+- *A list of what must not be attached to chuvar's tables.* It would be as good as our memory of what Postgres can attach.
+- *Checking only in `cmd/migrate`.* The quick start connects `apiserver` as the owner, and so can `vault`.
+
+**Accepted costs.**
+- A database that comes from Postgres 14 or older needs one `REVOKE` first.
+- An operator's own tables in `public` must move if they belong to another role than the owner.
+- An operator can't have a trigger of their own on a table in `public`, or a foreign key from another schema to chuvar's tables.
+- The address has to lead to one database. The migrations' library connects by itself after the check, so an address that
+  spreads connections over several servers could take it to one that was not checked.
+- `cmd/migrate` gives up while another role has a transaction open for more than ten seconds, a long job of chuvar's own too.
+  Whoever has a service's password can do that on purpose. That password already lets them do worse, and the guide shuts them out.
+- A session that became the owner while it was allowed to stays that when the right is taken away. The check cannot see it, so the
+  guide ends every session before it takes a right away.
+- It looks once, when a program connects. After that only the owner could let someone in again.
+
+**Status:** standing.
+
+---
+
 ## 2026-12-22 — After a theft, every key is replaced at once, in one transaction
 
 **`vault replace-keys` replaces the custody key, the recovery phrase, the root key

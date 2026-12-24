@@ -34,7 +34,7 @@ func connectAs(t *testing.T, adminPool *pgxpool.Pool, role string) *pgxpool.Pool
 	require.NoError(t, err)
 	u.User = url.UserPassword(role, pw)
 
-	pool, err := Open(ctx, u.String())
+	pool, err := open(ctx, u.String())
 	require.NoError(t, err, "connecting as %s", role)
 	t.Cleanup(pool.Close)
 	return pool

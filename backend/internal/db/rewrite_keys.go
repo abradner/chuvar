@@ -68,6 +68,7 @@ func rewrite(ctx context.Context, databaseURL string, tables []string, alone boo
 	if err != nil {
 		return ErrAddress
 	}
+	setOptions(cfg)
 	var report vacuumReport
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { report.add(n) }
 	conn, err := pgx.ConnectConfig(ctx, cfg)
@@ -75,6 +76,9 @@ func rewrite(ctx context.Context, databaseURL string, tables []string, alone boo
 		return fmt.Errorf("db: connecting: %w", redactPassword(err, databaseURL))
 	}
 	defer conn.Close(ctx) //nolint:errcheck // nothing left to save
+	if err := checkPlanted(ctx, conn); err != nil {
+		return err
+	}
 
 	if _, err := conn.Exec(ctx, fmt.Sprintf(`SET lock_timeout = %d`, rewriteLockTimeout.Milliseconds())); err != nil {
 		return fmt.Errorf("db: set lock timeout: %w", err)

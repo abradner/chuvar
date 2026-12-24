@@ -18,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -45,15 +46,31 @@ func run(rewriteSealed bool) error {
 	if err != nil {
 		return err
 	}
-
-	if err := db.Migrate(cfg.DatabaseURL); err != nil {
-		return err
+	err = db.Migrate(cfg.DatabaseURL)
+	if errors.Is(err, db.ErrNothingDone) {
+		return err // looking again would report what was there all along as a break-in
 	}
+	if err == nil {
+		err = cleanUp(cfg.DatabaseURL, rewriteSealed)
+	}
+	again := db.LookAgain(context.Background(), cfg.DatabaseURL)
+	return both(err, again)
+}
 
+// both puts what may be a break-in first.
+func both(err, again error) error {
+	if err == nil || again == nil {
+		return cmp.Or(err, again)
+	}
+	return fmt.Errorf("%w; and before that: %w", again, err)
+}
+
+// cleanUp removes what old values leave in Postgres's files.
+func cleanUp(databaseURL string, rewriteSealed bool) error {
 	slog.Info("migrate: schema is current")
 
 	if rewriteSealed {
-		err := db.RewriteSealedTables(context.Background(), cfg.DatabaseURL)
+		err := db.RewriteSealedTables(context.Background(), databaseURL)
 		if errors.Is(err, db.ErrOthersConnected) {
 			return fmt.Errorf("nothing was rewritten; stop chuvar and close every psql, then run this again: %w", err)
 		}
@@ -64,7 +81,7 @@ func run(rewriteSealed bool) error {
 		return nil
 	}
 	// Not an error: the schema is what a deploy waits for.
-	if err := db.RewriteKeyTables(context.Background(), cfg.DatabaseURL); err != nil {
+	if err := db.RewriteKeyTables(context.Background(), databaseURL); err != nil {
 		slog.Warn("migrate: copies of retired keys may still be in Postgres's files; see the error, then run this again", "error", err)
 		return nil
 	}
