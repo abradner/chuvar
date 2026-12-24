@@ -26,8 +26,10 @@ services:
       # PG 18+ images use pg_ctlcluster-style layout: mount the parent dir, not
       # .../data, or the entrypoint refuses to start against a stale/foreign layout.
       - postgres_data:/var/lib/postgresql
+    # Asks about the server, not chuvar's own database: a check that names that one
+    # can count as a login, and foreign logins there are to stop chuvar (issue #84).
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U chuvar -d chuvar"]
+      test: ["CMD-SHELL", "pg_isready -U chuvar -d postgres"]
       interval: 2s
       timeout: 5s
       retries: 20

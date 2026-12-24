@@ -161,6 +161,14 @@ type StagedDiff struct {
 	ContentEnc            []byte
 }
 
+type TripwireEvent struct {
+	ID             string
+	HappenedAt     time.Time
+	Signal         string
+	Detail         string
+	AcknowledgedAt *time.Time
+}
+
 type WebauthnChallenge struct {
 	ID              string
 	ReviewerTokenID string

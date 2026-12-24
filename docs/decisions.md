@@ -38,6 +38,55 @@ key must never have opened the vault. The rest of that entry stands.
 
 ---
 
+## 2026-12-23 — A tripwire event is acknowledged with the database owner's rights
+
+**`apiserver` does not start while a tripwire event is unacknowledged, or while one could be
+missed. `cmd/migrate -acknowledge`, run by a person with the owner's address, is
+the way out of both.**
+
+**Context.** The tripwires entry below decided that a trip leaves a row, and that starting
+again takes an acknowledgement. It left open who can give one. `apiserver` and `vault`
+connect as `chuvar_app`, and that password being used by something else is one of the
+things that trips.
+
+**What was decided.**
+- *`chuvar_app` can add an event and read them, nothing more.* Postgres enforces that, and
+  it is the only control. So whoever stole the password cannot acknowledge the trip that
+  they caused. They can add false events and keep chuvar down, but that password already
+  lets them do worse.
+- *A record that cannot be used keeps chuvar down too.* `apiserver` checks that it can read
+  the events, that it can add one, and that the role `chuvar_app` could not acknowledge one.
+  Otherwise breaking the table would be the way round it. Rights
+  that it has through another role count too; chuvar never makes it a member of one.
+- *The way out does not depend on what is wrong.* `-acknowledge all` keeps the table under
+  another name and starts a new one, whatever its state, after showing what is still open.
+  A first version looked for the damage and repaired it, and refused if it found none.
+  A damaged index, a flood of events and a setting left on the role each got past that,
+  and left the operator with two commands that pointed at each other.
+- *Rolling the migration back keeps a table that has events.* Refusing, as the vault's keys
+  do, would mark the schema dirty, and then no `apiserver` starts.
+- *It asks at a terminal.* An agent that finds chuvar down may well follow the guide that
+  the error names. This stops one that means well. It is not a protection.
+
+**Rejected alternatives.**
+- *A `vault` command that needs the custody key.* An acknowledgement sealed with a data key
+  would hold against a stolen `chuvar_app` password as well. But `vault replace-keys` would
+  have to carry it over, a fault there would lock the operator out, and repairing the
+  table takes the owner's rights anyway.
+- *A setting or a start option.* An agent that starts `apiserver` could add it.
+
+**Accepted costs.**
+- Whoever has the owner's password can acknowledge an event, or delete it.
+- `cmd/migrate` does one more thing that is not migrating.
+- Setting the record aside takes unacknowledged events with it. The operator is shown the
+  first few and how many there are, or told that they cannot be read, and has to say yes.
+- Each start adds one row and takes it back, which leaves a little space to be reused.
+- An `apiserver` built before this does not look at the events, and starts.
+
+**Status:** standing. Nothing writes an event yet. Tracked in issue #84.
+
+---
+
 ## 2026-12-23 — Nothing of chuvar's uses a database in which other roles can put things in `public`
 
 **Before a program of chuvar's runs anything on the database, it checks that nobody but the owner can make things in the
