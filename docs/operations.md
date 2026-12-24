@@ -1124,14 +1124,14 @@ agent or script doesn't do it in passing. It protects nothing.
 ### When the record of events cannot be used, or holds far too many
 
 `apiserver` also stays down when an event could be missed: when it cannot read the record or
-add to it, or when its own role could acknowledge events. The message says
+add to it, when its own role could acknowledge events, or when the table is `UNLOGGED` or has a parent or a child table. The message says
 `the record of tripwire events cannot be used`, and why.
 
 If it, or `cmd/migrate`, lists things in the schema `public` that others have or can make, follow "When chuvar refuses because of the schema public" above
 first, and come back here before its step 7: until then `cmd/migrate -acknowledge` refuses too.
 
 **Did someone have the owner's password?** `apiserver`'s password is not enough to remove or replace the table, to put a trigger, a rule or row
-security on it, or to give `chuvar_app` more rights. If the message says that one of these happened, and it was not you, something
+security on it, to make it `UNLOGGED` or give it a parent or a child table, or to give `chuvar_app` more rights. If the message says that one of these happened, and it was not you, something
 that you ran or a damaged disk, follow "After someone had the owner's password", above, instead of the steps here.
 
 **If the message speaks of something read-only,** first run this in `psql` as the owner:
@@ -1198,10 +1198,14 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    It does this also for a table that is damaged, missing or not the one chuvar made. It shows
    what is unacknowledged, if it can read that, and asks. Then the table is called
    `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted. The command takes the rights on the old table from everyone but
-   the owner. If others had some that chuvar had not given, it says who.
+   the owner. If others had some that chuvar had not given, it says who. It also cuts the table's link to a parent table and names that. If it says that the table is still linked,
+   whoever may change the parent may be able to change the old events there. Step 4 shows how to cut the link by hand: use the new name of the table there, and `psql` says what is in the way.
 
    If it can't show the events because of a trigger or a rule that you have already dropped, Postgres still remembers the trigger or rule:
    `VACUUM public.tripwire_events;` as the owner, and try again.
+
+   If the message said that the table is unlogged, Postgres would empty the old one too after a crash. Keep it with
+   `ALTER TABLE public.tripwire_events_<date>_<time> SET LOGGED;`, as the owner.
 4. **If that command fails too**, do the same by hand, from the top folder of the repository. If
    the name `tripwire_events_old` is taken, use another. If Postgres doesn't run in the compose file, use your own `psql`, as the owner.
 
@@ -1214,6 +1218,12 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
 
    If it says `lock timeout`, someone is using the table: do step 1 first. If the table is missing, leave this one out. If
    `chuvar_agent` or `chuvar_broker` does not exist on this server, take that name out of the command.
+
+   If the message said that the table has a parent or a child, `\d+ public.tripwire_events_old` shows them. After `Inherits`: `ALTER TABLE public.tripwire_events_old NO INHERIT that_table;`.
+   After `Partition of`: `ALTER TABLE that_table DETACH PARTITION public.tripwire_events_old;`. chuvar never writes to a child table, so one can stay. If the message said that the table is
+   unlogged: `ALTER TABLE public.tripwire_events_old SET LOGGED;`.
+
+   Then make the new table:
 
    ```bash
    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar -f - < backend/internal/db/migrations/20261222200000_tripwire_events.up.sql

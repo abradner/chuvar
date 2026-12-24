@@ -27,6 +27,27 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2026-12-24 — Addition: what the check on the tripwire events also refuses, and that it looks once
+
+**`apiserver` also stays down if the table of events is `UNLOGGED`, or has a parent or a child table. And it looks once,
+before the custody key is asked for: an event that is committed after that keeps only the next start down.**
+
+This adds to "A tripwire event is acknowledged with the database owner's rights" (2026-12-23), which says that `apiserver` does
+not start while an event could be missed.
+- *`UNLOGGED`:* Postgres empties such a table after a crash, and the events would be gone.
+- *A parent:* whoever may delete from it can delete the events there, whatever their rights on the table itself. `-acknowledge all` also cuts
+  the link to a parent, so that the old events can't be reached that way either. If Postgres refuses that, the command says so and goes on.
+- *A child:* its rows show up among the events, and whoever may change the child can change them there.
+- *Looking once:* nothing of chuvar's records events yet. Only someone with a database password can add one after the look. What a running `apiserver` does about an event that another process records is
+  decided when something records them.
+
+**Accepted cost.** Only the owner of the database can change the table like that, and they can delete events anyway. So this
+protects against a mistake, not against them.
+
+**Status:** standing. The rest of the earlier entry stands. Tracked in issues #84 and #186.
+
+---
+
 ## 2026-12-24 — Correction: when `vault replace-keys` asks for `-again`
 
 **"After a theft, every key is replaced at once" (2026-12-22) says that once every key was replaced, the command runs
