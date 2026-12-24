@@ -27,6 +27,35 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2027-01-01 — A migration takes forced row security off four tables
+
+**The migration `no_rows_hidden_from_owner` takes forced row security off `kek_wrappings`, `reviewer_tokens`, `webauthn_credentials` and
+`enrollment_latch`, and repeats the backfill of the enrollment latch. If rows are still hidden from it, it fails.**
+
+**Context.** The rollback of `kek_wrappings` refuses while there are keys in it, and the latch's backfill looks for an enrolled device. Both ask the
+table. If somebody forced row security on it, an owner who is no superuser and lacks `BYPASSRLS` gets "no rows" for an answer, without an error. If the table
+belongs to another role, plain row security is enough for that. The rollback then drops the
+only copies of the root key, and the latch stays unset.
+
+**What was decided.**
+- *It removes the setting instead of refusing.* chuvar doesn't use row security, so nothing of chuvar's depends on it. Row security itself stays on.
+- *It does that forwards, and for `kek_wrappings` once more on the way back.*
+- *If rows are still hidden, it fails,* both ways, because it reads `kek_wrappings` and, forwards, the tables with the devices with `row_security = off`. That happens when a
+  table belongs to another role. The guide says what to do then.
+
+**Rejected alternatives.**
+- *Only refusing in the down file.* A rollback that fails leaves the version before it as dirty, and whoever forces that version is past the file.
+- *Changing the older files.* A merged migration is never edited.
+
+**Accepted costs.**
+- If the owner forced row security on one of these tables on purpose, it is gone after the update. Only the guide and this entry say so.
+- It doesn't help a database that never gets this migration, nor one on which somebody hides the rows again and this file's rollback doesn't run after that.
+  The guide says what to look at before a rollback.
+
+**Status:** standing.
+
+---
+
 ## 2026-12-24 — Addition: what the check on the tripwire events also refuses, and that it looks once
 
 **`apiserver` also stays down if the table of events is `UNLOGGED`, or has a parent or a child table. And it looks once,

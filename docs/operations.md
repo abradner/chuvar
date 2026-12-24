@@ -836,6 +836,47 @@ If someone may already have a copy, moving is not enough. The data keys that the
 open in it are the ones the new database uses too. Replace them before you make the dump:
 see "If a key was stolen", above.
 
+### Rolling migrations back
+
+chuvar has no command for that. golang-migrate has one of its own. A rollback past `kek_wrappings` would destroy the only copies of the root key, so it
+refuses while there are any. Row security can hide them from it. So first stop chuvar and look, as the database owner:
+
+```sql
+SELECT oid::regclass, relowner::regrole FROM pg_class WHERE (relrowsecurity OR relforcerowsecurity) AND relnamespace = 'public'::regnamespace;
+```
+
+It should list nothing: chuvar doesn't use row security. If it lists a table, find out who did that, and take it back with
+`ALTER TABLE <table> DISABLE ROW LEVEL SECURITY, NO FORCE ROW LEVEL SECURITY`. `SHOW default_transaction_isolation;` should say `read committed`: at another level the rollback can miss
+keys that were saved just before. If it says something else, find out who changed that, and set it back. Then make a backup.
+
+The migration `no_rows_hidden_from_owner` takes forced row security off `kek_wrappings`, `reviewer_tokens`, `webauthn_credentials` and `enrollment_latch`, without saying so, and its rollback takes it off
+`kek_wrappings` once more. That does not help a database without this migration, nor if somebody hides the rows again later and its own rollback is skipped or already done.
+
+If a step fails:
+
+- *It says that the vault is initialised:* stop, and restore the backup that you just made. That brings you back to where you started; only a backup from
+  before `vault init` gets you further back. Don't go past this step by hand: the later ones drop
+  the data keys, without which nothing sealed can be read.
+- *Anything else:* chuvar's table `schema_migrations` now names the version below the step that failed. Put right what it complains about. Then write in the version of the step that
+  failed, not the one it shows, and try again. If the connection broke and the step now complains that something does not exist, or exists already, the step had worked:
+  write in the version that was shown.
+
+To write in a version, as the database owner, here for example 20261222200000:
+
+```sql
+UPDATE public.schema_migrations SET version = 20261222200000, dirty = false;
+```
+
+It should answer `UPDATE 1`. That is what golang-migrate's `force` does, but that tool can pick a table of that name in another schema. Whenever you use it, end the address that you give it with `?search_path=public`, or with `&search_path=public` if it has a `?` already.
+
+**If `cmd/migrate` itself fails at `no_rows_hidden_from_owner`**, it changed nothing, unless the connection broke. The error contains the text of that file, and from then on `cmd/migrate` says `Dirty database version 20261224100000`.
+
+- *`must be owner of table`, `permission denied for table`, or `query would be affected by row-level security policy`:* the table that it names belongs to another role. `\dt public.*` shows which. That role or a superuser has to hand it to the owner of the
+  database: `ALTER TABLE <table> OWNER TO <owner>;`. If you have neither, ask the company that hosts the database.
+- *Anything else,* such as a broken connection: there is nothing to put right.
+
+In both cases then write in version 20261222200000, as shown above, and run `cmd/migrate` again. It does no harm if the step had worked after all.
+
 ### If the custody key is lost
 
 If someone else may have the key, begin with "If a key was stolen", above: its step 3 says when to come here.
