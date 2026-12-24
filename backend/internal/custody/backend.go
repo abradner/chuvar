@@ -312,7 +312,13 @@ func checkPrivateFileMode(info fs.FileInfo, path string) error {
 func readPrivateFile(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("custody: stat %s: %w", path, err)
+		// A passphrase is easily put here by mistake, and the error quotes it.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return "", fmt.Errorf("custody: the setting that ends in _PASSPHRASE_FILE has to be the path of a file with the passphrase in it: %w "+
+			"(the value is not shown, in case it is the passphrase)", err)
 	}
 	if err := checkPrivateFileMode(info, path); err != nil {
 		return "", err

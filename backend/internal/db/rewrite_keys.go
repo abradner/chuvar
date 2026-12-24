@@ -43,9 +43,12 @@ var keyTables = []string{"public.kek_wrappings", "public.data_keys", "pg_catalog
 //
 // It needs the owner's rights, which only cmd/migrate has.
 func RewriteKeyTables(ctx context.Context, databaseURL string) error {
+	if err := checkAddress(databaseURL); err != nil {
+		return err
+	}
 	cfg, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
-		return fmt.Errorf("db: parsing connection string: %w", redactPassword(err, databaseURL))
+		return ErrAddress
 	}
 	var report vacuumReport
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { report.add(n) }

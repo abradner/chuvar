@@ -89,7 +89,7 @@ so a fresh clone runs with no setup; it is checked in, so treat it as public.
 # Generate once and reuse, so .env and the database cannot disagree — and edit
 # the existing line rather than appending a second one (the last wins, which
 # makes a duplicate silently authoritative).
-NEW_PW="$(openssl rand -base64 32)"
+NEW_PW="$(openssl rand -hex 32)"
 
 docker compose exec -T postgres psql -U chuvar -d chuvar \
   -c "ALTER ROLE chuvar WITH PASSWORD '$NEW_PW';"
@@ -106,7 +106,9 @@ unset NEW_PW
 Change the database first: if the `ALTER ROLE` fails you still have a working
 `.env`, whereas the reverse leaves the file claiming a password the server never took.
 
-Then update each service's connection string. Prefer a file over an environment variable:
+Then update each service's connection string. Prefer a file over an environment variable.
+Special characters in a password must be percent-encoded there (`@` is `%40`, `/` is `%2F`); one made with
+`openssl rand -hex 32` has none:
 
 ```sh
 install -m 600 /dev/null ~/.config/chuvar/apiserver.url
