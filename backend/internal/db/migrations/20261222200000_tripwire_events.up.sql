@@ -25,4 +25,13 @@ CREATE TABLE IF NOT EXISTS public.tripwire_events (
 );
 
 REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app CASCADE;
+-- Default rights can reach these two. A server may lack them: chuvar runs without.
+DO $$
+DECLARE
+    r text;
+BEGIN
+    FOR r IN SELECT rolname FROM pg_roles WHERE rolname IN ('chuvar_agent', 'chuvar_broker') LOOP
+        EXECUTE format('REVOKE ALL ON public.tripwire_events FROM %I CASCADE', r);
+    END LOOP;
+END $$;
 GRANT SELECT, INSERT (signal, detail) ON public.tripwire_events TO chuvar_app;

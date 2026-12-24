@@ -1159,8 +1159,8 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    doesn't remove. Do this too if the message speaks of something cancelled, timed out or read-only, or says that others have
    had a transaction open for a while. Leave out nothing there, also not the new passwords, nor "Take back what a thief gave themselves".
    If you came from "When chuvar refuses because of the schema public", you have done this already.
-2. **If the message says that `chuvar_app` could acknowledge events itself**, the role has more rights on this table than it
-   should have. If you have just restored a dump, first check that you did it as "Restoring a dump on another server", above, says,
+2. **If the message says that `chuvar_app` could acknowledge events**, the role has more rights on this table than it
+   should have, or belongs to a role that has. If you have just restored a dump, first check that you did it as "Restoring a dump on another server", above, says,
    and if not, restore it again that way.
    Then, in `psql` as the owner, look at the roles that `chuvar_app` belongs to, and at the rights on the table:
 
@@ -1169,7 +1169,11 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    \dp public.tripwire_events
    ```
 
-   It should belong to no role: take each away, for example with `REVOKE pg_write_all_data FROM chuvar_app;`. Then set the rights on the table right:
+   It should belong to no role: take each away, for example with `REVOKE pg_write_all_data FROM chuvar_app;`. If that only
+   warns, another role gave the membership: add `GRANTED BY` and the name in the last column, and if Postgres refuses that, ask the company that hosts it. If it speaks of dependent privileges, `chuvar_app` has
+   passed the membership on: add `CASCADE` at the end, and look again.
+
+   Then set the rights on the table right. If `chuvar_agent` or `chuvar_broker` does not exist on this server, leave it out:
 
    ```sql
    REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app, chuvar_agent, chuvar_broker CASCADE;
@@ -1193,8 +1197,8 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
 
    It does this also for a table that is damaged, missing or not the one chuvar made. It shows
    what is unacknowledged, if it can read that, and asks. Then the table is called
-   `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted. Only the owner can still use the old table. If others could
-   before, it says who.
+   `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted. The command takes the rights on the old table from everyone but
+   the owner. If others had some that chuvar had not given, it says who.
 
    If it can't show the events because of a trigger or a rule that you have already dropped, Postgres still remembers the trigger or rule:
    `VACUUM public.tripwire_events;` as the owner, and try again.
@@ -1206,9 +1210,10 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    ```
 
    Then `\dp public.tripwire_events_old`, in `psql` as the owner, should show nobody but the owner. If it shows another role, take its rights away in the same way, so that
-   nobody can change the old events.
+   they cannot change the old events.
 
-   If it says `lock timeout`, someone is using the table: do step 1 first. If the table is missing, leave this one out.
+   If it says `lock timeout`, someone is using the table: do step 1 first. If the table is missing, leave this one out. If
+   `chuvar_agent` or `chuvar_broker` does not exist on this server, take that name out of the command.
 
    ```bash
    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -1 -U chuvar -d chuvar -f - < backend/internal/db/migrations/20261222200000_tripwire_events.up.sql
@@ -1216,6 +1221,10 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
 
 5. **Start `apiserver`**, with step 6 of "Shut everyone else out" if you followed that. If someone could have had a custody key or the recovery phrase,
    do "If a key was stolen", above, before you start it.
+
+Some roles can use every table without a right on it, so neither way keeps them from the old one, and nothing here lists them: superusers, and whoever belongs to
+`pg_read_all_data` or `pg_write_all_data`. In `psql`, `\du` shows the superusers, and `\drg` who belongs to which role. If one of them can change every table and
+you don't trust it, don't rely on the old one as evidence.
 
 A table that was damaged on the disk is a reason to check the disk and the rest of the
 database, and `pg_dump` may fail on it. Once you have looked at an old table, you can drop it.

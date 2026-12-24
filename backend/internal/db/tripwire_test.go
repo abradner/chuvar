@@ -150,7 +150,7 @@ func TestCheckTripwire_OpenEventsDoNotHideWrongRights(t *testing.T) {
 	requireOpen(t, err, id)
 	require.ErrorIs(t, err, ErrTripwireRecord)
 	require.ErrorContains(t, err, id)
-	require.ErrorContains(t, err, "could acknowledge, change or delete events itself")
+	require.ErrorContains(t, err, "could acknowledge, change or delete events, itself")
 
 	require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), func(shown string) error {
 		require.Contains(t, shown, id)
@@ -158,6 +158,65 @@ func TestCheckTripwire_OpenEventsDoNotHideWrongRights(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, CheckTripwire(ctx, app))
+}
+
+// Belonging to a role is enough: SET ROLE gives what the role may do, and whoever administers one can let itself do that.
+func TestCheckTripwire_RightsThroughARole(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	app := connectAs(t, admin, "chuvar_app")
+	drop := func() {
+		execAll(t, admin, `DROP OWNED BY chuvar_test_near, chuvar_test_far`, `DROP ROLE chuvar_test_near, chuvar_test_far`)
+	}
+	execAll(t, admin, `DO $$ BEGIN IF to_regrole('chuvar_test_near') IS NOT NULL THEN DROP OWNED BY chuvar_test_near; DROP ROLE chuvar_test_near; END IF;
+		IF to_regrole('chuvar_test_far') IS NOT NULL THEN DROP OWNED BY chuvar_test_far; DROP ROLE chuvar_test_far; END IF; END $$`,
+		`CREATE ROLE chuvar_test_near`, `CREATE ROLE chuvar_test_far`)
+	t.Cleanup(drop)
+	for name, c := range map[string]struct{ near, far string }{
+		"to switch to":            {`WITH INHERIT FALSE, SET TRUE`, ``},
+		"to administer":           {`WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`, ``},
+		"to inherit":              {`WITH INHERIT TRUE, SET FALSE`, ``},
+		"to switch to, then more": {`WITH INHERIT FALSE, SET TRUE`, `WITH INHERIT FALSE, SET TRUE`},
+	} {
+		for _, right := range []string{"DELETE", "TRUNCATE", "UPDATE (signal)", "INSERT (acknowledged_at)"} {
+			drop()
+			execAll(t, admin, `CREATE ROLE chuvar_test_far`, `CREATE ROLE chuvar_test_near`)
+			holder := "chuvar_test_near"
+			if c.far != "" {
+				holder = "chuvar_test_far"
+				execAll(t, admin, `GRANT chuvar_test_far TO chuvar_test_near `+c.far)
+			}
+			execAll(t, admin, `GRANT chuvar_test_near TO chuvar_app `+c.near)
+			require.NoError(t, CheckTripwire(ctx, app), "%s: a role that can do nothing here", name)
+			execAll(t, admin, `GRANT `+right+` ON tripwire_events TO `+holder)
+			require.ErrorContains(t, CheckTripwire(ctx, app), "through a role that it belongs to", "%s: %s", name, right)
+		}
+	}
+}
+
+// addsAnEvent has somebody else add one just before the check tries out the record.
+type addsAnEvent func()
+
+func (add addsAnEvent) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(q.SQL, "INSERT INTO public.tripwire_events") {
+		add()
+	}
+	return ctx
+}
+func (addsAnEvent) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestCheckTripwire_ReportsAnEventThatArrivesMeanwhile(t *testing.T) {
+	admin := tripwireDB(t)
+	var id string
+	cfg := connectAs(t, admin, "chuvar_app").Config()
+	cfg.ConnConfig.Tracer = addsAnEvent(func() { id = trip(t, admin, "foreign_connection") })
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read" // the role can set that for itself
+	app, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	defer app.Close()
+	err = CheckTripwire(context.Background(), app)
+	require.NotEmpty(t, id)
+	requireOpen(t, err, id)
 }
 
 // A dump does not bring the roles along. A new table would not help: the rights on every
@@ -238,7 +297,7 @@ func TestServiceRolesCannotTouchTripwireEvents(t *testing.T) {
 func TestTripwire_WhoseTable(t *testing.T) {
 	ctx := context.Background()
 	admin := tripwireDB(t)
-	owner := admin.Config().ConnConfig.User
+	owner := pgx.Identifier{admin.Config().ConnConfig.User}.Sanitize()
 	t.Cleanup(func() {
 		execAll(t, admin, `DROP TABLE IF EXISTS tripwire_events`, `DROP ROLE IF EXISTS chuvar_test_admin`, `DROP FUNCTION IF EXISTS made_by_the_owner CASCADE`)
 	})
@@ -316,6 +375,49 @@ func TestAcknowledgeTripwire_NeedsTheOwnerAndTheRightEvent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = AcknowledgeTripwire(ctx, url, id, func(string) error { t.Fatal("asked about an event that is done"); return nil })
 	require.ErrorIs(t, err, ErrNoSuchEvent)
+}
+
+// A damaged table can hold two events with one id. The one that was not shown stays open.
+func TestAcknowledgeTripwire_OnlyTheEventThatWasShown(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	execAll(t, admin, `ALTER TABLE tripwire_events DROP CONSTRAINT tripwire_events_pkey`)
+	id := trip(t, admin, "first")
+	execAll(t, admin, `INSERT INTO tripwire_events (id, signal) SELECT id, 'second' FROM tripwire_events`)
+	var shown string
+	left, err := AcknowledgeTripwire(ctx, testDatabaseURL(t), id, func(s string) error { shown = s; return nil })
+	require.NoError(t, err)
+	requireOpen(t, left, id)
+	require.Contains(t, shown, "first")
+	require.ErrorContains(t, left, "second")
+
+	// Nor when a row of a child table lies where the other does in its own.
+	execAll(t, admin, `TRUNCATE tripwire_events`, `CREATE TABLE tripwire_events_child () INHERITS (tripwire_events)`)
+	t.Cleanup(func() { execAll(t, admin, `DROP TABLE IF EXISTS tripwire_events_child`) })
+	id = trip(t, admin, "parent")
+	execAll(t, admin, `INSERT INTO tripwire_events_child (signal) VALUES ('child')`)
+	_, err = AcknowledgeTripwire(ctx, testDatabaseURL(t), id, yes)
+	require.ErrorIs(t, err, ErrTripwireRecord)
+	require.ErrorContains(t, err, "nothing was changed")
+}
+
+// It can wait for a lock while an event is committed, and has to show that one too.
+func TestAsOwner_SeesWhatIsNew(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	database := pgx.Identifier{admin.Config().ConnConfig.Database}.Sanitize()
+	execAll(t, admin, `ALTER DATABASE `+database+` SET default_transaction_isolation = 'repeatable read'`)
+	t.Cleanup(func() { execAll(t, admin, `ALTER DATABASE `+database+` RESET default_transaction_isolation`) })
+	require.NoError(t, asOwner(ctx, testDatabaseURL(t), func(tx pgx.Tx) error {
+		open, err := unacknowledged(ctx, tx, "tripwire_events")
+		require.NoError(t, err)
+		require.Nil(t, open)
+		id := trip(t, admin, "foreign_connection")
+		open, err = unacknowledged(ctx, tx, "tripwire_events")
+		require.NoError(t, err)
+		requireOpen(t, open.asError(), id)
+		return nil
+	}))
 }
 
 // The database can commit and the answer still get lost.
@@ -491,6 +593,16 @@ func TestSetTripwireRecordAside(t *testing.T) {
 		require.Equal(t, "refused_query", tripped.Events[0].Signal)
 	})
 
+	// chuvar runs without them: nothing uses the first, and only brokerd the second.
+	t.Run("the other two roles are missing", func(t *testing.T) {
+		admin := tripwireDB(t)
+		app := connectAs(t, admin, "chuvar_app")
+		execAll(t, admin, `ALTER ROLE chuvar_agent RENAME TO chuvar_test_agent`, `ALTER ROLE chuvar_broker RENAME TO chuvar_test_broker`)
+		defer execAll(t, admin, `ALTER ROLE chuvar_test_agent RENAME TO chuvar_agent`, `ALTER ROLE chuvar_test_broker RENAME TO chuvar_broker`)
+		require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), yes))
+		require.NoError(t, CheckTripwire(ctx, app))
+	})
+
 	// Rights that come from elsewhere are not repaired by a new table.
 	t.Run("the role may write everything", func(t *testing.T) {
 		admin := tripwireDB(t)
@@ -527,11 +639,14 @@ func TestSetTripwireRecordAside(t *testing.T) {
 	// Otherwise it would refuse the table that it has just made.
 	t.Run("new tables are open to everyone", func(t *testing.T) {
 		admin := tripwireDB(t)
-		execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO PUBLIC`)
+		execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO PUBLIC, chuvar_agent, chuvar_broker`)
 		t.Cleanup(func() {
-			execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE DELETE ON TABLES FROM PUBLIC`)
+			execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE DELETE ON TABLES FROM PUBLIC, chuvar_agent, chuvar_broker`)
 		})
 		require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), yes))
+		var holders []string
+		require.NoError(t, admin.QueryRow(ctx, `SELECT array_agg(rolname::text) FROM pg_roles WHERE rolname LIKE 'chuvar\_%' AND has_table_privilege(oid, 'tripwire_events', 'DELETE')`).Scan(&holders))
+		require.Empty(t, holders)
 		require.NoError(t, CheckTripwire(ctx, connectAs(t, admin, "chuvar_app")))
 	})
 
@@ -678,6 +793,7 @@ func TestTripwireEventsDownMigration_KeepsHiddenEvents(t *testing.T) {
 	ctx := context.Background()
 	for hide, want := range map[string]bool{
 		``: false,
+		`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`: true, // it could not see an event that it waited for
 		`INSERT INTO tripwire_events (signal) VALUES ('foreign_connection'); ALTER TABLE tripwire_events ENABLE ROW LEVEL SECURITY; ALTER TABLE tripwire_events FORCE ROW LEVEL SECURITY`: true,
 	} {
 		tx, err := admin.Begin(ctx)

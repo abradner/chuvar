@@ -45,6 +45,9 @@ const (
 // without a word.
 var tripwireTimeout = 10 * time.Second
 
+// seesWhatIsNew lets each statement see what was committed before it, whatever the default of the role or the database is.
+var seesWhatIsNew = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+
 // requireOurs reports an error unless a table is an ordinary one, without rules, triggers or row security, that
 // belongs to someone who counts as the owner (trusted). Whoever owns it can hide and change every row. Open has seen to
 // most of this, but only when it connected.
@@ -110,7 +113,7 @@ func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
 	ctx, cancel := context.WithTimeout(ctx, tripwireTimeout)
 	defer cancel()
 	var open *TrippedError
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) (err error) {
+	err := pgx.BeginTxFunc(ctx, pool, seesWhatIsNew, func(tx pgx.Tx) (err error) {
 		if err := requireOurs(ctx, tx, "tripwire_events"); err != nil {
 			return err
 		}
@@ -120,7 +123,12 @@ func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
 		if open != nil {
 			return requireRights(ctx, tx)
 		}
-		return checkRecord(ctx, tx)
+		if err := checkRecord(ctx, tx); err != nil {
+			return err
+		}
+		// One may have come in since. What checkRecord saw can be its own.
+		open, err = unacknowledged(ctx, tx, "tripwire_events")
+		return err
 	})
 	if err != nil {
 		err = fmt.Errorf("%w: %w", ErrTripwireRecord, err)
@@ -169,18 +177,19 @@ func requireRole(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// requireRights reports an error if the role that adds events could also hide them.
+// requireRights reports an error if the role that adds events could also hide them. Every role that it belongs to
+// counts, however it does: it may be able to switch to that one, or to let itself do so.
 func requireRights(ctx context.Context, tx pgx.Tx) error {
 	if err := requireRole(ctx, tx); err != nil {
 		return err
 	}
 	var tooMuch bool
-	if err := tx.QueryRow(ctx, `SELECT has_table_privilege('chuvar_app', t, 'DELETE, TRUNCATE') OR has_any_column_privilege('chuvar_app', t, 'UPDATE')
-		OR has_column_privilege('chuvar_app', t, 'acknowledged_at', 'INSERT') FROM CAST('public.tripwire_events' AS regclass) AS t`).Scan(&tooMuch); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_roles r, CAST('public.tripwire_events' AS regclass) AS t WHERE pg_has_role('chuvar_app', r.oid, 'MEMBER')
+		AND (has_table_privilege(r.oid, t, 'DELETE, TRUNCATE') OR has_any_column_privilege(r.oid, t, 'UPDATE') OR has_column_privilege(r.oid, t, 'acknowledged_at', 'INSERT')))`).Scan(&tooMuch); err != nil {
 		return err
 	}
 	if tooMuch {
-		return errors.New("the role chuvar_app could acknowledge, change or delete events itself")
+		return errors.New("the role chuvar_app could acknowledge, change or delete events, itself or through a role that it belongs to")
 	}
 	return nil
 }
@@ -226,10 +235,11 @@ func AcknowledgeTripwire(ctx context.Context, databaseURL, id string, confirm fu
 			return fmt.Errorf("%w: %w", ErrTripwireRecord, err)
 		}
 		// FOR UPDATE takes the owner's rights, so whoever lacks them is told before
-		// being asked anything.
-		err := tx.QueryRow(ctx, `SELECT id::text, happened_at, signal, detail FROM public.tripwire_events
+		// being asked anything. It also keeps the row where it is (ctid).
+		var place string
+		err := tx.QueryRow(ctx, `SELECT ctid::text, id::text, happened_at, signal, detail FROM public.tripwire_events
 			WHERE id::text = lower($1) AND acknowledged_at IS NULL FOR UPDATE`, id).
-			Scan(&e.ID, &e.HappenedAt, &e.Signal, &e.Detail)
+			Scan(&place, &e.ID, &e.HappenedAt, &e.Signal, &e.Detail)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if open, err = unacknowledged(ctx, tx, "tripwire_events"); err != nil {
 				return err
@@ -245,8 +255,13 @@ func AcknowledgeTripwire(ctx context.Context, databaseURL, id string, confirm fu
 		if err := confirm(e.String()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE public.tripwire_events SET acknowledged_at = now() WHERE id = $1`, e.ID); err != nil {
+		// Only the event that was shown: in a damaged table another can have the same id.
+		done, err := tx.Exec(ctx, `UPDATE public.tripwire_events SET acknowledged_at = now() WHERE ctid = $1::text::tid`, place)
+		if err != nil {
 			return err
+		}
+		if n := done.RowsAffected(); n != 1 {
+			return fmt.Errorf("%w: acknowledging this one event would have changed %d rows", ErrTripwireRecord, n)
 		}
 		open, err = unacknowledged(ctx, tx, "tripwire_events")
 		return err
@@ -323,7 +338,8 @@ func missingEvents(ctx context.Context, tx pgx.Tx) string {
 	return ""
 }
 
-// leaveToOwner takes every right on a table from everyone but its owner. It returns a sentence about
+// leaveToOwner takes every right on a table from everyone but its owner. Roles that may use every table, such as
+// pg_write_all_data, have none on this one, and keep theirs. It returns a sentence about
 // those that chuvar had not given, because nothing else shows them afterwards, or nothing.
 func leaveToOwner(ctx context.Context, tx pgx.Tx, table string) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT CASE grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(rolname) END, privilege_type || coalesce(' (' || quote_ident(attname) || ')', '')
@@ -355,7 +371,7 @@ func leaveToOwner(ctx context.Context, tx pgx.Tx, table string) (string, error) 
 	if others == nil {
 		return "", nil
 	}
-	return fmt.Sprintf("It was open to more than it should be (%s), and is not any more. ", printable(others)), nil
+	return fmt.Sprintf("It was open to more than it should be (%s). Those rights are gone. ", printable(others)), nil
 }
 
 // whatIsOpen gives up after a while, and leaves the transaction usable.
@@ -390,7 +406,7 @@ func asOwner(ctx context.Context, databaseURL string, change func(pgx.Tx) error)
 	}
 	defer pool.Close()
 	committing := false
-	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	err = pgx.BeginTxFunc(ctx, pool, seesWhatIsNew, func(tx pgx.Tx) error {
 		// The last two would end the session while a person is still deciding.
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0`,
 			tripwireTimeout.Milliseconds())); err != nil {

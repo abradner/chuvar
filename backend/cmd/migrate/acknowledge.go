@@ -23,7 +23,9 @@ func acknowledgeTripwire(event string, out io.Writer, ask func(question string) 
 		return err
 	}
 	confirm := func(shown string) error {
-		fmt.Fprintf(out, "%s\n\nBefore you go on, find out what happened (docs/operations.md, \"When a tripwire stopped chuvar\").\n", shown)
+		if _, err := fmt.Fprintf(out, "%s\n\nBefore you go on, find out what happened (docs/operations.md, \"When a tripwire stopped chuvar\").\n", shown); err != nil {
+			return fmt.Errorf("what is to be acknowledged could not be shown: %w", err)
+		}
 		answer, err := ask("Type yes if you have: ")
 		if err != nil {
 			return err
@@ -43,11 +45,13 @@ func acknowledgeTripwire(event string, out io.Writer, ask func(question string) 
 	if err != nil {
 		return err
 	}
+	result := "Done. No tripwire event keeps apiserver from starting now."
 	if left != nil {
-		fmt.Fprintf(out, "Done, but chuvar still does not start: %v\n", left)
-		return nil
+		result = fmt.Sprintf("Done, but chuvar still does not start: %v", left)
 	}
-	fmt.Fprintln(out, "Done. No tripwire event keeps apiserver from starting now.")
+	if _, err := fmt.Fprintln(out, result); err != nil {
+		return fmt.Errorf("the acknowledgement was saved, but the result could not be shown: %w", err)
+	}
 	return nil
 }
 
@@ -58,7 +62,9 @@ func askAtTerminal(question string) (string, error) {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return "", errors.New("a person has to do this, at a terminal")
 	}
-	fmt.Print(question)
+	if _, err := fmt.Print(question); err != nil {
+		return "", err
+	}
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	return strings.TrimSpace(line), err
 }

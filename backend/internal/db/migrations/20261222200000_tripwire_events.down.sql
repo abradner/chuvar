@@ -9,8 +9,14 @@
 --
 -- With row_security off, Postgres refuses to read a table whose policies would hide
 -- rows. With it on, the table would only look empty.
+--
+-- At another isolation level than read committed, the check would not see a row that
+-- was committed while it waited for the lock.
 DO $$
 BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'the isolation level is %', current_setting('transaction_isolation');
+    END IF;
     LOCK TABLE public.tripwire_events IN ACCESS EXCLUSIVE MODE;
     SET LOCAL row_security = off;
     IF NOT EXISTS (SELECT 1 FROM public.tripwire_events) THEN

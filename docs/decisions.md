@@ -56,8 +56,8 @@ things that trips.
   lets them do worse.
 - *A record that cannot be used keeps chuvar down too.* `apiserver` checks that it can read
   the events, that it can add one, and that the role `chuvar_app` could not acknowledge one.
-  Otherwise breaking the table would be the way round it. It does not look for rights that
-  the role has only after switching to another one; chuvar never gives it such a membership.
+  Otherwise breaking the table would be the way round it. Rights
+  that it has through another role count too; chuvar never makes it a member of one.
 - *The way out does not depend on what is wrong.* `-acknowledge all` keeps the table under
   another name and starts a new one, whatever its state, after showing what is still open.
   A first version looked for the damage and repaired it, and refused if it found none.
