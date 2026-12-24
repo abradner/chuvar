@@ -252,6 +252,7 @@ func TestTripwire_WithoutChuvarsRoles(t *testing.T) {
 
 	for name, err := range map[string]error{
 		"start":     CheckTripwire(ctx, admin),
+		"rights":    CheckRights(ctx, admin),
 		"set aside": SetTripwireRecordAside(ctx, testDatabaseURL(t), func(string) error { t.Error("asked in vain"); return nil }),
 	} {
 		require.ErrorContains(t, err, "the role chuvar_app does not exist", name)

@@ -23,6 +23,10 @@ var ErrTooManyRights = errors.New("the database gives apiserver rights that chuv
 // errNotToGive can also meet the owner of the database, who need not own all that is in it.
 var errNotToGive = errors.New("only a superuser, or the owner of that table or schema, can give chuvar_app a right that it needs")
 
+// ErrMissingRights means that apiserver's database role lacks a right that the migrations give it. apiserver would start, and a
+// tripwire would stop it at the first query that needs the right.
+var ErrMissingRights = errors.New("apiserver's database role lacks rights that chuvar's migrations give it " + rightsGuide)
+
 const rightsGuide = `(docs/operations.md, "When apiserver has too many rights")`
 
 // apiserverRights is every right that the migrations leave chuvar_app with, beyond what
@@ -140,7 +144,7 @@ FROM found WHERE what IS NOT NULL -- it went away while this ran
 ORDER BY 2, 1`
 
 // CheckRights returns ErrTooManyRights if the role apiserver uses could do more than the
-// migrations let it, whichever way it came to that. It looks once: whatever changes
+// migrations let it, whichever way it came to that, and ErrMissingRights if chuvar_app lacks something. It looks once: whatever changes
 // afterwards shows at the next start.
 func CheckRights(ctx context.Context, pool *pgxpool.Pool) error {
 	latest, err := latestEmbeddedVersion()
@@ -148,15 +152,24 @@ func CheckRights(ctx context.Context, pool *pgxpool.Pool) error {
 		return err
 	}
 	var tooMany []right
+	var missing []string
+	var older bool
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if tooMany, err = excessRights(ctx, tx); err != nil {
+		if err := requireRole(ctx, tx); err != nil {
 			return err
 		}
+		all, err := rights(ctx, tx)
+		if err != nil {
+			return err
+		}
+		tooMany = excess(all)
+		// CheckTripwire looks at that one table itself, and has a way out that also works if the table is gone.
+		missing = slices.DeleteFunc(missingRights(all), func(text string) bool { return strings.HasSuffix(text, " on table public.tripwire_events") })
 		var current int64
 		if err := tx.QueryRow(ctx, `SELECT version FROM public.schema_migrations`).Scan(&current); err != nil {
 			return err
 		}
-		if current > int64(latest) {
+		if older = current > int64(latest); older {
 			// CheckSchema lets an older binary run on a newer schema. It cannot know
 			// what the tables added since are meant to allow.
 			tables := migratedTables()
@@ -168,6 +181,12 @@ func CheckRights(ctx context.Context, pool *pgxpool.Pool) error {
 	})
 	if err != nil {
 		return fmt.Errorf("db: checking apiserver's rights: %w", err)
+	}
+	if len(tooMany) == 0 && len(missing) > 0 {
+		if older {
+			return fmt.Errorf("%w: %s. This apiserver is older than the database: use the version that the database was last migrated with", ErrMissingRights, printable(missing))
+		}
+		return fmt.Errorf("%w: %s", ErrMissingRights, printable(missing))
 	}
 	return asTooMany(tooMany)
 }
@@ -207,9 +226,26 @@ func excessRights(ctx context.Context, tx pgx.Tx) ([]right, error) {
 	if err != nil {
 		return nil, err
 	}
+	return excess(all), nil
+}
+
+func excess(all []right) []right {
 	intended := intendedRights()
 	// What everyone may do, brokerd's role may do too.
-	return slices.DeleteFunc(all, func(r right) bool { return r.Who != "PUBLIC" && (intended[r.Text] || intended[r.Whole]) }), nil
+	return slices.DeleteFunc(slices.Clone(all), func(r right) bool { return r.Who != "PUBLIC" && (intended[r.Text] || intended[r.Whole]) })
+}
+
+// missingRights is what the migrations give chuvar_app and it does not have. A right that may be handed on is there, and too much.
+func missingRights(all []right) (missing []string) {
+	for text := range intendedRights() {
+		if !slices.ContainsFunc(all, func(r right) bool {
+			return r.Who == "chuvar_app" && strings.TrimSuffix(r.Text, " WITH GRANT OPTION") == text
+		}) {
+			missing = append(missing, text)
+		}
+	}
+	slices.Sort(missing)
+	return missing
 }
 
 // handedOn is what other roles have on tables from someone who does not own them. It goes
@@ -295,13 +331,9 @@ func ResetRights(ctx context.Context, databaseURL string) (taken, left []string,
 		if err != nil {
 			return err
 		}
-		// GRANT only warns where the caller has some right, but may not give this one. A right that may be handed on is there, and too much.
-		for text := range intendedRights() {
-			if !slices.ContainsFunc(has, func(r right) bool {
-				return r.Who == "chuvar_app" && strings.TrimSuffix(r.Text, " WITH GRANT OPTION") == text
-			}) {
-				return fmt.Errorf("%w: %s", errNotToGive, text)
-			}
+		// GRANT only warns where the caller has some right, but may not give this one.
+		if missing := missingRights(has); len(missing) > 0 {
+			return fmt.Errorf("%w: %s", errNotToGive, printable(missing))
 		}
 		// The list leaves this one out, because everyone may have it.
 		var opens bool

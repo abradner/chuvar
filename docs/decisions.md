@@ -56,6 +56,47 @@ only copies of the root key, and the latch stays unset.
 
 ---
 
+## 2026-12-24 — How a tripwire stops `apiserver`, and the first thing that trips
+
+**When Postgres refuses one of `apiserver`'s own queries for lack of rights, `apiserver` destroys its keys, closes its
+listeners, records the event, and exits with a code of its own. Whoever holds its database password can keep the event from being
+recorded: the keys are gone and chuvar is down, but there may be no record.**
+
+**Context.** "Tripwires" (2026-12-22) decided what stops chuvar and in which order. This builds the stopping, and the signal that
+needs no watching connection. Foreign connections come next.
+
+**What was decided.**
+- *Only the tripwire ends the process,* short of `kill -9` and a crash. An error on the way, such as that of a listener that it has just closed, or a Ctrl-C would otherwise end it before the
+  event is recorded. A log that nobody reads doesn't hold it up. A reason that comes later replaces an ordinary error, never an event.
+- *The keys go first.* Destroying one waits for a sealing or opening in progress, and never for the database. The custody key goes right after the unlock, and not
+  only once the older rows are sealed.
+- *The listeners close right after them.* The facts are still readable in the database, so `apiserver` would otherwise go on serving them
+  while it records.
+- *The record has a connection of its own,* there from the start, that sets every setting it relies on. Whoever has the password can leave settings on the role.
+  It tries again for as long as Postgres answers, for up to three minutes, and gives up ten to twenty seconds after Postgres has stopped answering.
+- *`-acknowledge all` waits two minutes for its answer.* It locks the record while it asks, and an event has to outlast that.
+- *The exit code says what is on record:* 3 if an event keeps chuvar down, 4 if an attack is suspected but the event may be missing.
+- *`apiserver` does not start if a right is missing* that the migrations give it. It would start, and trip at the first query that needs it.
+- *It looks at the record once more, right before it listens.* The unlock can take a person a while.
+
+**Rejected alternatives.**
+- *A note in a local file when the event can't be recorded.* It would be a second record, to protect and to clear.
+- *Checking each query where it runs.* pgx reports every error of Postgres in one place, so no query can be forgotten.
+
+**Accepted costs.**
+- With `apiserver`'s password one can change that password and end every session of the role, over and over. The connection that is kept ready and the
+  repeated tries make that harder, not impossible. Only the log and exit code 4 tell then.
+- If the answer to a recorded event is lost, it is recorded twice, and each needs its acknowledgement.
+- Taking a right away from `chuvar_app` while `apiserver` runs stops it, also when the owner does it by mistake.
+- A trip can take up to five minutes to end the process.
+
+**What changes in the entry of 2026-12-22.** No advisory lock yet: only the login trigger would read it, so it comes with that. `brokerd` isn't told to destroy
+its signing key yet. That comes when `brokerd` makes the same checks.
+
+**Status:** standing. Tracked in issue #84.
+
+---
+
 ## 2026-12-24 — Addition: what the check on the tripwire events also refuses, and that it looks once
 
 **`apiserver` also stays down if the table of events is `UNLOGGED`, or has a parent or a child table. And it looks once,

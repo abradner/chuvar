@@ -273,7 +273,7 @@ func TestNewWebAuthn_OriginWithNoHostIsABootError(t *testing.T) {
 func TestRun_HardensTheProcessFirst(t *testing.T) {
 	const childEnv = "CHUVAR_APISERVER_TEST_HARDEN_CHILD"
 	if os.Getenv(childEnv) == "1" {
-		if err := run(); err == nil {
+		if err := run(newTripwire(os.Exit)); err == nil {
 			t.Fatal("run() succeeded without DATABASE_URL")
 		}
 		assertNonDumpable(t)
@@ -302,21 +302,21 @@ func clearCustodyEnv(t *testing.T) {
 // nothing. These cases stop before the database is touched.
 func TestOpenSealedStore_UsesTheConfiguredBackend(t *testing.T) {
 	clearCustodyEnv(t)
-	if _, err := openSealedStore(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_BACKEND is not set") {
+	if _, err := openSealedStore(context.Background(), nil, newTripwire(nil)); err == nil || !strings.Contains(err.Error(), "CHUVAR_CUSTODY_BACKEND is not set") {
 		t.Errorf("unconfigured: error = %v, want a refusal naming CHUVAR_CUSTODY_BACKEND", err)
 	}
 
 	t.Setenv("CHUVAR_CUSTODY_BACKEND", "file")
 	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
 	t.Setenv("CHUVAR_CUSTODY_FILE", filepath.Join(t.TempDir(), "missing.key"))
-	if _, err := openSealedStore(context.Background(), nil); !errors.Is(err, custody.ErrNoKeyFile) || !strings.Contains(err.Error(), "vault init") {
+	if _, err := openSealedStore(context.Background(), nil, newTripwire(nil)); !errors.Is(err, custody.ErrNoKeyFile) || !strings.Contains(err.Error(), "vault init") {
 		t.Errorf("missing file: error = %v, want ErrNoKeyFile and what to run", err)
 	}
 
 	// A key created here would open nothing and be left lying where the real one
 	// belongs.
 	t.Setenv("CHUVAR_CUSTODY_CREATE", "1")
-	if _, err := openSealedStore(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "unset CHUVAR_CUSTODY_CREATE") {
+	if _, err := openSealedStore(context.Background(), nil, newTripwire(nil)); err == nil || !strings.Contains(err.Error(), "unset CHUVAR_CUSTODY_CREATE") {
 		t.Errorf("create: error = %v, want a refusal", err)
 	}
 	if _, err := os.Stat(os.Getenv("CHUVAR_CUSTODY_FILE")); err == nil {
@@ -359,13 +359,13 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 	t.Setenv("CHUVAR_CUSTODY_ALLOW_UNSEALED", "1")
 	enrolled := useKeyFile("enrolled.key")
 
-	if _, err := openSealedStore(ctx, pool); !errors.Is(err, store.ErrVaultNotInitialised) || !strings.Contains(err.Error(), "vault init") {
+	if _, err := openSealedStore(ctx, pool, newTripwire(nil)); !errors.Is(err, store.ErrVaultNotInitialised) || !strings.Contains(err.Error(), "vault init") {
 		t.Fatalf("before init: error = %v, want ErrVaultNotInitialised and what to run", err)
 	}
 	if err := st.InitVault(ctx, enrolled, "file", nil); err != nil {
 		t.Fatalf("InitVault() error = %v", err)
 	}
-	sealed, err := openSealedStore(ctx, pool)
+	sealed, err := openSealedStore(ctx, pool, newTripwire(nil))
 	if err != nil {
 		t.Fatalf("after init: error = %v", err)
 	}
@@ -373,8 +373,23 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 		t.Errorf("CreateReviewerToken() on the opened store: %v", err)
 	}
 
+	w, codes := stoppable()
+	w.arm(func(context.Context, string, string) (string, error) { return "id", nil })
+	tripped, err := openSealedStore(ctx, pool, w)
+	if err != nil {
+		t.Fatalf("opening it again: error = %v", err)
+	}
+	if len(w.cleanup) != 2 {
+		t.Errorf("%d things to do when it stops, want 2: the custody key, and the data keys", len(w.cleanup))
+	}
+	w.trip("refused_query", "")
+	exitCode(t, codes)
+	if _, err := tripped.CreateReviewerToken(ctx, "device", "another-token", "JBSWY3DPEHPK3PXP"); !errors.Is(err, custody.ErrKeyDestroyed) {
+		t.Errorf("after a trip: error = %v, want ErrKeyDestroyed", err)
+	}
+
 	useKeyFile("other.key")
-	if _, err := openSealedStore(ctx, pool); !errors.Is(err, store.ErrFactorNotEnrolled) || !strings.Contains(err.Error(), "vault status") {
+	if _, err := openSealedStore(ctx, pool, newTripwire(nil)); !errors.Is(err, store.ErrFactorNotEnrolled) || !strings.Contains(err.Error(), "vault status") {
 		t.Errorf("other key: error = %v, want ErrFactorNotEnrolled and what to run", err)
 	}
 }
@@ -417,7 +432,7 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 		t.Fatalf("inserting: %v", err)
 	}
 
-	if _, err := openSealedStore(ctx, pool); err != nil {
+	if _, err := openSealedStore(ctx, pool, newTripwire(nil)); err != nil {
 		t.Fatalf("with an older row: error = %v", err)
 	}
 	var sealed bool
@@ -427,7 +442,7 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE staged_diffs SET content = 'edited'`); err != nil {
 		t.Fatalf("updating: %v", err)
 	}
-	if st, err := openSealedStore(ctx, pool); st != nil || !errors.Is(err, store.ErrSealedCopyWrong) {
+	if st, err := openSealedStore(ctx, pool, newTripwire(nil)); st != nil || !errors.Is(err, store.ErrSealedCopyWrong) {
 		t.Fatalf("with a wrong copy: store = %v, error = %v; want ErrSealedCopyWrong", st, err)
 	}
 }
@@ -437,7 +452,7 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 func TestRun_StaysDownAfterATripwire(t *testing.T) {
 	const childEnv = "CHUVAR_APISERVER_TEST_TRIPWIRE_CHILD"
 	if os.Getenv(childEnv) == "1" {
-		if err := run(); err != nil {
+		if err := run(newTripwire(os.Exit)); err != nil {
 			t.Fatalf("run() error = %v", err)
 		}
 		return

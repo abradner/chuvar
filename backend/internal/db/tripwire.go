@@ -48,6 +48,9 @@ const (
 // without a word.
 var tripwireTimeout = 10 * time.Second
 
+// questionTime is how long an operator can take to answer while the record is locked. TripRecorder outlasts it (lockedTime).
+var questionTime = 2 * time.Minute
+
 // seesWhatIsNew lets each statement see what was committed before it, whatever the default of the role or the database is.
 var seesWhatIsNew = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
 
@@ -315,9 +318,8 @@ func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm fun
 		what := "There is no record of events."
 		if exists {
 			// Before looking, so that nothing is added to it unseen while the operator
-			// decides. Whoever tries has to wait, and then adds to the new table. An
-			// apiserver that gives up waiting records nothing, so once it writes events
-			// (issue #84) either it outlasts this question or the question gets a limit.
+			// decides. Whoever tries has to wait, and then adds to the new table. So the
+			// question has a limit, and a TripRecorder waits for longer than that.
 			to := pgx.Identifier{name}.Sanitize()
 			doubt := missingEvents(ctx, tx) // the next statement takes the rights away
 			if _, err := tx.Exec(ctx, `ALTER TABLE public.tripwire_events RENAME TO `+to); err != nil {
@@ -333,7 +335,7 @@ func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm fun
 			}
 			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s%s%s", name, doubt, parents, others, whatIsOpen(ctx, tx, name))
 		}
-		if err := confirm(what + "\nA new, empty record takes its place, and these events no longer keep chuvar from starting."); err != nil {
+		if err := inTime(confirm, what+"\nA new, empty record takes its place, and these events no longer keep chuvar from starting."); err != nil {
 			return err
 		}
 		// The migration's own file, so that the table is defined once.
@@ -350,6 +352,19 @@ func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm fun
 		_, err = tx.Exec(ctx, `INSERT INTO public.tripwire_events (signal, detail, acknowledged_at) VALUES ('record_set_aside', left($1, 1000), clock_timestamp())`, what)
 		return err
 	})
+}
+
+// inTime gives up on a question that nobody answers within questionTime. The question itself goes on, because nothing can
+// interrupt reading from a terminal: the program is about to end.
+func inTime(confirm func(shown string) error, shown string) error {
+	answer := make(chan error, 1)
+	go func() { answer <- confirm(shown) }()
+	select {
+	case err := <-answer:
+		return err
+	case <-time.After(questionTime):
+		return fmt.Errorf("no answer within %s, and nobody can record an event while this waits. Look into it first, then run the command again", questionTime)
+	}
 }
 
 // missingEvents is a warning if the record could have lost events, or nothing. It leaves the

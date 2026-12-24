@@ -70,7 +70,8 @@ Two rules fall out of it, operationally:
   elsewhere — never add a new root of trust to an agent-reachable environment.
 - **Tripwires are fail-closed.** When attack-shaped access is detected, the response is an
   outage — zeroize data-keys, seal, halt, require human re-unlock — never just a log line.
-  **Stated, not enforced yet:** nothing is detected today. What will count, and what will not be
+  **Only in part so far:** `apiserver` stops when Postgres refuses one of its own queries for lack of
+  rights. Foreign connections are not detected yet. What will count, and what will not be
   noticed, is in `docs/decisions.md`, 2026-12-22 (issue #84). The record is there: `apiserver`
   does not start while a `tripwire_events` row is unacknowledged, or while one could be missed.
   Never acknowledge one for the user. That is their decision, even if chuvar is down until then.
