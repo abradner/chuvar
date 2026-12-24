@@ -1,7 +1,9 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"testing"
 
@@ -76,30 +78,8 @@ func TestCheckSchema_DoesNotMigrate(t *testing.T) {
 // schema_migrations just by constructing the migrator, which is why this reads
 // the table directly — this test is the regression guard for that.
 func TestCheckSchema_CreatesNoTablesOnAVirginDatabase(t *testing.T) {
-	adminURL := testDatabaseURL(t)
 	ctx := context.Background()
-
-	admin, err := Open(ctx, adminURL)
-	require.NoError(t, err)
-	defer admin.Close()
-
-	const scratch = "chuvar_checkschema_probe"
-	_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+scratch)
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+scratch); err != nil {
-		t.Skipf("cannot create a scratch database (%v); skipping DDL probe", err)
-	}
-	t.Cleanup(func() {
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+scratch)
-	})
-
-	// Swap the database name by parsing, not by replacing a hard-coded substring:
-	// a DATABASE_URL pointing at any other database name would make the replace a
-	// no-op, and this probe would run against the migrated admin database instead
-	// of a virgin one — gutting the invariant it exists to guard.
-	u, err := ParseAddress(adminURL)
-	require.NoError(t, err)
-	u.Path = "/" + scratch
-	probeURL := u.String()
+	probeURL := emptyDatabase(t)
 	probe, err := Open(ctx, probeURL)
 	require.NoError(t, err)
 	defer probe.Close()
@@ -112,4 +92,93 @@ func TestCheckSchema_CreatesNoTablesOnAVirginDatabase(t *testing.T) {
 	require.NoError(t, probe.QueryRow(ctx,
 		"SELECT count(*) FROM pg_tables WHERE schemaname = 'public'").Scan(&tables))
 	require.Zero(t, tables, "CheckSchema created %d table(s); it must issue no DDL", tables)
+}
+
+// emptyDatabase makes a database for one test, and returns its address.
+func emptyDatabase(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	adminURL := testDatabaseURL(t)
+	admin, err := Open(ctx, adminURL)
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+
+	const scratch = "chuvar_checkschema_probe"
+	_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+scratch)
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+scratch); err != nil {
+		t.Skipf("cannot create a scratch database (%v)", err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+scratch)
+	})
+
+	// Swap the database name by parsing, not by replacing a hard-coded substring:
+	// a DATABASE_URL pointing at any other database name would make the replace a
+	// no-op, and the test would run against the migrated admin database instead
+	// of a virgin one — gutting the invariant it exists to guard.
+	u, err := ParseAddress(adminURL)
+	require.NoError(t, err)
+	u.Path = "/" + scratch
+	return u.String()
+}
+
+// Older versions kept chuvar's tables in a schema named after the role, if there was one.
+func TestOpen_RefusesWhenChuvarsTablesAreElsewhere(t *testing.T) {
+	ctx := context.Background()
+	url := emptyDatabase(t)
+	owner, err := open(ctx, url)
+	require.NoError(t, err)
+	t.Cleanup(owner.Close)
+	refused := func(schema string) {
+		t.Helper()
+		_, err := Open(ctx, url)
+		require.ErrorIs(t, err, ErrElsewhere)
+		require.ErrorContains(t, err, schema)
+		err = Migrate(url)
+		require.ErrorIs(t, err, ErrElsewhere)
+		require.ErrorIs(t, err, ErrNothingDone)
+		var there int
+		require.NoError(t, owner.QueryRow(ctx, `SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace`).Scan(&there))
+		require.Zero(t, there)
+	}
+	accepted := func(warning string) {
+		t.Helper()
+		var log bytes.Buffer
+		before := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+		defer slog.SetDefault(before)
+		pool, err := Open(ctx, url)
+		require.NoError(t, err)
+		pool.Close()
+		if warning == "" {
+			require.Empty(t, log.String())
+		}
+		require.Contains(t, log.String(), warning)
+	}
+	const warning = `another schema has tables like chuvar's`
+
+	// Another program's tables are not chuvar's, whatever keeps its version.
+	execAll(t, owner, `CREATE SCHEMA "Old"`, `CREATE TABLE "Old".schema_migrations (version bigint, dirty boolean)`, `CREATE TABLE "Old".facts ()`)
+	accepted("")
+	execAll(t, owner, `DROP SCHEMA "Old" CASCADE`, `CREATE SCHEMA "Old"`)
+	first, err := migrationsFS.ReadFile("migrations/20260722234814_init.up.sql")
+	require.NoError(t, err)
+	execAll(t, owner, `CREATE EXTENSION vector SCHEMA "Old"`, `SET search_path = "Old"; `+string(first)+`; RESET search_path`)
+	refused(`"Old"`)
+
+	// Otherwise whoever can make a schema could keep chuvar from starting.
+	execAll(t, owner, `CREATE ROLE chuvar_test_other`)
+	t.Cleanup(func() {
+		execAll(t, owner, `DROP OWNED BY chuvar_test_other CASCADE`, `DROP ROLE chuvar_test_other`)
+	})
+	execAll(t, owner, `ALTER TABLE "Old".facts OWNER TO chuvar_test_other`)
+	accepted(warning)
+	execAll(t, owner, `ALTER TABLE "Old".facts OWNER TO CURRENT_USER`)
+	refused(`"Old"`)
+
+	// The other one can be a copy, or the one that was in use.
+	execAll(t, owner, `CREATE TABLE public.facts ()`)
+	accepted(warning)
+	execAll(t, owner, `DROP SCHEMA "Old" CASCADE`)
+	accepted("")
 }

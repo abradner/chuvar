@@ -40,14 +40,18 @@ func setOptions(cfg *pgx.ConnConfig) {
 // migrations — call Migrate separately so callers can control when schema changes
 // happen (e.g. skip it in tests that manage their own schema state).
 //
-// It returns ErrPlanted if someone but the owner has or can make things in public. Every program of
-// chuvar's connects here, so none runs anything on such a database.
+// It returns ErrPlanted if someone but the owner has or can make things in public, and ErrElsewhere if chuvar's
+// tables are in another schema. Every program of chuvar's connects here, so none runs anything on such a database.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	pool, err := open(ctx, databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkPlanted(ctx, pool); err != nil {
+	err = checkPlanted(ctx, pool)
+	if err == nil {
+		err = checkElsewhere(ctx, pool)
+	}
+	if err != nil {
 		pool.Close()
 		return nil, err
 	}

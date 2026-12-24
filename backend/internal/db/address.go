@@ -18,6 +18,9 @@ var (
 
 	errPasswordInOptions = errors.New("db: cannot connect. The reason is not shown, because DATABASE_URL has a password " +
 		"among its options, and an error may quote part of it. Put the password before the @ to see the reason")
+
+	errOtherVersionTable = errors.New("db: DATABASE_URL has the option x-migrations-table or x-migrations-table-quoted. " +
+		"chuvar keeps its version in public.schema_migrations, and checks no other table. Take the option out")
 )
 
 // checkAddress refuses an address that pgx cannot read, or whose password may end
@@ -36,8 +39,14 @@ func checkAddress(databaseURL string) error {
 		(strings.Contains(rest, "@") && !strings.Contains(beforePath, "@")) {
 		return ErrAddress
 	}
-	if _, err := pgx.ParseConfig(databaseURL); err != nil {
+	cfg, err := pgx.ParseConfig(databaseURL)
+	if err != nil {
 		return ErrAddress
+	}
+	for _, option := range []string{"x-migrations-table", "x-migrations-table-quoted"} {
+		if _, ok := cfg.RuntimeParams[option]; ok {
+			return errOtherVersionTable
+		}
 	}
 	return nil
 }

@@ -564,23 +564,51 @@ func TestOpen_DoesNotWaitForWhoeverCouldBecomeItsRole(t *testing.T) {
 	}
 }
 
+// onSecond calls then before the second time that query runs.
+type onSecond struct {
+	*pgxpool.Pool
+	query string
+	runs  int
+	then  func()
+}
+
+type onSecondTx struct {
+	pgx.Tx
+	of *onSecond
+}
+
+func (o *onSecond) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := o.Pool.Begin(ctx)
+	return onSecondTx{tx, o}, err
+}
+
+func (tx onSecondTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	if query == tx.of.query {
+		if tx.of.runs++; tx.of.runs == 2 {
+			tx.of.then()
+		}
+	}
+	return tx.Tx.Query(ctx, query, args...)
+}
+
 // A new name, or none, does not end a transaction.
 func TestOpen_WaitsForARoleThatIsRenamed(t *testing.T) {
 	ctx := context.Background()
 	before := plantedTimeout
-	plantedTimeout = time.Second
+	plantedTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { plantedTimeout = before })
 	admin, other := plantedDB(t)
 	execAll(t, admin, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
 	reading, err := other.Begin(ctx)
 	require.NoError(t, err)
 	defer reading.Rollback(ctx) //nolint:errcheck // nothing in it
-	opened := make(chan error, 1)
-	go func() { opened <- openAndClose(t) }()
-	time.Sleep(300 * time.Millisecond)
-	execAll(t, admin, `ALTER ROLE chuvar_test_other RENAME TO chuvar_test_renamed`)
-	defer execAll(t, admin, `ALTER ROLE chuvar_test_renamed RENAME TO chuvar_test_other`)
-	require.ErrorContains(t, <-opened, "chuvar_test_other (process ", "with the old name, so it had looked before")
+	waiting := &onSecond{Pool: admin, query: openSessions, then: func() {
+		execAll(t, admin, `ALTER ROLE chuvar_test_other RENAME TO chuvar_test_renamed`)
+	}}
+	err = checkPlanted(ctx, waiting)
+	require.GreaterOrEqual(t, waiting.runs, 2)
+	execAll(t, admin, `ALTER ROLE chuvar_test_renamed RENAME TO chuvar_test_other`)
+	require.ErrorContains(t, err, "chuvar_test_other (process ", "with the name it had at the first look")
 }
 
 // They cannot become the owner, and have the right to add things only through a role that can.

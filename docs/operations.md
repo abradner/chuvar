@@ -725,8 +725,13 @@ password, begin with "After someone had the owner's password", also above.
 
    ```sql
    ALTER DATABASE chuvar RENAME TO chuvar_damaged;
+   ALTER DATABASE chuvar_damaged ALLOW_CONNECTIONS false;
    CREATE DATABASE chuvar;
    ```
+
+   The second line closes the old database to everyone. Without it, every role that could use the old one still can. To look at it
+   later, run the same line with `true`, and close it again after that. A dump of all databases leaves a closed one out, and `pg_upgrade`
+   refuses while there is one.
 
    Then use the `pg_restore` command from "Restoring a dump on another server", above, and run `cmd/migrate` as the owner (step 5 shows
    how to give it the owner's address; leave out `-rewrite-sealed`). Point
@@ -972,7 +977,8 @@ transaction that is open: then someone may have the new passwords too. A role th
    database. If a role other than the owner ever owned anything of chuvar's, no check can tell what it left there: restore. The same goes for
    a role that could act as the owner, unless you gave it that yourself. "After someone had the owner's password", above, says how. Follow that instead of the rest of this.
 3. **Run `DATABASE_URL_FILE=~/.config/chuvar/owner.url go run ./cmd/migrate`.** It now lists what is already there, and whose it is. Go through steps 4 to 6 for
-   each, until it lists nothing. For `schema public belongs to`, use the table in step 2.
+   each, until it lists nothing. For `schema public belongs to`, use the table in step 2. **Don't run it if your version of chuvar kept its tables in another
+   schema:** see "When chuvar's tables are in another schema", below.
 
    **Never drop a table or a sequence, whoever it belongs to:** Postgres may do that at once, and what was in it is gone. Move it out of the way
    instead, as steps 5 and 6 show. For anything else that you drop in those steps, never add `CASCADE`, and never do what a `HINT` of Postgres's suggests. If Postgres refuses to drop
@@ -992,8 +998,8 @@ transaction that is open: then someone may have the new passwords too. A role th
    So are the function `chuvar_notify_grant_revoked` and the trigger `grants_notify_revoked` on `public.grants`.
 
    - *They belong to another role, and you restored this database from a dump:* that was done as the wrong role. Restore it again as the
-     owner, into an empty database. **Don't drop the present one:** the dump lacks whatever was stored after it was made. Rename it, as step 3 of
-     "If a key was stolen", below, shows, but to `chuvar_kept`. There are no tested steps for moving newer data over. If you need that data, or no longer
+     owner, into an empty database. **Don't drop the present one:** the dump lacks whatever was stored after it was made. Rename and close it, as step 3 of
+     "If a key was stolen", above, shows, but call it `chuvar_kept` in both lines. There are no tested steps for moving newer data over. If you need that data, or no longer
      have the dump, stop here, and leave chuvar stopped and the database as it is.
    - *They belong to another role otherwise, or the function is `not as chuvar made it`, or the trigger `is switched off` or `is missing`:* a role owned something of
      chuvar's. Restore, as "After someone had the owner's password", above, says. The exceptions: if the role is one of yours and should count as
@@ -1026,6 +1032,7 @@ transaction that is open: then someone may have the new passwords too. A role th
    | `trigger t on public.facts is not chuvar's` | `DROP TRIGGER t ON public.facts;` |
    | `table constraint c on mine.t ties a table outside public to public.facts` | `ALTER TABLE mine.t DROP CONSTRAINT c;` |
    | `table mine.t is outside public and a child of public.facts` | `ALTER TABLE mine.t NO INHERIT public.facts;` |
+   | the same, and Postgres answers `cannot change inheritance of a partition` | `ALTER TABLE public.my_table DETACH PARTITION mine.t;`. It keeps its rows, but queries on `my_table` no longer show them |
    | `event trigger e belongs to the_role` | `DROP EVENT TRIGGER e;`, as a superuser |
 
    `function mine.f() is used from public or by an event trigger` names what is used, not what uses it. `DROP FUNCTION mine.f();` says what does,
@@ -1033,7 +1040,8 @@ transaction that is open: then someone may have the new passwords too. A role th
    If it is a table that is used from public, restore, as "After someone had the owner's password", above, says.
 6. **Something that you don't know**: someone has the password of the role that owns it. Drop it, for example with
    `DROP FUNCTION public.f(text);` or `DROP TRIGGER t ON public.facts;`, or with a statement from the table in step 5. If it is a table, a view or a sequence, move it out of the way instead:
-   `CREATE SCHEMA quarantine;`, and `ALTER TABLE public.x SET SCHEMA quarantine;`, which also works for a view and a sequence. If a type can't be dropped because such a table uses it, move it too: `ALTER TYPE public.kind SET SCHEMA quarantine;`. Don't read from a table or view that you moved: that can run its owner's code.
+   `CREATE SCHEMA quarantine;`, and `ALTER TABLE public.x SET SCHEMA quarantine;`, which also works for a view and a sequence. Without a superuser, become the role that it belongs to for the second one, as step 5 shows, with `quarantine` for `mine`;
+   if Postgres refuses that, ask the company that hosts it. If a type can't be dropped because such a table uses it, move it too: `ALTER TYPE public.kind SET SCHEMA quarantine;`. Don't read from a table or view that you moved: that can run its owner's code.
    If you left out step 4 of "Shut everyone else out", do it now: whoever has that password must not get back in.
 7. **Do step 6 of "Shut everyone else out".** That lets the others back in and starts chuvar. If another section sent you
    here, only let the others back in.
@@ -1051,6 +1059,26 @@ break-in by someone with the owner's password: see "After someone had the owner'
 
 If it says that the last look at the database failed, nobody knows yet. Run the same command again: it looks first. If it then refuses because
 of the schema `public`, treat that as `SOMETHING CHANGED WHILE THIS RAN`.
+
+## When chuvar's tables are in another schema
+
+    db: chuvar's tables are not in the schema public, and it looks for them only there …. Nothing was changed. They are in old_schema
+
+Older versions put chuvar's tables in a schema named after the role that they connected as, if there was one, or in one that
+the address named. This version looks only in `public`. It would find nothing there, and `cmd/migrate` would start a second,
+empty store. So every program of chuvar's stops instead.
+
+**Go back to the version that you had.** Your data is untouched, and that version still works with it. There are no tested steps for moving
+the tables to `public` yet.
+
+If those tables are only an old copy and you want to start with an empty store, rename and close this database and make an empty one, as step 3
+of "If a key was stolen", above, shows, but call it `chuvar_kept` in both lines.
+
+**If chuvar only warns** that `another schema has tables like chuvar's`, it can't tell which ones you use. It goes on with `public`. That is right if the others are a
+copy. If your data is in the others, stop chuvar at once and go back to the version that you had. It warns when
+- `public` has chuvar's tables too, or
+- the others belong to a role that isn't the owner of the database, a superuser, or a role that may become one of them with `SET ROLE`. If `public` has none,
+  chuvar says that the database `has never been migrated`. **Don't run `cmd/migrate` then.** It would start an empty store.
 
 ## brokerd's signing key
 

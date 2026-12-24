@@ -79,7 +79,12 @@ from every role, but only in new databases.
 - *It waits only for roles that would gain by it.* Whoever can become the role that a program connects as gets no more rights from running
   something as that role. So the owner waits for everyone, but `apiserver` and `vault` don't wait for each other.
 - *`cmd/migrate` looks once more at the end.* That prevents nothing, but nobody then goes on without knowing.
-- *The connection has only `public` on its path.* By default a schema named after the role comes first.
+- *The connection has only `public` on its path.* By default a schema named after the role comes first. Older versions followed that, so chuvar's
+  tables can be in such a schema. If they are, and `public` has none, every program refuses and names the schema: otherwise `cmd/migrate`
+  would start a second, empty store. It refuses only for tables of whoever counts as the owner, because anyone who can make a schema could otherwise keep
+  chuvar from starting. For others, and if `public` has tables of chuvar's too, it only warns: they can be a copy. Nothing moves the tables.
+- *The version is only ever read from `public.schema_migrations`.* An address that names another table for the migrations' library
+  (`x-migrations-table`) is refused, because the check would not have looked at that one.
 
 **Rejected alternatives.**
 - *A safe search path in every query.* Each new query would have to remember it, the migrations' library cannot have it,

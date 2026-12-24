@@ -149,6 +149,19 @@ func TestAddress_NoReasonWithAPasswordAmongTheOptions(t *testing.T) {
 	}
 }
 
+// chuvar reads its version from public.schema_migrations only, and checks no other table.
+func TestAddress_NoOtherTableForTheVersion(t *testing.T) {
+	for _, option := range []string{"x-migrations-table=other", "x-migrations-table-quoted=true", "x-migrations-table="} {
+		address := "postgres://u:markersecret@127.0.0.1:1/db?" + option
+		_, err := Open(context.Background(), address)
+		require.ErrorIs(t, err, errOtherVersionTable)
+		err = Migrate(address)
+		require.ErrorIs(t, err, errOtherVersionTable)
+		require.ErrorIs(t, err, ErrNothingDone)
+		require.NotContains(t, err.Error(), "markersecret")
+	}
+}
+
 func TestParseAddress_AcceptsWhatPostgresDoes(t *testing.T) {
 	for _, address := range []string{
 		"postgres://u:p%40%2F%23%3F%25@h:5432/db?sslmode=disable&application_name=a%40b",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,12 @@ import (
 // with the rights of whoever is connected. A table or trigger would run its owner's code too.
 var ErrPlanted = errors.New(`other roles have, or can make, things in the schema public that chuvar could run with its own ` +
 	`rights (docs/operations.md, "When chuvar refuses because of the schema public")`)
+
+// ErrElsewhere means that chuvar's tables are in another schema than public, where older versions put them if the role
+// had a schema of its own name, or if the address named one. chuvar would not find them, and cmd/migrate would start a
+// second, empty store.
+var ErrElsewhere = errors.New(`chuvar's tables are not in the schema public, and it looks for them only there ` +
+	`(docs/operations.md, "When chuvar's tables are in another schema"). Nothing was changed. They are in`)
 
 // plantedTimeout is how long to wait for a transaction that may still add something.
 var plantedTimeout = 10 * time.Second
@@ -59,8 +66,9 @@ $function$
 	// The last part is for a service that may become the owner, and for whoever uses the owner's rights without
 	// that (INHERIT but not SET). Those can add things too, though no grant on public names them.
 	//
-	// makers are the roles that make chuvar's tables. A service's role is none, whatever defaults it gives itself. The company that hosts the database may have defaults for a
-	// superuser of its own, which nobody else can change and which do not touch those tables.
+	// makers are the roles that make chuvar's tables. A service's role is none, whatever defaults it gives itself. The
+	// company that hosts the database may have defaults for a superuser of its own, which nobody else can change and
+	// which do not touch those tables.
 	whoCanPlant = trusted + `, makers (oid) AS (
 		SELECT datdba FROM pg_database WHERE datname = current_database()
 		UNION SELECT oid FROM pg_roles WHERE rolname IN (session_user, current_user)
@@ -157,6 +165,15 @@ $function$
 	WHERE to_regclass('public.capability_grant_tokens') IS NOT NULL
 		AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid = to_regclass('public.grants') AND tgname = 'grants_notify_revoked')
 	ORDER BY 1`
+
+	// The tables are those of the first migration. Only a trusted role's are a reason to refuse: otherwise whoever can
+	// make a schema could keep chuvar from starting. Nor are they if public has some, because the others can be a copy.
+	elsewhere = trusted + `
+	SELECT quote_ident(nspname), bool_and(relowner IN (SELECT oid FROM trusted))
+		AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname = 'facts')
+	FROM pg_class JOIN pg_namespace n ON n.oid = relnamespace
+	WHERE relkind = 'r' AND nspname <> 'public' AND relname IN ('facts', 'fact_scopes', 'grants', 'grant_scopes', 'staged_diffs', 'audit_log')
+	GROUP BY nspname HAVING count(*) = 6 ORDER BY 1`
 )
 
 type beginner interface {
@@ -186,6 +203,35 @@ func checkPlanted(ctx context.Context, db beginner) error {
 		}
 	}
 	return refuseIf(ctx, db, planted)
+}
+
+// checkElsewhere returns ErrElsewhere if chuvar's tables are in another schema and not in public. If it cannot tell
+// whether those are the ones in use, it only warns.
+func checkElsewhere(ctx context.Context, db beginner) error {
+	type schema struct {
+		Name   string
+		Refuse bool
+	}
+	schemas, err := list(ctx, db, elsewhere, pgx.RowToStructByPos[schema])
+	if err != nil {
+		return err
+	}
+	var refuse, warn []string
+	for _, s := range schemas {
+		if s.Refuse {
+			refuse = append(refuse, s.Name)
+		} else {
+			warn = append(warn, s.Name)
+		}
+	}
+	if len(refuse) > 0 {
+		return fmt.Errorf("db: %w %s", ErrElsewhere, printable(refuse))
+	}
+	if len(warn) > 0 {
+		slog.Warn(`db: another schema has tables like chuvar's, and only those in public are used. If your data is in the other one, `+
+			`stop chuvar now (docs/operations.md, "When chuvar's tables are in another schema")`, "schemas", printable(warn))
+	}
+	return nil
 }
 
 // LookAgain returns ErrPlanted if someone has put something in public since a command checked and went to work. That
@@ -260,7 +306,7 @@ func list[T any](ctx context.Context, db beginner, query string, row pgx.RowToFu
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("db: looking for what other roles made in public: %w", err)
+		return nil, fmt.Errorf("db: looking at what is in the database: %w", err)
 	}
 	return list, nil
 }
