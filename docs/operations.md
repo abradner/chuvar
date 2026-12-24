@@ -1220,7 +1220,8 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    `chuvar_agent` or `chuvar_broker` does not exist on this server, take that name out of the command.
 
    If the message said that the table has a parent or a child, `\d+ public.tripwire_events_old` shows them. After `Inherits`: `ALTER TABLE public.tripwire_events_old NO INHERIT that_table;`.
-   After `Partition of`: `ALTER TABLE that_table DETACH PARTITION public.tripwire_events_old;`. chuvar never writes to a child table, so one can stay. If the message said that the table is
+   After `Partition of`: `ALTER TABLE that_table DETACH PARTITION public.tripwire_events_old;`. If that line ends with `DETACH PENDING`, an earlier
+   attempt was interrupted: put `FINALIZE` before the semicolon. chuvar never writes to a child table, so one can stay. If the message said that the table is
    unlogged: `ALTER TABLE public.tripwire_events_old SET LOGGED;`.
 
    Then make the new table:
