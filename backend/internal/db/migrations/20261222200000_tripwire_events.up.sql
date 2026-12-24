@@ -24,5 +24,5 @@ CREATE TABLE IF NOT EXISTS public.tripwire_events (
     acknowledged_at TIMESTAMPTZ
 );
 
-REVOKE ALL ON public.tripwire_events FROM chuvar_app;
+REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app CASCADE;
 GRANT SELECT, INSERT (signal, detail) ON public.tripwire_events TO chuvar_app;

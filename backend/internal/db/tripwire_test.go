@@ -438,6 +438,8 @@ func TestSetTripwireRecordAside(t *testing.T) {
 			var shown string
 			require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), func(s string) error { shown = s; return nil }))
 			require.Contains(t, shown, c.shown)
+			tooOpen := strings.HasPrefix(name, "apiserver can ") || name == "a view in its place"
+			require.Equal(t, tooOpen, strings.Contains(shown, "more than it should be"), shown)
 			mayMiss := strings.HasPrefix(name, "apiserver can ") || name == "a column gone" || name == "a view in its place"
 			require.Equal(t, mayMiss, strings.Contains(shown, "Events may be missing from it"), shown)
 			require.NoError(t, CheckTripwire(ctx, app), "chuvar still cannot start")
@@ -500,6 +502,37 @@ func TestSetTripwireRecordAside(t *testing.T) {
 		}()
 		require.ErrorContains(t, CheckTripwire(ctx, admin), "could acknowledge")
 		require.ErrorContains(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), yes), "could acknowledge")
+	})
+
+	// The old record is evidence, whoever had been given a right to it, and on whichever way.
+	t.Run("others may change it", func(t *testing.T) {
+		admin := tripwireDB(t)
+		app := connectAs(t, admin, "chuvar_app")
+		trip(t, admin, "foreign_connection")
+		execAll(t, admin, `GRANT SELECT, DELETE ON tripwire_events TO PUBLIC`, `GRANT UPDATE (signal) ON tripwire_events TO chuvar_broker`,
+			`GRANT TRUNCATE ON tripwire_events TO chuvar_app WITH GRANT OPTION`)
+		execAll(t, app, `GRANT TRUNCATE ON tripwire_events TO chuvar_agent`)
+		var shown string
+		require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), func(s string) error { shown = s; return nil }))
+		require.NoError(t, CheckTripwire(ctx, app))
+		kept := regexp.MustCompile(`tripwire_events_\d+_\d+`).FindString(shown)
+		require.NotEmpty(t, kept)
+		require.Contains(t, shown, "open to more than it should be (PUBLIC: DELETE; PUBLIC: SELECT; chuvar_agent: TRUNCATE; chuvar_app: TRUNCATE; chuvar_broker: UPDATE (signal))")
+		var others []string
+		require.NoError(t, admin.QueryRow(ctx, `SELECT array_agg(rolname::text) FROM pg_roles WHERE rolname LIKE 'chuvar\_%'
+			AND (has_table_privilege(oid, $1, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') OR has_any_column_privilege(oid, $1, 'SELECT, INSERT, UPDATE'))`, kept).Scan(&others))
+		require.Empty(t, others)
+	})
+
+	// Otherwise it would refuse the table that it has just made.
+	t.Run("new tables are open to everyone", func(t *testing.T) {
+		admin := tripwireDB(t)
+		execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT DELETE ON TABLES TO PUBLIC`)
+		t.Cleanup(func() {
+			execAll(t, admin, `ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE DELETE ON TABLES FROM PUBLIC`)
+		})
+		require.NoError(t, SetTripwireRecordAside(ctx, testDatabaseURL(t), yes))
+		require.NoError(t, CheckTripwire(ctx, connectAs(t, admin, "chuvar_app")))
 	})
 
 	t.Run("reading it takes forever", func(t *testing.T) {
@@ -633,5 +666,30 @@ func TestTripwireEventsDownMigration_WorksWithoutAWholeTable(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, dirty)
 		})
+	}
+}
+
+// If row security hides them, the owner sees an empty table, unless that is a superuser. One that
+// is empty goes.
+func TestTripwireEventsDownMigration_KeepsHiddenEvents(t *testing.T) {
+	admin := tripwireDB(t)
+	down, err := migrationsFS.ReadFile(strings.Replace(tripwireEventsFile, ".up.", ".down.", 1))
+	require.NoError(t, err)
+	ctx := context.Background()
+	for hide, want := range map[string]bool{
+		``: false,
+		`INSERT INTO tripwire_events (signal) VALUES ('foreign_connection'); ALTER TABLE tripwire_events ENABLE ROW LEVEL SECURITY; ALTER TABLE tripwire_events FORCE ROW LEVEL SECURITY`: true,
+	} {
+		tx, err := admin.Begin(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback(ctx) //nolint:errcheck // it only tries
+		for _, stmt := range []string{hide, `CREATE ROLE chuvar_test_owner; ALTER TABLE tripwire_events OWNER TO chuvar_test_owner; SET LOCAL ROLE chuvar_test_owner`, string(down)} {
+			_, err := tx.Exec(ctx, stmt)
+			require.NoError(t, err)
+		}
+		var kept bool
+		require.NoError(t, tx.QueryRow(ctx, `SELECT to_regclass('public.tripwire_events') IS NOT NULL`).Scan(&kept))
+		require.Equal(t, want, kept)
+		require.NoError(t, tx.Rollback(ctx))
 	}
 }

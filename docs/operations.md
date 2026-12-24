@@ -1172,9 +1172,12 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    It should belong to no role: take each away, for example with `REVOKE pg_write_all_data FROM chuvar_app;`. Then set the rights on the table right:
 
    ```sql
-   REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app;
+   REVOKE ALL ON public.tripwire_events FROM PUBLIC, chuvar_app, chuvar_agent, chuvar_broker CASCADE;
    GRANT SELECT, INSERT (signal, detail) ON public.tripwire_events TO chuvar_app;
    ```
+
+   Run the second line of the first block again. It should now show nobody but the owner and `chuvar_app`. If it shows another role, take its rights away in the same way:
+   `apiserver` does not check what other roles can do to this table, and one that can change or delete events can hide them.
 
    Until now, whoever had `apiserver`'s password could have deleted events without a trace. If you can't rule that out, do
    step 1 too. Then go on with step 5.
@@ -1190,7 +1193,8 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
 
    It does this also for a table that is damaged, missing or not the one chuvar made. It shows
    what is unacknowledged, if it can read that, and asks. Then the table is called
-   `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted.
+   `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted. Only the owner can still use the old table. If others could
+   before, it says who.
 
    If it can't show the events because of a trigger or a rule that you have already dropped, Postgres still remembers the trigger or rule:
    `VACUUM public.tripwire_events;` as the owner, and try again.
@@ -1198,8 +1202,11 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    the name `tripwire_events_old` is taken, use another. If Postgres doesn't run in the compose file, use your own `psql`, as the owner.
 
    ```bash
-   docker compose exec -T postgres psql -U chuvar -d chuvar -c "SET lock_timeout = '10s'; ALTER TABLE public.tripwire_events RENAME TO tripwire_events_old; REVOKE ALL ON public.tripwire_events_old FROM chuvar_app"
+   docker compose exec -T postgres psql -U chuvar -d chuvar -c "SET lock_timeout = '10s'; ALTER TABLE public.tripwire_events RENAME TO tripwire_events_old; REVOKE ALL ON public.tripwire_events_old FROM PUBLIC, chuvar_app, chuvar_agent, chuvar_broker CASCADE"
    ```
+
+   Then `\dp public.tripwire_events_old`, in `psql` as the owner, should show nobody but the owner. If it shows another role, take its rights away in the same way, so that
+   nobody can change the old events.
 
    If it says `lock timeout`, someone is using the table: do step 1 first. If the table is missing, leave this one out.
 

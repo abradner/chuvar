@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -280,10 +281,14 @@ func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm fun
 			// (issue #84) either it outlasts this question or the question gets a limit.
 			to := pgx.Identifier{name}.Sanitize()
 			doubt := missingEvents(ctx, tx) // the next statement takes the rights away
-			if _, err := tx.Exec(ctx, `ALTER TABLE public.tripwire_events RENAME TO `+to+`; REVOKE ALL ON public.`+to+` FROM chuvar_app`); err != nil {
+			if _, err := tx.Exec(ctx, `ALTER TABLE public.tripwire_events RENAME TO `+to); err != nil {
 				return err
 			}
-			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s", name, doubt, whatIsOpen(ctx, tx, name))
+			others, err := leaveToOwner(ctx, tx, name)
+			if err != nil {
+				return err
+			}
+			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s%s", name, doubt, others, whatIsOpen(ctx, tx, name))
 		}
 		if err := confirm(what + "\nA new, empty record takes its place, and these events no longer keep chuvar from starting."); err != nil {
 			return err
@@ -316,6 +321,41 @@ func missingEvents(ctx context.Context, tx pgx.Tx) string {
 		return fmt.Sprintf("Events may be missing from it: %v. ", err)
 	}
 	return ""
+}
+
+// leaveToOwner takes every right on a table from everyone but its owner. It returns a sentence about
+// those that chuvar had not given, because nothing else shows them afterwards, or nothing.
+func leaveToOwner(ctx context.Context, tx pgx.Tx, table string) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT CASE grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(rolname) END, privilege_type || coalesce(' (' || quote_ident(attname) || ')', '')
+		FROM pg_class c, LATERAL (SELECT relacl, NULL::name UNION ALL SELECT attacl, attname FROM pg_attribute WHERE attrelid = c.oid) a (acl, attname),
+			aclexplode(acl) LEFT JOIN pg_roles r ON r.oid = grantee
+		WHERE c.oid = $1::regclass AND grantee <> relowner AND (grantee = 0 OR rolname IS NOT NULL) ORDER BY 1, 2`, "public."+table)
+	if err != nil {
+		return "", err
+	}
+	var roles, others []string
+	var who, right string
+	if _, err := pgx.ForEachRow(rows, []any{&who, &right}, func() error {
+		if !slices.Contains(roles, who) {
+			roles = append(roles, who)
+		}
+		if who != "chuvar_app" || !slices.Contains([]string{"SELECT", "INSERT (signal)", "INSERT (detail)"}, right) {
+			others = append(others, who+": "+right)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	for _, who := range roles {
+		// CASCADE is for those to whom it had handed a right on.
+		if _, err := tx.Exec(ctx, `REVOKE ALL ON public.`+table+` FROM `+who+` CASCADE`); err != nil {
+			return "", err
+		}
+	}
+	if others == nil {
+		return "", nil
+	}
+	return fmt.Sprintf("It was open to more than it should be (%s), and is not any more. ", printable(others)), nil
 }
 
 // whatIsOpen gives up after a while, and leaves the transaction usable.
