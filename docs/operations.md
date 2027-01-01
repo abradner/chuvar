@@ -1603,29 +1603,19 @@ curl -X POST http://127.0.0.1:8080/api/tokens \
 
 ### Revoking a device
 
-**Each one-time code works once.** For the next action, wait for the next code, at most half a minute, or use a passkey. An action that fails doesn't use its code up, except that adding a passkey does so at its first step. If chuvar says that a code has been used and it wasn't you,
-someone has seen it and has that device's token: revoke the token. Such a try is in the audit log as `second_factor_reused`.
+**Each one-time code works once.** For the next action, wait for the next code, at most half a minute, or use a passkey. An action that fails doesn't use its code up, except that adding a passkey does so at its first step. If chuvar says that a code has been used,
+and you have used neither that one nor a later one on this device, someone has seen it and has the device's token: revoke the token. If it is your only device, that leaves only "Recovery: every enrolled device is lost", below. Such a try is in the audit log as `second_factor_reused`.
 
 If it says that the last code is from the future, look at the clock of this computer first.
 
 - **It is behind:** put it right. That is all.
-- **It was ahead when you used that code:** make sure that it is right now. A passkey works at once, and the device's codes work again by
-  themselves when the time of its last code has passed. The list below shows that time.
-- **Neither:** someone has changed the database. Follow "Shut everyone else out", above, and don't reset anything here.
-
-**Only if the clock was ahead,** that time is too far off and you have no passkey: let that one device start afresh. Somebody who has the
-device's token and saw the codes that it used while the clock was ahead can then use each of them once more, when its time comes.
-
-Send a code from the device once more, so that the newest refusal is its own. Then, in `psql` as the owner of the database, look up the
-device, check that `refused_at` is the moment when you sent the code, and reset it by its id, not by its label: two devices can have the
-same label, and others may also have a last code in the future. On the wrong device, a code that was just used would work again.
-
-```sql
-SELECT a.created_at AS refused_at, t.id, t.label, to_timestamp(t.last_code_step * 30) AS last_code
-FROM audit_log a JOIN reviewer_tokens t ON t.id::text = a.detail->>'token_id'
-WHERE a.event_type = 'second_factor_ahead' AND a.created_at <= now() ORDER BY a.created_at DESC LIMIT 5;
-UPDATE reviewer_tokens SET last_code_step = 0 WHERE id = 'the id from the first line';
-```
+- **It was ahead when you used that code:** make sure that it is right now. The device's codes work again by themselves a minute
+  after the time that it showed then. The list at the end of this part has that time, at `second_factor_used`
+  (in UTC, if the database runs in Docker). If you can't wait:
+  1. Use a passkey, if you have one. That works at once.
+  2. Or add this device again from another one whose codes still work ("Adding another device", above). Only then revoke its old entry.
+  3. If you have neither, and the time is too far off to wait for, only "Recovery: every enrolled device is lost", below, is left.
+- **Neither:** someone has changed the database. Follow "Shut everyone else out", above.
 
 **After five wrong codes within 24 hours a token has to wait** before its next one counts: a minute, then twice as long after each further wrong code, up to an hour. Until then the answer is `429`, even to the right code. Each
 wrong code is forgotten after 24 hours. A right one doesn't clear the others, and neither does restarting `apiserver`.

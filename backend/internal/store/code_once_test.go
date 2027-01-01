@@ -148,7 +148,7 @@ func TestCodesWorkOnce_AfterTheClockJumpedBack(t *testing.T) {
 	require.ErrorIs(t, try(), ErrCodeClock)
 	require.Empty(t, auditRows(t, pool, "second_factor_reused"), "the guide calls that a theft")
 	require.Len(t, auditRows(t, pool, "second_factor_ahead"), 1)
-	_, err = pool.Exec(ctx, `UPDATE reviewer_tokens SET last_code_step = 0 WHERE label = 'phone'`) // as the guide says
+	_, err = pool.Exec(ctx, `UPDATE reviewer_tokens SET last_code_step = $1`, time.Now().Unix()/30-2) // time has caught up
 	require.NoError(t, err)
 	require.NoError(t, try())
 }

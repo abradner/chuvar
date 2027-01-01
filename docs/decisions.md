@@ -37,8 +37,9 @@ they ever appear to disagree, the newer dated entry wins.
 - *The action's own transaction marks the code as used.* If the action fails, the code still works. Of two requests with the same code, only one is carried out. Adding a passkey takes two requests, and
   the first one uses the code up, whatever becomes of the second.
 - *One place does it:* `Store.begin`, where every transaction starts that a request can cause. A test tries each route that takes a code.
-- *A step from the future stops that device's codes* until time catches up or the owner of the database resets it. The clock was ahead then or is behind now, or someone changed the database. To ignore
-  the step would let codes work again. A reset does that too: the codes used while the clock was ahead work once more when their time comes.
+- *A step from the future stops that device's codes* until time catches up. The clock was ahead then or is behind now, or someone changed the
+  database. To ignore the step would let codes work again, and so would a way to reset it. So there is none: a passkey or another device helps
+  at once, and otherwise the recovery for lost devices.
 - *A code that was used before is recorded* as `second_factor_reused`. It counts as neither wrong nor right.
 
 **Rejected alternatives.**
