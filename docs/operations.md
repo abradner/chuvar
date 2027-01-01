@@ -1613,15 +1613,18 @@ If it says that the last code is from the future, look at the clock of this comp
   themselves when the time of its last code has passed. The list below shows that time.
 - **Neither:** someone has changed the database. Follow "Shut everyone else out", above, and don't reset anything here.
 
-**Only if the clock was ahead,** that time is too far off and you have no passkey: let that one device start afresh, in `psql` as the owner
-of the database. Somebody who has the device's token and saw the codes that it used while the clock was ahead can then use each of them once
-more, when its time comes. Reset the device by its id, not by its label: two devices can have the same label, and a code that the other one
-has just used would work again. It is the one whose last code is in the future:
+**Only if the clock was ahead,** that time is too far off and you have no passkey: let that one device start afresh. Somebody who has the
+device's token and saw the codes that it used while the clock was ahead can then use each of them once more, when its time comes.
+
+Send a code from the device once more, so that the newest refusal is its own. Then, in `psql` as the owner of the database, look up the
+device, check that `refused_at` is the moment when you sent the code, and reset it by its id, not by its label: two devices can have the
+same label, and others may also have a last code in the future. On the wrong device, a code that was just used would work again.
 
 ```sql
-SELECT id, label, created_at, to_timestamp(last_code_step * 30) AS last_code FROM reviewer_tokens
-WHERE revoked_at IS NULL AND last_code_step > 0 ORDER BY last_code_step DESC;
-UPDATE reviewer_tokens SET last_code_step = 0 WHERE id = 'the id from that list';
+SELECT a.created_at AS refused_at, t.id, t.label, to_timestamp(t.last_code_step * 30) AS last_code
+FROM audit_log a JOIN reviewer_tokens t ON t.id::text = a.detail->>'token_id'
+WHERE a.event_type = 'second_factor_ahead' AND a.created_at <= now() ORDER BY a.created_at DESC LIMIT 5;
+UPDATE reviewer_tokens SET last_code_step = 0 WHERE id = 'the id from the first line';
 ```
 
 **After five wrong codes within 24 hours a token has to wait** before its next one counts: a minute, then twice as long after each further wrong code, up to an hour. Until then the answer is `429`, even to the right code. Each
