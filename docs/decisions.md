@@ -27,6 +27,26 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2027-01-01 — One second factor can approve several proposals, if each is named
+
+**`POST /api/staged-diffs/approve` takes up to 20 proposals by id. All of them become facts, or none does.**
+
+**Context.** Each approval takes a second factor. An agent that proposes ten facts at a time makes that ten codes, and people who are asked that often stop reading.
+
+**What was decided.**
+- *Each proposal is named.* There is no "approve all that are pending": one could have come in that nobody has read. For the same reason the page has a box for each proposal, and none for all of them.
+- *All or none.* If one can't be approved, the answer names it and nothing changes, so nobody has to find out how far it got.
+- *At most 20.* More than that, and nobody has read them.
+- *Each leaves an audit entry of its own,* as when it is approved alone.
+
+**Rejected alternative.** A second factor that counts for some minutes. It would also cover what nobody had looked at yet.
+
+**Accepted cost.** chuvar can't tell whether somebody has read what they tick.
+
+**Status:** standing.
+
+---
+
 ## 2027-01-01 — Wrong codes are limited, and every change of who may act is in the audit log
 
 **After five wrong one-time codes within 24 hours a token has to wait, longer after each further one, up to an hour. Creating and revoking reviewer and

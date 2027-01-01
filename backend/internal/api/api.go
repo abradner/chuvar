@@ -139,6 +139,7 @@ func (a *API) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/staged-diffs", a.listStagedDiffs)
 	mux.HandleFunc("POST /api/staged-diffs/{id}/approve", a.requireStrongFactor(a.approveStagedDiff))
+	mux.HandleFunc("POST /api/staged-diffs/approve", a.requireStrongFactor(a.approveStagedDiffs))
 	mux.HandleFunc("POST /api/staged-diffs/{id}/reject", a.rejectStagedDiff)
 	mux.HandleFunc("GET /api/facts/{id}", a.getFact)
 	mux.HandleFunc("GET /api/grants", a.listGrants)
@@ -239,6 +240,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 type errorResponse struct {
 	Error string `json:"error"`
+	// DiffID is the proposal that kept an approval from going through, if it was one.
+	DiffID string `json:"diff_id,omitempty"`
 }
 
 // writeError reports a client-input problem. Only for messages this package

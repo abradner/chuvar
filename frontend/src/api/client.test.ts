@@ -71,6 +71,22 @@ describe("api client", () => {
     expect(init.body).toBeUndefined();
   });
 
+  it("names each proposal in approveStagedDiffs, and keeps the code out of the body", async () => {
+    const fetchMock = mockFetchOnce({ ok: true, status: 200, json: async () => ({}) });
+    await api.approveStagedDiffs(["diff-1", "diff-2"], { totpCode: "123456" });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/api\/staged-diffs\/approve$/);
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ ids: ["diff-1", "diff-2"] });
+    expect((init.headers as Record<string, string>)["X-Chuvar-TOTP-Code"]).toBe("123456");
+  });
+
+  it("says which proposal an error is about", async () => {
+    mockFetchOnce({ ok: false, status: 409, statusText: "Conflict", json: async () => ({ error: "no", diff_id: "diff-2" }) });
+    await expect(api.approveStagedDiffs(["diff-2"], {})).rejects.toMatchObject({ status: 409, message: "no", diffId: "diff-2" });
+  });
+
   it("sends the TOTP code as a header on approveStagedDiff, not the request body", async () => {
     const fetchMock = mockFetchOnce({ ok: true, status: 200, json: async () => ({}) });
     await api.approveStagedDiff("diff-1", { totpCode: "123456" });
