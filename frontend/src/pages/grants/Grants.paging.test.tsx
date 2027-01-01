@@ -502,6 +502,122 @@ describe("GrantsPage with a list that is long, changing or failing", () => {
       expect(row(2).getByText(/revoked/)).toBeInTheDocument();
     });
 
+    it("shows a revocation although the newer list hasn't got to that grant", async () => {
+      db = [grant(1), grant(2), grant(3), grant(4)];
+      answerAtOnce();
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s4");
+      await click(button("Load more"));
+      let revoked: () => void = () => {};
+      vi.mocked(api.revokeGrant).mockReturnValueOnce(new Promise((resolve) => (revoked = () => resolve(undefined))));
+      await click(row(1).getByRole("button", { name: "Revoke" }));
+      await click(row(4).getByRole("button", { name: "Revoke" }));
+      expect(rows()).toHaveLength(2);
+
+      failToList();
+      await act(async () => revoked());
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      // Where it belongs: below the newer ones.
+      expect(rows()).toHaveLength(3);
+      expect(rows()[2]).toContain("agent-a.s1");
+      expect(row(1).getByText(/revoked/)).toBeInTheDocument();
+
+      // Loading it again, and more of it, doesn't bring that grant twice.
+      answerAtOnce();
+      await click(button("Reload from the top"));
+      expect(status()).toBe("2 grants loaded. There are older ones.");
+      await click(button("Load more"));
+      expect(rows()).toHaveLength(4);
+    });
+
+    it.each(["Renew", "Revoke"])("shows what came of it although no list has come since (%s)", async (name) => {
+      db = [grant(1)];
+      answerAtOnce();
+      let answered: () => void = () => {};
+      const expires_at = "2099-01-01T00:00:00Z";
+      vi.mocked(api.renewGrant).mockReturnValue(
+        new Promise((resolve) => (answered = () => resolve({ ...grant(1), expires_at }))),
+      );
+      if (name === "Revoke") {
+        vi.mocked(api.revokeGrant).mockReturnValue(new Promise((resolve) => (answered = () => resolve(undefined))));
+      }
+      vi.mocked(window.prompt).mockReturnValueOnce("30");
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s1");
+      await click(button(name));
+      failToList();
+      const field = screen.getByLabelText("Subject");
+      await userEvent.type(field, "x{Backspace}");
+      await waitFor(() => expect(status()).toBe(""));
+      expect(rows()).toEqual([]);
+
+      await act(async () => answered());
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      expect(rows()).toHaveLength(1);
+      expect(rows()[0]).toContain(name === "Revoke" ? "revoked" : `expires ${new Date(expires_at).toLocaleString()}`);
+
+      // But under no other subject.
+      await userEvent.type(field, "x");
+      expect(rows()).toEqual([]);
+    });
+
+    it.each(["Renew", "Revoke"])("puts what came of it under no other subject (%s)", async (name) => {
+      db = [grant(1), grant(1, "agent-ax")];
+      answerAtOnce();
+      let answered: () => void = () => {};
+      vi.mocked(api.renewGrant).mockReturnValue(new Promise((resolve) => (answered = () => resolve(grant(1)))));
+      if (name === "Revoke") {
+        vi.mocked(api.revokeGrant).mockReturnValue(new Promise((resolve) => (answered = () => resolve(undefined))));
+      }
+      vi.mocked(window.prompt).mockReturnValueOnce("30");
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s1");
+      await click(button(name));
+      failToList();
+      await userEvent.type(screen.getByLabelText("Subject"), "x");
+      await act(async () => answered());
+      expect(await screen.findByText("could not list grants")).toBeInTheDocument();
+      expect(rows()).toEqual([]);
+    });
+
+    it("keeps showing each grant that was revoked here as revoked, whatever a list says", async () => {
+      db = [grant(1), grant(2)];
+      answerAtOnce();
+      // The lists stay as they were before.
+      vi.mocked(api.revokeGrant).mockResolvedValue(undefined);
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s2");
+      for (const n of [2, 1]) await click(row(n).getByRole("button", { name: "Revoke" }));
+      await waitFor(() => expect(status()).toMatch(/loaded\./));
+      for (const n of [2, 1]) expect(row(n).getByText(/revoked/)).toBeInTheDocument();
+    });
+
+    it("keeps a grant revoked that is still being created when the list is gone", async () => {
+      db = [];
+      answerAtOnce();
+      let created: (g: Grant) => void = () => {};
+      vi.mocked(api.createGrant).mockImplementation(() => {
+        db.push(grant(1));
+        return new Promise((resolve) => (created = resolve));
+      });
+      render(<GrantsPage />);
+      await screen.findByText("No grants for this subject.");
+      await userEvent.type(screen.getByLabelText(/Scopes/), "x");
+      await click(button("Create grant"));
+      const thereAndBack = () => userEvent.type(screen.getByLabelText("Subject"), "x{Backspace}");
+      await thereAndBack();
+      await screen.findByText("agent-a.s1");
+      await click(button("Revoke"));
+      failToList();
+      await thereAndBack();
+      await waitFor(() => expect(rows()).toEqual([]));
+
+      await act(async () => created(grant(1)));
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      expect(row(1).getByText(/revoked/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+    });
+
     it("doesn't make a grant active again that a newer list says is revoked", async () => {
       db = [grant(1)];
       answerWhenTold();

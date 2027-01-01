@@ -46,7 +46,7 @@ export function useGrants() {
   // that's now stale: usePagedList's for the grants, and for the requests the one
   // below, which runs again when refreshKey changes.
   const [refreshKey, setRefreshKey] = useState(0);
-  const { items: grants, reload, ...list } = usePagedList(
+  const { items, reload, ...list } = usePagedList(
     (cursor, signal) => api.listGrants(subject.trim(), cursor, signal),
     subject.trim(),
   );
@@ -55,10 +55,20 @@ export function useGrants() {
     setRefreshKey((k) => k + 1);
   };
 
-  // The newest grant goes on top, but only of the list of its own subject, and not
-  // if that was answered late enough to have it already.
-  const withNew = (grant: Grant) => (shown: Grant[], shownSubject: string) =>
-    grant.subject !== shownSubject || shown.some((g) => g.id === grant.id) ? shown : [grant, ...shown];
+  // When each grant was revoked here. Nothing makes a revoked grant active again,
+  // so this holds over whatever a list or a late answer says of it.
+  const [revokedHere, setRevokedHere] = useState<Record<string, string>>({});
+  const grants = items.map((g) => (revokedHere[g.id] ? { ...g, active: false, revoked_at: revokedHere[g.id] } : g));
+
+  // Puts in a grant that the API has confirmed, if the list of its subject is
+  // shown and hasn't got it: above the first one that isn't newer. Only for
+  // `refresh`: the list makes no claim about what comes after its rows until it
+  // has loaded again, and then these rows are gone.
+  const including = (grant: Grant) => (shown: Grant[], shownSubject: string) => {
+    if (grant.subject !== shownSubject || shown.some((g) => g.id === grant.id)) return shown;
+    const below = shown.findIndex((g) => Date.parse(g.created_at) <= Date.parse(grant.created_at));
+    return below < 0 ? [...shown, grant] : [...shown.slice(0, below), grant, ...shown.slice(below)];
+  };
 
   // Waits for a change that has been sent. If it fails, everything is loaded
   // again when the change may have been made all the same (no answer, a server
@@ -107,7 +117,7 @@ export function useGrants() {
         // An approval creates a real grant, which may belong to the subject
         // currently shown below — refresh that list too.
         const sentAt = tick();
-        refresh(withNew(await sent(api.approveGrantRequest(id, factor))), sentAt);
+        refresh(including(await sent(api.approveGrantRequest(id, factor))), sentAt);
       } else {
         await sent(api.denyGrantRequest(id));
         refresh();
@@ -121,14 +131,15 @@ export function useGrants() {
   };
 
   const revoke = async (id: string) => {
+    const grant = grants.find((g) => g.id === id);
     lock(id);
     setError(null);
     try {
       await sent(api.revokeGrant(id));
-      // The API answers without the grant, so the time is this browser's until the list is there.
-      const revoked_at = new Date().toISOString();
-      // No sentAt: nothing makes a revoked grant active again, so this holds for a newer list too.
-      refresh((shown) => shown.map((g) => (g.id === id ? { ...g, active: false, revoked_at } : g)));
+      // The API answers without the grant, so the time is this browser's, and the
+      // rest is as it was shown. No sentAt: a revocation shows in a newer list too.
+      setRevokedHere((prev) => ({ ...prev, [id]: new Date().toISOString() }));
+      refresh(grant && including(grant));
     } catch (e) {
       // With the subject of the grant, which may no longer be the one shown.
       setError(`${subject.trim()}: ${e instanceof ApiError ? e.message : String(e)}`);
@@ -159,7 +170,7 @@ export function useGrants() {
       if (factor === null) return;
       const sentAt = tick();
       const renewed = await sent(api.renewGrant(id, minutes * 60, factor));
-      refresh((shown) => shown.map((g) => (g.id === id ? renewed : g)), sentAt);
+      refresh((...shown) => including(renewed)(...shown).map((g) => (g.id === id ? renewed : g)), sentAt);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
     } finally {
@@ -218,7 +229,7 @@ export function useGrants() {
       const factor = await promptSecondFactor("create this grant");
       if (factor === null) return false;
       const sentAt = tick();
-      refresh(withNew(await sent(api.createGrant(subject.trim(), scopes, depth, factor, ttlSeconds))), sentAt);
+      refresh(including(await sent(api.createGrant(subject.trim(), scopes, depth, factor, ttlSeconds))), sentAt);
       return true;
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
