@@ -44,7 +44,11 @@ done
 # reliably bring them down. Without this, a tag someone else already published
 # passes the local check, `git tag` succeeds, and the push fails — leaving a
 # local tag behind that blocks the retry.
-git fetch origin main --tags --quiet
+git fetch origin main --tags --quiet || {
+  echo "Can't fetch main and the tags from origin. If git says nothing above, a tag here" >&2
+  echo "isn't the one of that name on origin: run 'git fetch origin --tags' to see which." >&2
+  exit 1
+}
 
 main_tip=$(git rev-parse origin/main)
 tag="v$(date -u +%Y%m%d%H%M)"
@@ -93,6 +97,56 @@ if bad=$(echo "$runs" | grep -Ev '^(success|skipped|neutral)\b') && [ -n "$bad" 
   exit 1
 fi
 echo "CI green on $main_tip."
+
+# CI compares each push to main with main before it, so a migration that landed
+# out of order fails one run, and the tip can be green again after that. Compare
+# with the last release too: a database that is at that release has to get every
+# migration in this one. New numbers have to be real dates, at most a day ahead:
+# a later one would come after every migration with a normal date, and once it is
+# released it stays.
+#
+# What this doesn't see: two migrations that are both new since the last release
+# and landed in the wrong order. A database that was migrated from main between
+# them misses one; a database at a release gets both.
+#
+# The last release is the newest name on origin. A tag that exists only here,
+# after a push that failed for example, was never a release. The new tag has to
+# sort after it, or the next release would be compared with the wrong one.
+last=$(git ls-remote --refs --tags origin |
+         sed -nE 's|^.*[[:space:]]refs/tags/(v[0-9]{12})$|\1|p' | sort | tail -n 1)
+if [ -n "$last" ] && ! [[ $tag > $last ]]; then
+  echo "The new tag, $tag, doesn't sort after the last release, $last. Either the clock" >&2
+  echo "here is slow, or that release has a time that is still to come. Refusing to tag." >&2
+  exit 1
+fi
+if [ -n "$last" ]; then there=$(git ls-tree -r --full-tree --name-only "refs/tags/$last"); fi
+
+if [ -z "$last" ]; then
+  echo "No release yet, so there is no order of migrations to keep."
+elif [[ $there != *.up.sql* ]]; then
+  # None anywhere. If they are only somewhere else, migration-order has to fail.
+  echo "The last release, $last, has no migrations, so there is no order to keep."
+else
+  # migration-order looks at a working tree, and the one here may be anything.
+  here=$(cd "$(dirname "$0")" && pwd)
+  git_dir=$(git rev-parse --absolute-git-dir)
+  tree=$(mktemp -d "${TMPDIR:-/tmp}/release-tag.XXXXXX")
+  trap 'rm -rf "$tree"' EXIT
+  git -C "$(git rev-parse --show-toplevel)" archive "$main_tip" | tar -x -C "$tree"
+  code=0
+  (cd "$tree" && GIT_DIR=$git_dir GIT_WORK_TREE=$tree "$here/migration-order" --since "$last") || code=$?
+  if [ "$code" -eq 1 ]; then
+    echo "That is $main_tip, compared with the last release, $last." >&2
+    echo "Repair it on main first. Refusing to tag." >&2
+    exit 1
+  elif [ "$code" -ne 0 ]; then
+    echo "So $main_tip can't be compared with the last release, $last," >&2
+    echo "and nothing is known to be wrong with the order on main. If origin didn't answer," >&2
+    echo "run this again. If the migrations have moved since that release, bin/migration-order" >&2
+    echo "has to know both folders. Refusing to tag." >&2
+    exit 1
+  fi
+fi
 
 echo "Tagging origin/main ($(git log -1 --oneline "$main_tip"))"
 echo "  tag: $tag"

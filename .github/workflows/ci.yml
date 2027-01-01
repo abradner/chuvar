@@ -96,6 +96,10 @@ jobs:
       - name: Test the check itself
         run: bin/test-migration-order
 
+      # It runs bin/migration-order too, so it belongs here.
+      - name: Test the checks before a release tag
+        run: bin/test-release-tag
+
   backend:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
