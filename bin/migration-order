@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Refuse a migration that doesn't sort after every migration already on main (#170).
+#
+# cmd/migrate applies only what is numbered above the version recorded in the
+# database. A lower number that lands later is never applied to a database that
+# was migrated in between, and nothing reports it.
+#
+# Usage: bin/migration-order [<base branch>]
+#        bin/migration-order --since <commit>
+#
+# The first form is for a branch. It compares the working tree, committed or
+# not, with main as origin has it now, and with the base branch as well if the
+# pull request is stacked on another one. The second is for a push to main: it
+# compares with main as it was before.
+#
+# What it can't see: what lands on main after it ran. Two pull requests can both
+# pass and then merge in the wrong order, so run it again right before a merge.
+#
+# The run on main after such a merge fails, but only that one: the next push
+# compares with a main that already has the bad order, and passes. bin/release-tag
+# looks at the tip alone, so it doesn't stop a release after that either. Whoever
+# sees `migrations` red on main has to repair the order; a green run after it
+# proves nothing.
+#
+# It leaves edits and deletions of merged migrations to review. AGENTS.md §4
+# rules edits out, but the followup PR of a stack has made them, and renumbering
+# a migration that landed out of order has to delete one.
+set -euo pipefail
+export LC_ALL=C # sort and comm have to agree on the order
+
+dir=backend/internal/db/migrations
+
+usage="Usage: bin/migration-order [<base branch>]
+       bin/migration-order --since <commit>"
+base=main
+since=
+case "${1-}" in
+  -h|--help) echo "$usage"; exit 0 ;;
+  --since)
+    if [ $# -ne 2 ] || [ -z "$2" ]; then echo "$usage" >&2; exit 2; fi
+    since=$2 ;;
+  *)
+    if [ $# -gt 1 ] || [[ ${1-} == -* ]]; then echo "$usage" >&2; exit 2; fi
+    base=${1:-main} ;;
+esac
+
+bad=false
+refuse() {
+  echo "${GITHUB_ACTIONS:+::error::}$*" >&2
+  bad=true
+}
+stop() {
+  refuse "$*"
+  exit 1
+}
+
+top=$(git rev-parse --show-toplevel)
+cd "$top"
+
+here=
+if [ -d "$dir" ]; then
+  # What db.go embeds with migrations/*.sql, which includes names with a dot first.
+  here=$(cd "$dir" && shopt -s nullglob dotglob && printf '%s\n' *.sql | sort)
+fi
+[ -n "$here" ] || stop "No migrations in $dir. If they moved, change bin/migration-order with them."
+
+# These are wrong whatever is on main.
+while IFS= read -r file; do
+  if ! [[ $file =~ ^[0-9]{14}_.*\.(up|down)\.sql$ ]]; then
+    refuse "$file isn't named <YYYYMMDDhhmmss>_<what it does>.up.sql or .down.sql. cmd/migrate silently skips a name it can't read, and after a longer number it would skip every later timestamp."
+  elif [ "${BASH_REMATCH[1]}" = down ] && ! grep -q "^${file%%_*}_.*\.up\.sql$" <<<"$here"; then
+    refuse "$file has no up file, so cmd/migrate would record its number as applied and run nothing. Add the up file, or remove this one."
+  fi
+done <<<"$here"
+
+while read -r number direction; do
+  [ -z "$number" ] || refuse "Two $direction files have the number $number, and cmd/migrate refuses to run with them. Give one migration a later number."
+done <<<"$(sed -nE 's/^([0-9]+)_.*\.(up|down)\.sql$/\1 \2/p' <<<"$here" | sort | uniq -d)"
+
+if $bad; then exit 1; fi
+
+# --depth would cut off the history of a full clone.
+depth=
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth=--depth=1; fi
+
+# Files that are on none of the commits compared so far.
+new=$here
+
+# compare <what to call it> <ref or commit on origin>
+compare() {
+  local there newest file
+  git fetch --quiet --no-tags ${depth:+"$depth"} origin "$2" ||
+    stop "Can't fetch $1 from origin, so there is nothing to compare with. If it is a base branch that has been merged, push to this pull request again."
+  there=$(git -c core.quotePath=false ls-tree --name-only "FETCH_HEAD:$dir") ||
+    stop "There is no $dir on $1. If the migrations moved, change bin/migration-order with them."
+  # As numbers, which is how golang-migrate sorts them.
+  newest=$(sed -nE 's/^([0-9]+)_.*\.(up|down)\.sql$/\1/p' <<<"$there" | sort -n | tail -n 1)
+  [ -n "$newest" ] || stop "No migrations in $dir on $1, so there is nothing to compare with."
+
+  new=$(comm -23 <(printf '%s\n' "$new") <(sort <<<"$there"))
+  while IFS= read -r file; do
+    # A down file goes with its up file, and may be added later.
+    [[ $file == *.up.sql ]] || continue
+    [ "${file%%_*}" -gt "$newest" ] ||
+      refuse "$file doesn't sort after $newest, the newest migration on $1. A database that is already at $newest would never get it. Rename its up and down files to a number after $newest. If $1 has this migration under another name, take the files from there instead. If this branch didn't add it, the tree has an old copy of $1: in CI push again, because a re-run checks the same old merge."
+  done <<<"$new"
+}
+
+# Prints the number again if it is a real date and time. BSD's date or GNU's.
+as_time() {
+  local time="${1:0:4}-${1:4:2}-${1:6:2} ${1:8:2}:${1:10:2}:${1:12:2}"
+  date -u -j -f '%Y-%m-%d %H:%M:%S' "$time" +%Y%m%d%H%M%S 2>/dev/null ||
+    date -u -d "$time" +%Y%m%d%H%M%S 2>/dev/null
+}
+
+# Only for what main doesn't have yet: a number that is there can't be changed.
+# A day is enough for every time zone.
+check_dates() {
+  local file number tomorrow
+  tomorrow=$(date -u -v+1d +%Y%m%d%H%M%S 2>/dev/null || date -u -d '+1 day' +%Y%m%d%H%M%S)
+  while IFS= read -r file; do
+    [[ $file == *.up.sql ]] || continue
+    number=${file%%_*}
+    if [ "$(as_time "$number")" != "$number" ] || [ "$number" -gt "$tomorrow" ]; then
+      refuse "$file needs a real date and time as its number, at most a day from now. Once a later one is merged, every migration with a normal date sorts before it. Rename its up and down files."
+    fi
+  done <<<"$new"
+}
+
+if [ -n "$since" ]; then
+  compare "main before this push" "$since"
+  check_dates
+else
+  compare main refs/heads/main
+  check_dates
+  if [ "$base" != main ]; then compare "$base" "refs/heads/$base"; fi
+fi
+
+if $bad; then exit 1; fi
+new=${new//$'\n'/ }
+echo "Migrations are in order. New here: ${new:-none}"

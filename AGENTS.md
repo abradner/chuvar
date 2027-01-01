@@ -263,7 +263,11 @@ entirely. Never reintroduce a literal credential into a tracked file.
 - Frontend: `cd frontend && bun install && bun run dev`. Tests: `bun run test`.
 - Migrations live in `backend/internal/db/migrations/` (timestamp-versioned `.sql` files, run
   via `golang-migrate` as a library — no separate CLI tool required). Check the latest migration
-  before writing a new one; never hand-edit a migration that's already merged to `main`.
+  before writing a new one; never hand-edit a migration that's already merged to `main`. A new one
+  needs a later number than every migration on `main`, or a database that is already migrated never
+  gets it. Otherwise the `migrations` job in CI fails, and `bin/migration-order` tells you before you
+  push. Run that again right before a merge, because CI can't see what lands on `main` after its
+  run.
 - `internal/store` is generated from SQL via [sqlc](https://sqlc.dev) (`backend/sqlc.yaml`) — hand-written
   query files live in `backend/internal/store/queries/*.sql`, generated Go in
   `backend/internal/store/sqlcgen/` (never hand-edit that directory; it's regenerated wholesale).
@@ -315,7 +319,8 @@ Things that cost real time to discover once — don't rediscover them:
 one-sided change only pays for its own jobs. Backend runs `go vet`, `go build`,
 `go test -p 1 ./...` against a `pgvector/pgvector` service container, and an **sqlc drift
 check** (regenerate, then require `internal/store/sqlcgen/` to be unchanged). Frontend runs
-`bun install --frozen-lockfile`, `oxlint`, `bun run build` (tsc + vite) and `vitest`. PR runs
+`bun install --frozen-lockfile`, `oxlint`, `bun run build` (tsc + vite) and `vitest`. The
+`migrations` job runs whatever the diff is, and checks the order of new migrations (§4). PR runs
 cancel their own superseded predecessors; runs on `main` do not, since those are what
 `bin/release-tag` checks. The toolchain comes from `mise.toml` via `jdx/mise-action` — add a
 tool there, not in the workflow.
