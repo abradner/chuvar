@@ -694,7 +694,7 @@ func TestBroker_Serve_EndToEnd(t *testing.T) {
 	}
 
 	socketPath := t.TempDir() + "/brokerd.sock"
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}

@@ -78,6 +78,16 @@ func run() error {
 	}
 	db.WarnIfOverprivileged(ctx, pool, "brokerd")
 
+	// Before the signing key, so that nobody is asked to unlock it for a start that
+	// cannot succeed. Released after the key is destroyed, so that the next brokerd
+	// does not load it while this one still has it.
+	socketPath := socketPath()
+	socket, err := broker.ClaimSocket(socketPath)
+	if err != nil {
+		return err
+	}
+	defer socket.Release()
+
 	key, err := loadSigningKey(ctx)
 	if err != nil {
 		return err
@@ -93,16 +103,18 @@ func run() error {
 		// Failing to boot is the legible version of the same outcome.
 		return fmt.Errorf("brokerd: initial grant cache load failed: %w", err)
 	}
-	go cache.Watch(ctx, reconcileInterval())
 
 	b := broker.New(pool, cache, key, signRateLimit(), signRateWindow())
 
-	socketPath := socketPath()
-	ln, err := broker.Listen(socketPath)
+	ln, err := socket.Listen()
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+
+	// Only now that nothing can stop the start any more: closing the pool waits
+	// for the connection that Watch keeps, and only ctx makes Watch give it up.
+	go cache.Watch(ctx, reconcileInterval())
 
 	slog.Info("brokerd: listening", "socket", socketPath)
 	broker.Serve(ctx, ln, b.Handle)
@@ -203,7 +215,7 @@ func defaultSigningKeyPath() (string, error) {
 // socketPath honours BROKERD_SOCKET_PATH, then XDG_RUNTIME_DIR (the
 // conventional, already-0700, tmpfs-backed location systemd sets up per
 // login session — exactly the "restrictive dir+socket perms" posture
-// broker.Listen also enforces itself, belt and braces), then falls back to
+// broker.ClaimSocket also enforces itself, belt and braces), then falls back to
 // the same XDG_STATE_HOME convention as the signing key.
 func socketPath() string {
 	if p := os.Getenv("BROKERD_SOCKET_PATH"); p != "" {
@@ -219,7 +231,7 @@ func socketPath() string {
 	if err != nil {
 		// No sane fallback left — os.UserHomeDir failing here means the
 		// process has no usable home directory at all, which every other
-		// path above would also need. broker.Listen will surface a clear
+		// path above would also need. broker.ClaimSocket will surface a clear
 		// error when it tries to create this directory; returning a
 		// relative path here at least means it fails visibly rather than
 		// on an empty string.

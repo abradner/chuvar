@@ -3,14 +3,133 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/abradner/chuvar/backend/internal/broker"
 	"github.com/abradner/chuvar/backend/internal/custody"
+	"github.com/abradner/chuvar/backend/internal/db"
 )
+
+// TestMain lets a test start this binary as brokerd itself, in a process of its
+// own.
+func TestMain(m *testing.M) {
+	if os.Getenv("CHUVAR_TEST_RUN_AS_BROKERD") == "1" {
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// output collects what a program prints, for reading while it still runs.
+type output struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.b.Write(p)
+}
+
+func (o *output) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.b.String()
+}
+
+// brokerdProcess is a running brokerd. Its exited channel gives the result of
+// Wait, once.
+type brokerdProcess struct {
+	cmd    *exec.Cmd
+	out    *output
+	exited chan error
+}
+
+func startBrokerd(t *testing.T, dir, databaseURL string, more ...string) brokerdProcess {
+	t.Helper()
+	p := brokerdProcess{cmd: exec.Command(os.Args[0]), out: &output{}, exited: make(chan error, 1)}
+	p.cmd.Env = append([]string{
+		"CHUVAR_TEST_RUN_AS_BROKERD=1",
+		"HOME=" + dir,
+		"DATABASE_URL=" + databaseURL,
+		"BROKERD_SOCKET_PATH=" + filepath.Join(dir, "run", "brokerd.sock"),
+		"CHUVAR_BROKER_SIGNING_KEY_BACKEND=file",
+		"CHUVAR_BROKER_SIGNING_KEY_FILE=" + filepath.Join(dir, "signing.key"),
+		"CHUVAR_BROKER_SIGNING_KEY_CREATE=1",
+		"CHUVAR_BROKER_ALLOW_UNSEALED_KEY=1",
+	}, more...)
+	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	require.NoError(t, p.cmd.Start())
+	go func() { p.exited <- p.cmd.Wait() }()
+	t.Cleanup(func() { p.cmd.Process.Kill() }) //nolint:errcheck // it has usually ended by itself
+	return p
+}
+
+// requireAnswer checks that a brokerd answers on the socket in dir.
+func requireAnswer(t *testing.T, dir string) {
+	t.Helper()
+	conn, err := net.Dial("unix", filepath.Join(dir, "run", "brokerd.sock"))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+	require.NoError(t, json.NewEncoder(conn).Encode(broker.Request{Op: "preflight", Token: "x", Scope: "git.sign:example.com/a/b"}))
+	var res broker.Result
+	require.NoError(t, json.NewDecoder(conn).Decode(&res))
+	require.Equal(t, broker.NoGrant, res.Code)
+}
+
+// The second brokerd has to end, and before it asks for the signing key: nobody
+// should unlock a key for a start that cannot succeed.
+func TestBrokerd_ASecondOneEndsAndTheFirstGoesOn(t *testing.T) {
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("DATABASE_URL not set; skipping brokerd integration tests (see docker-compose.yml)")
+	}
+	require.NoError(t, db.Migrate(databaseURL))
+	dir := t.TempDir()
+
+	first := startBrokerd(t, dir, databaseURL)
+	require.Eventually(t, func() bool { return strings.Contains(first.out.String(), "brokerd: listening") },
+		time.Minute, 20*time.Millisecond, "the first brokerd did not start")
+	requireAnswer(t, dir)
+
+	untouched := filepath.Join(dir, "second.key")
+	second := startBrokerd(t, dir, databaseURL, "CHUVAR_BROKER_SIGNING_KEY_FILE="+untouched)
+	select {
+	case err := <-second.exited:
+		require.Error(t, err, "it was meant to fail")
+		require.Contains(t, second.out.String(), "another brokerd")
+	case <-time.After(time.Minute):
+		t.Fatalf("the second brokerd is still running; it printed:\n%s", second.out)
+	}
+	require.NoFileExists(t, untouched, "the second brokerd got as far as its key")
+	requireAnswer(t, dir)
+
+	require.NoError(t, first.cmd.Process.Signal(syscall.SIGTERM))
+	select {
+	case err := <-first.exited:
+		require.NoError(t, err, "%s", first.out)
+	case <-time.After(time.Minute):
+		t.Fatalf("the first brokerd did not stop when asked; it printed:\n%s", first.out)
+	}
+
+	third := startBrokerd(t, dir, databaseURL)
+	require.Eventually(t, func() bool { return strings.Contains(third.out.String(), "brokerd: listening") },
+		time.Minute, 20*time.Millisecond, "no brokerd starts after the first one stopped")
+	requireAnswer(t, dir)
+}
 
 // clearBrokerSigningKeyEnv unsets every var loadSigningKey or
 // custody.BackendFromEnv might read, so each test starts from "operator
