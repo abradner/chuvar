@@ -173,6 +173,26 @@ func removeStaleSocket(socketPath string) error {
 	return nil
 }
 
+// After a failed accept, Serve pauses before the next: for acceptPauseMin, then
+// twice as long each time up to acceptPauseMax, and from acceptPauseMin again once
+// an accept has worked. Clients wait in the socket's queue meanwhile.
+//
+// It logs the first failure at once, and then at most one line every
+// acceptLogEvery. An accept that works does not start that afresh: with no file
+// descriptors left, each connection that ends lets one more in, and the next
+// accept fails again.
+const (
+	acceptPauseMin = 5 * time.Millisecond
+	acceptPauseMax = time.Second
+	acceptLogEvery = time.Minute
+)
+
+// listener is what Serve uses of a *net.UnixListener.
+type listener interface {
+	AcceptUnix() (*net.UnixConn, error)
+	Close() error
+}
+
 // Serve accepts connections until ctx is cancelled, handling each with
 // handle, and does not return until every already-accepted connection has
 // finished being handled.
@@ -188,22 +208,35 @@ func removeStaleSocket(socketPath string) error {
 // in-flight WaitGroup here is what makes "stop accepting, finish what's
 // in flight, then it's safe to destroy the key" true, rather than merely
 // intended.
-func Serve(ctx context.Context, ln *net.UnixListener, handle Handler) {
+func Serve(ctx context.Context, ln listener, handle Handler) {
 	go func() {
 		<-ctx.Done()
 		ln.Close() //nolint:errcheck // Accept below observes this as its exit signal
 	}()
 
 	var wg sync.WaitGroup
+	var pause time.Duration
+	var failures int // since the last log line about them
+	var logged time.Time
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
 			if ctx.Err() != nil {
 				break // expected: Close() above unblocked Accept
 			}
-			slog.Error("broker: accept failed", "error", err)
+			failures++
+			if time.Since(logged) >= acceptLogEvery {
+				slog.Error("broker: accept failed, trying again", "error", err, "failures", failures)
+				failures, logged = 0, time.Now()
+			}
+			pause = min(max(2*pause, acceptPauseMin), acceptPauseMax)
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done(): // the closed listener ends the loop
+			}
 			continue
 		}
+		pause = 0
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

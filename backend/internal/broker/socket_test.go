@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -483,6 +486,260 @@ func TestServe_WaitsForInFlightHandlersBeforeReturning(t *testing.T) {
 		// Expected: Serve returns promptly once the handler completes.
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve did not return after the in-flight handler completed")
+	}
+}
+
+// scriptedListener answers each AcceptUnix from a script, and then blocks until
+// it is closed, like a listener without clients. For use in a synctest bubble,
+// where the times it notes are exact.
+type scriptedListener struct {
+	script func(n int) (conn *net.UnixConn, err error, more bool)
+	asked  []time.Time
+	closed chan struct{}
+}
+
+func (l *scriptedListener) AcceptUnix() (*net.UnixConn, error) {
+	select {
+	case <-l.closed:
+		return nil, net.ErrClosed
+	default:
+	}
+	l.asked = append(l.asked, time.Now())
+	// Without a pause the bubble's clock would stand still, and this go on forever.
+	if len(l.asked) < 10_000 {
+		if conn, err, more := l.script(len(l.asked)); more {
+			return conn, err
+		}
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *scriptedListener) Close() error {
+	close(l.closed)
+	return nil
+}
+
+// hungUp is a connection whose client has gone without sending anything.
+func hungUp(t *testing.T) *net.UnixConn {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	unix.Close(fds[1]) //nolint:errcheck
+	f := os.NewFile(uintptr(fds[0]), "hung up")
+	defer f.Close()
+	conn, err := net.FileConn(f)
+	if err != nil {
+		t.Fatalf("FileConn: %v", err)
+	}
+	return conn.(*net.UnixConn)
+}
+
+// captureLog collects what is logged until the test ends. Read it only once
+// nothing logs any more.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return &log
+}
+
+func refuseAll(context.Context, Request) Result { return Result{Code: ScopeDenied} }
+
+func TestServe_WaitsLongerAfterEachFailedAccept(t *testing.T) {
+	captureLog(t)
+	synctest.Test(t, func(t *testing.T) {
+		ln := &scriptedListener{closed: make(chan struct{})}
+		ln.script = func(n int) (*net.UnixConn, error, bool) {
+			if n == 12 {
+				return hungUp(t), nil, true
+			}
+			return nil, unix.EMFILE, n < 15
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			Serve(ctx, ln, refuseAll)
+			close(done)
+		}()
+		time.Sleep(time.Minute)
+		cancel()
+		<-done
+
+		ms := time.Millisecond
+		want := []time.Duration{
+			5 * ms, 10 * ms, 20 * ms, 40 * ms, 80 * ms, 160 * ms, 320 * ms, 640 * ms,
+			time.Second, time.Second, time.Second, // no longer than this
+			0,               // the 12th worked
+			5 * ms, 10 * ms, // and so it starts again
+		}
+		var got []time.Duration
+		for i := range ln.asked[1:] {
+			got = append(got, ln.asked[i+1].Sub(ln.asked[i]))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("pauses between accepts:\n got %v\nwant %v", got, want)
+		}
+	})
+}
+
+func TestServe_ShutdownEndsThePauseAtOnce(t *testing.T) {
+	captureLog(t)
+	synctest.Test(t, func(t *testing.T) {
+		ln := &scriptedListener{closed: make(chan struct{})}
+		ln.script = func(int) (*net.UnixConn, error, bool) { return nil, unix.EMFILE, true }
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			Serve(ctx, ln, refuseAll)
+			close(done)
+		}()
+		// By now each pause takes a second. Stop in the middle of one.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		for last := 0; last != len(ln.asked); {
+			last = len(ln.asked)
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+		}
+
+		stopped := time.Now()
+		cancel()
+		<-done
+		if took := time.Since(stopped); took != 0 {
+			t.Errorf("Serve went on for %v after the shutdown", took)
+		}
+	})
+}
+
+func TestServe_LogsFailedAcceptsOnceAMinute(t *testing.T) {
+	for name, script := range map[string]func(t *testing.T, n int) (*net.UnixConn, error, bool){
+		"when all fail": func(*testing.T, int) (*net.UnixConn, error, bool) {
+			return nil, unix.EMFILE, true
+		},
+		// As when each connection that ends frees the one file descriptor that
+		// the next one takes.
+		"when every other one works": func(t *testing.T, n int) (*net.UnixConn, error, bool) {
+			if n%2 == 0 {
+				time.Sleep(time.Second)
+				return hungUp(t), nil, true
+			}
+			return nil, unix.EMFILE, true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := captureLog(t)
+			synctest.Test(t, func(t *testing.T) {
+				ln := &scriptedListener{closed: make(chan struct{})}
+				ln.script = func(n int) (*net.UnixConn, error, bool) { return script(t, n) }
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					Serve(ctx, ln, refuseAll)
+					close(done)
+				}()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if got := strings.Count(log.String(), "accept failed"); got != 1 {
+					t.Errorf("%d lines in the first second, want 1:\n%s", got, log)
+				}
+				time.Sleep(10*time.Minute - 2*time.Second)
+				cancel()
+				<-done
+			})
+			if got := strings.Count(log.String(), "accept failed"); got < 9 || got > 10 {
+				t.Errorf("%d lines in ten minutes, want one a minute:\n%s", got, log)
+			}
+			if !strings.Contains(log.String(), unix.EMFILE.Error()) {
+				t.Errorf("the log does not say why:\n%s", log)
+			}
+		})
+	}
+}
+
+// While accept fails, what was accepted before is still answered, and a shutdown
+// still waits for it: cmd/brokerd destroys the signing key once Serve returns.
+func TestServe_FailedAcceptsLeaveConnectionsAlone(t *testing.T) {
+	captureLog(t)
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	ln, err := listen(t, socketPath)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	// A deadline that has passed makes every accept fail, until it is taken back.
+	fail := func() { ln.SetDeadline(time.Unix(1, 0)) } //nolint:errcheck
+	restore := func() { ln.SetDeadline(time.Time{}) }  //nolint:errcheck
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan struct{})
+	go func() {
+		Serve(ctx, ln, func(context.Context, Request) Result {
+			entered <- struct{}{}
+			<-release
+			return Result{Code: OK}
+		})
+		close(served)
+	}()
+
+	ask := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("unix", socketPath)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
+		if _, err := conn.Write([]byte("{}\n")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return conn
+	}
+	inHandler := func(when string) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the request did not reach the handler", when)
+		}
+	}
+	answered := func(conn net.Conn, when string) {
+		t.Helper()
+		var res Result
+		if err := json.NewDecoder(conn).Decode(&res); err != nil || res.Code != OK {
+			t.Fatalf("%s: answer = %+v, %v", when, res, err)
+		}
+	}
+
+	first := ask()
+	inHandler("before")
+	fail()
+	release <- struct{}{}
+	answered(first, "while accept fails")
+
+	second := ask()
+	restore()
+	inHandler("once accept works again")
+
+	fail()
+	cancel()
+	select {
+	case <-served:
+		t.Fatal("Serve returned while a request was still in its handler")
+	case <-time.After(200 * time.Millisecond):
+	}
+	release <- struct{}{}
+	answered(second, "during the shutdown")
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return after the last request was done")
 	}
 }
 
