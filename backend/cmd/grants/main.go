@@ -238,7 +238,7 @@ func (a *app) list(ctx context.Context) error {
 	for _, g := range grants {
 		n[g.state]++
 	}
-	fmt.Fprintf(a.out, "\n%s at %s: %d active, %d expired, %d revoked\n", a.name, moment(now), n[active], n[expired], n[revoked])
+	fmt.Fprintf(a.out, "\n%s: %d active, %d expired, %d revoked. That covers every grant made until %s.\n", a.name, n[active], n[expired], n[revoked], moment(now))
 	if n[unclear] > 0 {
 		return fail(exitUnclear, "apiserver does not say clearly whether %s can be used. revoke -all would take it away as well", many(n[unclear], "grant"))
 	}
@@ -298,7 +298,7 @@ func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
 	// What is true now says more than the error does.
 	current, now, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
 	if g, findErr := a.find(current, id); findErr == nil {
-		fmt.Fprintf(a.out, "This grant was %s at %s: %s\n", g.state, moment(now), lasts(g, now))
+		fmt.Fprintf(a.out, "Looked up again, this grant was %s: %s\n", g.state, lasts(g, now))
 	} else if listErr != nil {
 		fmt.Fprintf(a.errOut, "What is true now could not be looked up: %v\n", listErr)
 	}
@@ -429,8 +429,10 @@ func (a *app) report(state string, g grant, problem error) {
 	fmt.Fprintln(a.out)
 }
 
+// sayNoneActive does not say that there was none at that moment: it is right before the last look, and the last one may have been
+// revoked only after it.
 func (a *app) sayNoneActive(now time.Time) {
-	fmt.Fprintf(a.out, "%s had no active grant at %s, when the last look began.\n", a.name, moment(now))
+	fmt.Fprintf(a.out, "%s had no active grant when this last looked. That covers every grant made until %s.\n", a.name, moment(now))
 }
 
 func (a *app) find(grants []grant, id string) (grant, error) {

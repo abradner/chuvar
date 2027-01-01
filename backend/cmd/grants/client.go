@@ -206,8 +206,9 @@ func (c *client) do(ctx context.Context, method, path, code string, body, answer
 	return resp.Header, nil
 }
 
-// grants returns every grant that subject has or had, newest first, and when the last look at them began, by apiserver's clock.
-// Whatever was there at that moment is in it. What was made later may not be. With an error it returns what it could read.
+// grants returns every grant that subject has or had, newest first, and a moment right before the last look at them began, by
+// apiserver's clock. Whatever was there at that moment is in it. What was made later may not be. With an error it returns what it
+// could read.
 //
 // Pages come newest first, so a grant made in the meantime is on none of the pages that are still to come. It need not be on the
 // first page either: they are ordered by when the transaction that made a grant began, and one that took long puts it further down.
@@ -235,8 +236,9 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 				now = time.Now()
 			}
 			if len(seen) == 0 {
-				// The date is from the end of the answer. It has no fractions, so neither has this.
-				began = now.Add(-time.Since(asked).Truncate(time.Second))
+				// The date is from the end of the answer and has no fractions. With a second less for the fraction that is cut off here,
+				// this is never later than the real beginning, and less than two seconds earlier. Later would promise too much.
+				began = now.Add(-time.Since(asked).Truncate(time.Second) - time.Second)
 			}
 			if page.Items == nil {
 				return found, began, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)

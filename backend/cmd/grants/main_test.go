@@ -351,8 +351,8 @@ func TestGrants_NamesWhenTheLastPassBegan(t *testing.T) {
 		takes  time.Duration
 		latest time.Duration
 	}{
-		"at once":     {0, 40 * time.Second},
-		"slow answer": {1100 * time.Millisecond, 39 * time.Second},
+		"at once":     {0, 39 * time.Second},
+		"slow answer": {1100 * time.Millisecond, 38 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeAPI(t, revokedGrant("g1"), revokedGrant("g2"), revokedGrant("g3"), revokedGrant("g4"), revokedGrant("g5"))
@@ -368,15 +368,40 @@ func TestGrants_NamesWhenTheLastPassBegan(t *testing.T) {
 			got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all")
 			require.Equal(t, 0, got.code, got.errOut)
 			require.Len(t, f.requests, 6)
-			named := regexp.MustCompile(`no active grant at (\S+ \S+) \S+, when the last look began`).FindStringSubmatch(got.out)
-			require.NotNil(t, named, got.out)
-			at, err := time.ParseInLocation(time.DateTime, named[1], time.Local)
-			require.NoError(t, err)
+			at := namedMoment(t, got.out)
 			// Earlier than that only if this machine is slow.
 			require.LessOrEqual(t, at.Sub(*base), c.latest)
 			require.Greater(t, at.Sub(*base), 30*time.Second)
 		})
 	}
+}
+
+// The date of an answer is from its end. If the second turns while apiserver reads the grants, one that is made right before the turn is
+// not in the answer.
+func TestGrants_NamesNoMomentThatIsTooLate(t *testing.T) {
+	f := newFakeAPI(t, revokedGrant("g1"))
+	var asked time.Time
+	f.first = func(http.ResponseWriter, *http.Request) bool {
+		asked = time.Now()
+		time.Sleep(time.Until(asked.Truncate(time.Second).Add(time.Second + 5*time.Millisecond)))
+		return false
+	}
+	got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all")
+	require.Equal(t, 0, got.code, got.errOut)
+	require.Len(t, f.requests, 1)
+	at := namedMoment(t, got.out)
+	require.False(t, at.After(asked), "%s is after %s", at, asked)
+	require.Less(t, asked.Sub(at), 10*time.Second)
+}
+
+// namedMoment returns the last time of day in the output that has seconds.
+func namedMoment(t *testing.T, out string) time.Time {
+	t.Helper()
+	named := regexp.MustCompile(`\d{4}-\d\d-\d\d \d\d:\d\d:\d\d`).FindAllString(out, -1)
+	require.NotEmpty(t, named, out)
+	at, err := time.ParseInLocation(time.DateTime, named[len(named)-1], time.Local)
+	require.NoError(t, err)
+	return at
 }
 
 func TestGrants_PagesWithoutEnd(t *testing.T) {
@@ -649,7 +674,7 @@ func TestRenew_SaysWhatIsTrueWhenItDidNotWork(t *testing.T) {
 		got := runGrants(t, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
 		require.Equal(t, exitUnclear, got.code)
 		require.Contains(t, got.errOut, "not clear")
-		require.Regexp(t, `was active at .*: (8h 0m|7h 59m) left`, got.out)
+		require.Regexp(t, `this grant was active: (8h 0m|7h 59m) left`, got.out)
 		require.Equal(t, 1, f.posts(), "the code may be used up, so it is not sent again")
 	})
 	t.Run("Ctrl-C while the answer is awaited", func(t *testing.T) {
@@ -666,7 +691,7 @@ func TestRenew_SaysWhatIsTrueWhenItDidNotWork(t *testing.T) {
 		}
 		got := runWith(t, ctx, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
 		require.Equal(t, exitUnclear, got.code)
-		require.Contains(t, got.out, "was active at")
+		require.Contains(t, got.out, "this grant was active")
 	})
 	t.Run("an answer that says nothing", func(t *testing.T) {
 		f := newFakeAPI(t, activeGrant("g1", "a"))
@@ -684,7 +709,7 @@ func TestRenew_SaysWhatIsTrueWhenItDidNotWork(t *testing.T) {
 		f := newFakeAPI(t, activeGrant("g1", "a"))
 		got := runGrants(t, &fakePerson{answer: goodCode, meanwhile: func() { f.revoke(0) }}, "renew", "agent-a", "g1", "-for", "8h")
 		require.Equal(t, exitNotDone, got.code)
-		require.Contains(t, got.out, "was revoked at")
+		require.Contains(t, got.out, "this grant was revoked")
 	})
 }
 
@@ -735,7 +760,7 @@ func TestRevokeAll(t *testing.T) {
 	for _, id := range []string{"g1", "g3", "g5"} {
 		require.Equal(t, "revoked", f.state(id))
 	}
-	require.Regexp(t, `agent-a had no active grant at 20..-..-.. ..:..:.. \S+, when the last look began`, got.out)
+	require.Regexp(t, `agent-a had no active grant when this last looked. That covers every grant made until 20..-..-.. ..:..:.. `, got.out)
 
 	got = runGrants(t, who, "revoke", "agent-a", "-all")
 	require.Equal(t, 0, got.code, "safe to repeat")
