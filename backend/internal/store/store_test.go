@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/db"
+	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
 // These are integration tests against a real Postgres+pgvector instance (the raw
@@ -713,7 +715,7 @@ func TestCommitDiff_ConcurrentSupersessionIsSerialized(t *testing.T) {
 			successes++
 		}
 	}
-	// This must hold regardless of goroutine scheduling: FOR UPDATE on the target
+	// This must hold regardless of goroutine scheduling: the lock on the target
 	// fact row serializes the two transactions, so exactly one supersedes it and
 	// the other gets a clear "already superseded" error — never both silently
 	// succeeding (which would lose one supersession link with no error raised).
@@ -728,6 +730,35 @@ func TestCommitDiff_ConcurrentSupersessionIsSerialized(t *testing.T) {
 	if supersededBy == nil {
 		t.Fatal("target fact was not marked superseded by either concurrent commit")
 	}
+}
+
+// Somebody can propose a change to a fact while it is being replaced. If the proposal had to wait, it could hold another fact that the
+// approval needs next, and neither would get on.
+func TestProposeDiff_DoesNotWaitForAnApproval(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	first, _, err := s.ProposeDiff(ctx, "agent-a", "takes the early train", []string{"work"}, nil, nil, fullDepth([]string{"work"}))
+	require.NoError(t, err)
+	fact, err := s.CommitDiff(ctx, first.ID, "someone", nil, "")
+	require.NoError(t, err)
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck // only there to hold the lock
+	qtx := s.q.WithTx(tx)
+	_, err = qtx.LockTargetFact(ctx, fact.ID)
+	require.NoError(t, err)
+
+	propose := func(content string) error {
+		short, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, _, err := s.ProposeDiff(short, "agent-a", content, []string{"work"}, nil, &fact.ID, fullDepth([]string{"work"}))
+		return err
+	}
+	require.NoError(t, propose("takes the late train"), "while the fact is locked")
+	now := pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	require.NoError(t, qtx.SupersedeFact(ctx, sqlcgen.SupersedeFactParams{InvalidAt: now, SupersededBy: &fact.ID, TargetID: fact.ID}))
+	require.NoError(t, propose("takes the bus"), "while the fact is marked as replaced")
 }
 
 func TestSearchFacts_ScopeWithUnderscoreDoesNotWildcardMatch(t *testing.T) {

@@ -230,6 +230,8 @@ type Querier interface {
 	// For Store.ReplaceKeys: waits for every write that is sealing something, and
 	// holds up the ones that come after.
 	LockDataKeys(ctx context.Context) ([]DataKey, error)
+	// Two approvals wait for each other here. A new proposal that names the fact doesn't wait, as it would with FOR UPDATE: it could hold
+	// another fact that the approval needs next.
 	LockTargetFact(ctx context.Context, id string) (*time.Time, error)
 	LookupActiveAgentToken(ctx context.Context, tokenHash []byte) (LookupActiveAgentTokenRow, error)
 	LookupActiveReviewerToken(ctx context.Context, tokenHash []byte) (LookupActiveReviewerTokenRow, error)

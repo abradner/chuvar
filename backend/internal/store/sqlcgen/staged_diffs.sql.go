@@ -408,9 +408,11 @@ func (q *Queries) LoadStagedDiffForUpdate(ctx context.Context, id string) (LoadS
 }
 
 const lockTargetFact = `-- name: LockTargetFact :one
-SELECT invalid_at FROM facts WHERE id = $1 FOR UPDATE
+SELECT invalid_at FROM facts WHERE id = $1 FOR NO KEY UPDATE
 `
 
+// Two approvals wait for each other here. A new proposal that names the fact doesn't wait, as it would with FOR UPDATE: it could hold
+// another fact that the approval needs next.
 func (q *Queries) LockTargetFact(ctx context.Context, id string) (*time.Time, error) {
 	row := q.db.QueryRow(ctx, lockTargetFact, id)
 	var invalid_at *time.Time

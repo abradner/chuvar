@@ -1742,6 +1742,50 @@ func TestApproveStagedDiffs_Overlapping(t *testing.T) {
 	}
 }
 
+// Two requests with different proposals that replace the same facts, the other way round: the slower one hears why, and neither gets stuck.
+func TestApproveStagedDiffs_SameTargetsTheOtherWayRound(t *testing.T) {
+	_, st := testServer(t)
+	ctx := context.Background()
+	granted := []store.GrantedScope{{Scope: "work", Depth: "full"}}
+	propose := func(content string, target *string) store.DiffToCommit {
+		t.Helper()
+		d, _, err := st.ProposeDiff(ctx, "agent-a", content, []string{"work"}, nil, target, granted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.DiffToCommit{ID: d.ID}
+	}
+	for round := range 5 {
+		var targets []string
+		for i := range maxApprovedAtOnce / 2 {
+			f, err := st.CommitDiff(ctx, propose(fmt.Sprintf("old %d of round %d", i, round), nil).ID, "someone", nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets = append(targets, f.ID)
+		}
+		results := make(chan error, 2)
+		var batches [2][]store.DiffToCommit
+		for b := range batches {
+			for i := range targets {
+				batches[b] = append(batches[b], propose(fmt.Sprintf("new %d of batch %d, round %d", i, b, round), &targets[i]))
+			}
+			slices.Reverse(targets)
+		}
+		for _, batch := range batches {
+			go func() { _, err := st.CommitDiffs(ctx, batch, "someone"); results <- err }()
+		}
+		first, second := <-results, <-results
+		if first == nil {
+			first, second = second, first
+		}
+		var one *store.DiffError
+		if second != nil || !errors.Is(first, store.ErrTargetReplaced) || !errors.As(first, &one) {
+			t.Fatalf("round %d: errors = %v and %v, want one that says its fact has been replaced", round, first, second)
+		}
+	}
+}
+
 // What goes wrong in the database is not a proposal's fault.
 func TestApproveStagedDiffs_DatabaseError(t *testing.T) {
 	srv, st := testServer(t)

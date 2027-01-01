@@ -497,12 +497,17 @@ func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy
 	if err != nil {
 		return nil, err
 	}
-	// In the order of their ids, so that two such transactions with the same proposals don't each hold what the other one needs.
+	// In the order of their ids, which is also the order of the locks.
 	order := make([]int, len(diffs))
 	for i := range order {
 		order[i] = i
 	}
 	slices.SortFunc(order, func(a, b int) int { return strings.Compare(diffs[a].ID, diffs[b].ID) })
+	if len(diffs) > 1 {
+		if err := lockAll(ctx, qtx, diffs, order); err != nil {
+			return nil, err
+		}
+	}
 	facts := make([]Fact, len(diffs))
 	for _, i := range order {
 		facts[i], err = commitDiff(ctx, qtx, sl, diffs[i], decidedBy)
@@ -517,6 +522,28 @@ func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy
 		return nil, fmt.Errorf("store: commit staged diffs: %w", err)
 	}
 	return facts, nil
+}
+
+// lockAll takes every lock that commitDiff will take, for all of diffs: first the proposals, then the facts that they replace, each in the
+// order of their ids. Otherwise two transactions that replace the same facts in another order could each hold what the other one needs.
+func lockAll(ctx context.Context, qtx *sqlcgen.Queries, diffs []DiffToCommit, order []int) error {
+	var targets []string
+	for _, i := range order {
+		diff, err := qtx.LoadStagedDiffForUpdate(ctx, diffs[i].ID)
+		if err != nil {
+			return fmt.Errorf("store: load staged diff %s: %w", diffs[i].ID, err)
+		}
+		if diff.TargetFactID != nil {
+			targets = append(targets, *diff.TargetFactID)
+		}
+	}
+	slices.Sort(targets)
+	for _, id := range slices.Compact(targets) {
+		if _, err := qtx.LockTargetFact(ctx, id); err != nil {
+			return fmt.Errorf("store: lock target fact %s: %w", id, err)
+		}
+	}
+	return nil
 }
 
 func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCommit, decidedBy string) (Fact, error) {
@@ -610,8 +637,8 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 		// could both pass an unlocked "WHERE invalid_at IS NULL" check, both
 		// UPDATE, and both get marked committed — silently losing one
 		// supersession link with no error raised (exactly the kind of silent
-		// partial failure AGENTS.md §6 forbids in the write/audit path). FOR
-		// UPDATE serializes the two transactions: the second one blocks here
+		// partial failure AGENTS.md §6 forbids in the write/audit path). The
+		// lock serializes the two transactions: the second one blocks here
 		// until the first commits, then re-reads the now-current invalid_at and
 		// correctly detects the conflict instead of racing past it.
 		targetInvalidAt, err := qtx.LockTargetFact(ctx, *diff.TargetFactID)
