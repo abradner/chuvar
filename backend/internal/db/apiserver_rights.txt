@@ -55,6 +55,7 @@ SELECT on table public.tripwire_events
 SELECT on table public.webauthn_challenges
 SELECT on table public.webauthn_credentials
 UPDATE (clone_warning_at) on table public.webauthn_credentials
+UPDATE (last_code_step) on table public.reviewer_tokens
 UPDATE (last_used_at) on table public.reviewer_tokens
 UPDATE (last_used_at) on table public.webauthn_credentials
 UPDATE (revoked_at) on table public.reviewer_tokens

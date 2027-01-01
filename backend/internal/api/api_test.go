@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -191,6 +194,7 @@ func doJSONWithAuth(t *testing.T, method, url string, body any, token string) *h
 			t.Fatalf("totp.GenerateCode() error = %v", err)
 		}
 		req.Header.Set("X-Chuvar-TOTP-Code", code)
+		forgetUsedCodes(t)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -348,6 +352,7 @@ func reqWithFactor(t *testing.T, reviewer store.AuthenticatedReviewer, assertion
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/tokens", nil)
 	req = req.WithContext(context.WithValue(req.Context(), reviewerContextKey{}, reviewer))
+	forgetUsedCodes(t)
 	req.Header.Set("X-Chuvar-TOTP-Code", code)
 	req.Header.Set(webauthnAssertionHeader, assertion)
 	return req
@@ -1823,5 +1828,109 @@ func TestApproveStagedDiffs_RequiresTOTP(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("without a second factor: status = %d, want 401", resp.StatusCode)
+	}
+}
+
+// forgetUsedCodes lets a test send the code of this half minute again, where that is not the point.
+func forgetUsedCodes(t *testing.T) {
+	t.Helper()
+	if _, err := auditPool(t).Exec(context.Background(), `UPDATE reviewer_tokens SET last_code_step = 0`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Each route that takes a code has to use it up. A new one fails here until it is in the list, and has been tried.
+func TestEveryGatedRouteUsesUpItsCode(t *testing.T) {
+	var logged bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(before)
+		log.SetOutput(os.Stderr)
+	})
+	srv, st := testServer(t)
+	ctx := context.Background()
+	pool := auditPool(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	diff, _, err := st.ProposeDiff(ctx, "agent", "a fact", []string{"work"}, nil, nil, nil)
+	must(err)
+	another, _, err := st.ProposeDiff(ctx, "agent", "another fact", []string{"work"}, nil, nil, nil)
+	must(err)
+	grant, err := st.CreateGrant(ctx, "agent", []string{"work"}, "memory", "facts", nil, "test-reviewer")
+	must(err)
+	request, err := st.RequestGrant(ctx, "agent", []string{"home"}, "memory", "facts", nil, "")
+	must(err)
+	routes := map[string]struct {
+		path string
+		body any
+	}{
+		"POST /api/staged-diffs/{id}/approve":   {"/api/staged-diffs/" + diff.ID + "/approve", nil},
+		"POST /api/staged-diffs/approve":        {"/api/staged-diffs/approve", map[string]any{"ids": []string{another.ID}}},
+		"POST /api/grants":                      {"/api/grants", map[string]any{"subject": "agent", "scopes": []string{"work"}, "depth": "facts"}},
+		"POST /api/grants/{id}/renew":           {"/api/grants/" + grant.ID + "/renew", map[string]any{"ttl_seconds": 3600}},
+		"POST /api/grant-requests/{id}/approve": {"/api/grant-requests/" + request.ID + "/approve", nil},
+		"POST /api/agent-tokens":                {"/api/agent-tokens", map[string]any{"subject": "agent", "label": "a label"}},
+		"POST /api/webauthn/register/begin":     {"/api/webauthn/register/begin", nil},
+		"POST /api/signing-policies":            {"/api/signing-policies", map[string]any{"repo": "github.com/a/b", "policy": "required"}},
+		"POST /api/tokens":                      {"/api/tokens", map[string]any{"label": "another"}},
+	}
+	source, err := os.ReadFile("api.go")
+	must(err)
+	gated := []string{"POST /api/tokens"} // createToken decides for itself
+	for _, m := range regexp.MustCompile(`HandleFunc\("([^"]+)", a\.(?:requireStrongFactor|requireExistingSecondFactor)\(`).FindAllStringSubmatch(string(source), -1) {
+		gated = append(gated, m[1])
+	}
+	if len(gated) != len(routes) {
+		t.Errorf("%d routes take a code, %d are tried here", len(gated), len(routes))
+	}
+	for _, name := range gated {
+		r, ok := routes[name]
+		if !ok {
+			t.Errorf("%s is not tried here", name)
+			continue
+		}
+		resp := doJSON(t, http.MethodPost, srv.URL+r.path, r.body)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			t.Errorf("%s: status = %d: %s", name, resp.StatusCode, body)
+			continue
+		}
+		var step int64
+		must(pool.QueryRow(ctx, `SELECT last_code_step FROM reviewer_tokens WHERE label = 'test-reviewer'`).Scan(&step))
+		if step == 0 {
+			t.Errorf("%s: its code works again", name)
+		}
+	}
+	srv.Close() // after this nothing writes to the log
+	if out := logged.String(); strings.Contains(out, "did not mark its code") {
+		t.Errorf("only the last resort marked it: %s", out)
+	}
+}
+
+// The one that loses a race hears it from the action, not from the check.
+func TestWriteStoreError_UsedCode(t *testing.T) {
+	for _, err := range []error{store.ErrCodeUsed, store.ErrCodeClock} {
+		w := httptest.NewRecorder()
+		writeStoreError(w, http.StatusConflict, "test", "may no longer be pending", fmt.Errorf("store: approve: %w", err))
+		if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), err.Error()[:20]) {
+			t.Errorf("status = %d, body = %s", w.Code, w.Body)
+		}
+	}
+}
+
+func TestRequireTOTP_UsedCode(t *testing.T) {
+	a, reviewer := newTestAPIWithReviewer(t)
+	r := reqWithFactor(t, reviewer, "")
+	for i, want := range []int{http.StatusOK, http.StatusUnauthorized} {
+		w := httptest.NewRecorder()
+		if ok := a.verifySecondFactor(w, r); ok != (i == 0) || w.Code != want {
+			t.Errorf("try %d: passes %t, status = %d, want %d: %s", i+1, ok, w.Code, want, w.Body)
+		}
 	}
 }

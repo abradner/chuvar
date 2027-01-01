@@ -149,9 +149,17 @@ func requireTOTP(t *testing.T, s *Store, tokenID, secret string) {
 	t.Helper()
 	code, err := totp.GenerateCode(secret, time.Now())
 	require.NoError(t, err)
+	forgetUsedCodes(t, s)
 	ok, err := s.VerifyReviewerTOTP(context.Background(), AuthenticatedReviewer{ID: tokenID, Label: "test"}, "test", code)
 	require.NoError(t, err)
 	require.True(t, ok, "the device's own code was refused")
+}
+
+// forgetUsedCodes lets a test send the code of this half minute again, where that is not the point.
+func forgetUsedCodes(t *testing.T, s *Store) {
+	t.Helper()
+	_, err := s.pool.Exec(context.Background(), `UPDATE reviewer_tokens SET last_code_step = 0`)
+	require.NoError(t, err)
 }
 
 // unlocked returns a Store using the vault's real data keys.

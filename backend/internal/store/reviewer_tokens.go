@@ -9,7 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/pquerna/otp/totp"
+	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/hotp"
 
 	"github.com/abradner/chuvar/backend/internal/custody"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
@@ -77,9 +78,9 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 	// (sealed == nil) deliberately does NOT latch: the whole point of the
 	// bootstrap carve-out is that the deployment stays ungated until the
 	// operator's first real factor lands.
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return ReviewerToken{}, fmt.Errorf("store: begin tx: %w", err)
+		return ReviewerToken{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -179,51 +180,73 @@ func (s *Store) AuthenticateReviewerToken(ctx context.Context, plaintext string)
 // Each code that is checked is recorded, right or wrong. After a few wrong ones the error is TooManyCodesError until the token has
 // waited: see attempts. action is what the code was for.
 func (s *Store) VerifyReviewerTOTP(ctx context.Context, by AuthenticatedReviewer, action, code string) (bool, error) {
-	count, wait, err := s.codes.take(ctx, by.ID)
+	at, count, wait, err := s.codes.take(ctx, by.ID)
 	if err != nil {
 		return false, err
 	}
 	if count == 0 {
 		return false, &TooManyCodesError{Wait: wait}
 	}
-	ok, err := s.totpHolds(ctx, by.ID, code)
-	if err != nil || ok {
-		s.codes.giveBack(by.ID)
+	step, err := s.codeStep(ctx, by.ID, code)
+	if err != nil || step > 0 {
+		s.codes.giveBack(by.ID, at)
 	}
 	if err != nil {
-		return false, err
+		return false, s.noteRefused(ctx, err, by, action)
 	}
 	d := factorDetail{Factor: "code", Action: action}
-	if ok {
-		err = s.logFactor(ctx, "second_factor_used", by, d)
-		return err == nil, err
+	if step == 0 {
+		d.WrongIn24h, d.PausedSeconds = count, int(wait.Seconds())
+		return false, s.logFactor(ctx, "second_factor_failed", by, d)
 	}
-	d.WrongIn24h, d.PausedSeconds = count, int(wait.Seconds())
-	return false, s.logFactor(ctx, "second_factor_failed", by, d)
+	if err := s.logFactor(ctx, "second_factor_used", by, d); err != nil {
+		return false, err
+	}
+	if c, _ := ctx.Value(codeKey{}).(*CodeInUse); c != nil {
+		*c = CodeInUse{by: by, action: action, step: step}
+		return true, nil
+	}
+	err = s.UseNow(ctx, &CodeInUse{by: by, action: action, step: step})
+	return err == nil, err
 }
 
-func (s *Store) totpHolds(ctx context.Context, tokenID, code string) (bool, error) {
-	sealed, err := s.q.GetReviewerTOTPSecret(ctx, tokenID)
+// codeStep returns the half-minute step that the code belongs to, or 0 if it is wrong.
+func (s *Store) codeStep(ctx context.Context, tokenID, code string) (int64, error) {
+	row, err := s.q.GetReviewerTOTPSecret(ctx, tokenID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
+			return 0, nil
 		}
-		return false, fmt.Errorf("store: get reviewer totp secret: %w", err)
+		return 0, fmt.Errorf("store: get reviewer totp secret: %w", err)
 	}
-	if len(sealed) == 0 {
-		return false, nil
+	if len(row.TotpSecretEnc) == 0 {
+		return 0, nil
 	}
 	if s.keys.Secrets.Key == nil {
-		return false, errors.New("store: cannot verify TOTP without a sealing key " +
+		return 0, errors.New("store: cannot verify TOTP without a sealing key " +
 			"(build the Store with NewSealed)")
 	}
-	secret, err := s.keys.Secrets.OpenAAD(sealed, totpBinding(tokenID))
+	secret, err := s.keys.Secrets.OpenAAD(row.TotpSecretEnc, totpBinding(tokenID))
 	if err != nil {
 		// Never a wrong code, so don't report it as one.
-		return false, fmt.Errorf("store: the enrolled totp secret does not open: it was sealed under another "+
+		return 0, fmt.Errorf("store: the enrolled totp secret does not open: it was sealed under another "+
 			"key, or for another device, or by a version that did not bind secrets to devices (enrol it again): %w", err)
 	}
-	return totp.Validate(code, string(secret)), nil
+	now := time.Now().Unix() / 30
+	for _, step := range []int64{now - 1, now, now + 1} { // as authenticator apps expect: clocks differ
+		ok, err := hotp.ValidateCustom(code, uint64(step), string(secret), hotp.ValidateOpts{Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+		if err != nil || !ok {
+			continue // also for a code that is no six digits
+		}
+		if row.LastCodeStep > now+1 {
+			return 0, ErrCodeClock
+		}
+		if step <= row.LastCodeStep {
+			return 0, ErrCodeUsed
+		}
+		return step, nil
+	}
+	return 0, nil
 }
 
 // ListReviewerTokens returns every token, active or revoked, oldest first.

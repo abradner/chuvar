@@ -10,7 +10,11 @@ SELECT id, label FROM reviewer_tokens
 WHERE token_hash = $1 AND revoked_at IS NULL;
 
 -- name: GetReviewerTOTPSecret :one
-SELECT totp_secret_enc FROM reviewer_tokens WHERE id = $1;
+SELECT totp_secret_enc, last_code_step FROM reviewer_tokens WHERE id = $1;
+
+-- name: UseCodeStep :execrows
+-- No row means that this code, or a later one, has been used.
+UPDATE reviewer_tokens SET last_code_step = @step::bigint WHERE id = @id AND last_code_step < @step::bigint;
 
 -- name: ListReviewerTOTPSecrets :many
 SELECT id, label, totp_secret_enc FROM reviewer_tokens WHERE totp_secret_enc IS NOT NULL ORDER BY created_at;

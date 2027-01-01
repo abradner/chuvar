@@ -21,7 +21,7 @@ func TestAttempts(t *testing.T) {
 	a := &attempts{now: func() time.Time { return now }, wrong: map[string][]time.Time{}, before: func(context.Context, string) ([]time.Duration, error) { return nil, nil }}
 	try := func(wantCount int, wantWait time.Duration) {
 		t.Helper()
-		count, wait, err := a.take(ctx, "phone")
+		_, count, wait, err := a.take(ctx, "phone")
 		require.NoError(t, err)
 		require.Equal(t, wantCount, count)
 		require.Equal(t, wantWait, wait)
@@ -40,14 +40,14 @@ func TestAttempts(t *testing.T) {
 		try(0, wait*time.Minute)
 		now = now.Add(wait * time.Minute)
 	}
-	count, wait, err := a.take(ctx, "laptop")
+	_, count, wait, err := a.take(ctx, "laptop")
 	require.NoError(t, err)
 	require.Equal(t, 1, count, "another token waits too")
 	require.Zero(t, wait)
 
 	// One that was right is not counted, and does not clear the others.
 	try(14, time.Hour)
-	a.giveBack("phone")
+	a.giveBack("phone", now)
 	try(14, time.Hour)
 	now = now.Add(wrongForgotten)
 	try(1, 0)
@@ -57,7 +57,7 @@ func TestAttempts(t *testing.T) {
 	var tried []time.Time
 	most := 0
 	for end := now.Add(5 * 24 * time.Hour); now.Before(end); now = now.Add(time.Second) {
-		if count, _, _ := a.take(ctx, "phone"); count > 0 {
+		if _, count, _, _ := a.take(ctx, "phone"); count > 0 {
 			tried = append(tried, now)
 			for now.Sub(tried[0]) >= 24*time.Hour {
 				tried = tried[1:]
@@ -68,6 +68,30 @@ func TestAttempts(t *testing.T) {
 	require.Equal(t, 33, most, "in any 24 hours")
 }
 
+// A check can be under way for longer than the wait, if the database stalls. Another one may have been wrong meanwhile, and that one has to stay.
+func TestAttempts_GivesBackItsOwn(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	a := &attempts{now: func() time.Time { return now }, wrong: map[string][]time.Time{}, before: func(context.Context, string) ([]time.Duration, error) { return nil, nil }}
+	var slow time.Time
+	for range wrongCodesAllowed {
+		at, count, _, err := a.take(ctx, "phone")
+		slow = at
+		require.NoError(t, err)
+		require.NotZero(t, count)
+	}
+	now = now.Add(time.Minute)
+	_, count, _, err := a.take(ctx, "phone")
+	require.NoError(t, err)
+	require.Equal(t, 6, count)
+	now = now.Add(time.Second)
+	a.giveBack("phone", slow)
+	_, count, wait, err := a.take(ctx, "phone")
+	require.NoError(t, err)
+	require.Zero(t, count, "the wait for the last wrong one is gone")
+	require.Equal(t, 59*time.Second, wait)
+}
+
 // A thief can send as many at once as they like.
 func TestAttempts_AtTheSameTime(t *testing.T) {
 	a := &attempts{now: time.Now, wrong: map[string][]time.Time{}, before: func(context.Context, string) ([]time.Duration, error) { return nil, nil }}
@@ -76,7 +100,7 @@ func TestAttempts_AtTheSameTime(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 200 {
 		wg.Go(func() {
-			if count, _, _ := a.take(context.Background(), "phone"); count > 0 {
+			if _, count, _, _ := a.take(context.Background(), "phone"); count > 0 {
 				mu.Lock()
 				defer mu.Unlock()
 				checked++
@@ -128,6 +152,7 @@ func TestVerifyReviewerTOTP_RecordsAndLimitsWrongCodes(t *testing.T) {
 	const wrong = "00000x"
 	send := func(s *Store, by AuthenticatedReviewer, code string) bool {
 		t.Helper()
+		forgetUsedCodes(t, s)
 		ok, err := s.VerifyReviewerTOTP(ctx, by, "POST /api/grants", code)
 		require.NoError(t, err)
 		return ok
@@ -231,9 +256,9 @@ func TestAttempts_OneDoesNotHoldUpAnother(t *testing.T) {
 		return nil, nil
 	}}
 	done := make(chan struct{})
-	go func() { defer close(done); _, _, _ = a.take(context.Background(), "slow") }()
+	go func() { defer close(done); _, _, _, _ = a.take(context.Background(), "slow") }()
 	<-waiting
-	count, _, err := a.take(context.Background(), "phone")
+	_, count, _, err := a.take(context.Background(), "phone")
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 	close(goOn)
@@ -275,7 +300,7 @@ func TestNoteFailedAssertion_LimitsOnlyTheEntries(t *testing.T) {
 	require.Equal(t, "passkey", rows[0].Detail["factor"])
 	require.NotContains(t, rows[wrongCodesAllowed-1].Detail, "paused_seconds", "nothing waits")
 	for _, s := range []*Store{s, New(pool)} {
-		count, _, err := s.codes.take(ctx, "id")
+		_, count, _, err := s.codes.take(ctx, "id")
 		require.NoError(t, err)
 		require.Equal(t, 1, count, "a failed passkey counts as a wrong code")
 	}
@@ -386,12 +411,12 @@ func TestAttempts_KnowsTheOrderOfEarlierOnes(t *testing.T) {
 	a := &attempts{now: func() time.Time { return now }, wrong: map[string][]time.Time{}, before: func(context.Context, string) ([]time.Duration, error) {
 		return []time.Duration{20 * time.Second, time.Hour, 2 * time.Hour, 3 * time.Hour, 23 * time.Hour}, nil
 	}}
-	count, wait, err := a.take(context.Background(), "phone")
+	_, count, wait, err := a.take(context.Background(), "phone")
 	require.NoError(t, err)
 	require.Zero(t, count)
 	require.Equal(t, 40*time.Second, wait)
 	now = now.Add(61 * time.Minute)
-	count, wait, err = a.take(context.Background(), "phone")
+	_, count, wait, err = a.take(context.Background(), "phone")
 	require.NoError(t, err)
 	require.Equal(t, 5, count, "the first one is forgotten")
 	require.Equal(t, time.Minute, wait)

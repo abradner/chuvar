@@ -136,6 +136,7 @@ type ReviewerToken struct {
 	LastUsedAt    *time.Time
 	RevokedAt     *time.Time
 	TotpSecretEnc []byte
+	LastCodeStep  int64
 }
 
 type SigningPolicy struct {

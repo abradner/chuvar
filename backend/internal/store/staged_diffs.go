@@ -105,9 +105,9 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: begin tx: %w", err)
+		return StagedDiff{}, DedupeDisclosure{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -408,9 +408,9 @@ func toStagedDiff(row sqlcgen.StagedDiff) StagedDiff {
 // RejectDiff marks a pending diff rejected. Never touches `facts`. decidedBy is
 // logged to audit_log atomically with the rejection.
 func (s *Store) RejectDiff(ctx context.Context, diffID, decidedBy string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -487,9 +487,9 @@ func (e *DiffError) Unwrap() error { return e.Err }
 // CommitDiffs is CommitDiff for several proposals in one transaction: all of them become facts, or none does. Each leaves an audit entry of
 // its own. The facts come back in the order of diffs.
 func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy string) ([]Fact, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("store: begin commit tx: %w", err)
+		return nil, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)

@@ -85,10 +85,11 @@ func (a *attempts) remember(ctx context.Context, tokenID string) error {
 }
 
 // take counts an attempt as wrong before it is checked, so that many at the same time cannot get past the limit. count is how many
-// there were in 24 hours with this one, and wait how long the token waits if it is wrong. If it is waiting already, count is 0.
-func (a *attempts) take(ctx context.Context, tokenID string) (count int, wait time.Duration, err error) {
+// there were in 24 hours with this one, and wait how long the token waits if it is wrong. If it is waiting already, count is 0. at is for
+// giveBack.
+func (a *attempts) take(ctx context.Context, tokenID string) (at time.Time, count int, wait time.Duration, err error) {
 	if err := a.remember(ctx, tokenID); err != nil {
-		return 0, 0, err
+		return at, 0, 0, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -99,19 +100,20 @@ func (a *attempts) take(ctx context.Context, tokenID string) (count int, wait ti
 	a.wrong[tokenID] = wrong
 	if n := len(wrong); n > 0 {
 		if left := wrong[n-1].Add(waitAfter(n)).Sub(now); left > 0 {
-			return 0, left, nil
+			return at, 0, left, nil
 		}
 	}
 	a.wrong[tokenID] = append(wrong, now)
-	return len(wrong) + 1, waitAfter(len(wrong) + 1), nil
+	return now, len(wrong) + 1, waitAfter(len(wrong) + 1), nil
 }
 
-// giveBack is for an attempt that was not wrong, or could not be checked.
-func (a *attempts) giveBack(tokenID string) {
+// giveBack is for an attempt that was not wrong, or could not be checked. It takes back that one, and not one that came later. Two of the same
+// moment are as good as each other.
+func (a *attempts) giveBack(tokenID string, at time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if n := len(a.wrong[tokenID]); n > 0 {
-		a.wrong[tokenID] = a.wrong[tokenID][:n-1]
+	if i := slices.Index(a.wrong[tokenID], at); i >= 0 {
+		a.wrong[tokenID] = slices.Delete(a.wrong[tokenID], i, i+1)
 	}
 }
 
@@ -141,7 +143,7 @@ func (s *Store) logFactor(ctx context.Context, event string, by AuthenticatedRev
 // NoteFailedAssertion records that by sent a passkey assertion that did not hold. It limits only the entries: an assertion cannot be
 // guessed, and a passkey has to go on working while codes are paused.
 func (s *Store) NoteFailedAssertion(ctx context.Context, by AuthenticatedReviewer, action string) error {
-	count, _, err := s.assertions.take(ctx, by.ID)
+	_, count, _, err := s.assertions.take(ctx, by.ID)
 	if err != nil || count == 0 {
 		return err
 	}

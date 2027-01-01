@@ -96,9 +96,9 @@ func (s *Store) UpsertSigningPolicy(ctx context.Context, repo, policy, setBy str
 		return RepoSigningPolicy{}, fmt.Errorf("store: setBy must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return RepoSigningPolicy{}, fmt.Errorf("store: begin tx: %w", err)
+		return RepoSigningPolicy{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
