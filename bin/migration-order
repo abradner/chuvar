@@ -10,17 +10,21 @@
 #
 # The first form is for a branch. It compares the working tree, committed or
 # not, with main as origin has it now, and with the base branch as well if the
-# pull request is stacked on another one. The second is for a push to main: it
-# compares with main as it was before.
+# pull request is stacked on another one. The second compares with main as it was
+# at that commit: CI uses it for a push to main, and bin/release-tag with the tag
+# of the last release.
 #
 # What it can't see: what lands on main after it ran. Two pull requests can both
 # pass and then merge in the wrong order, so run it again right before a merge.
 #
 # The run on main after such a merge fails, but only that one: the next push
-# compares with a main that already has the bad order, and passes. bin/release-tag
-# looks at the tip alone, so it doesn't stop a release after that either. Whoever
-# sees `migrations` red on main has to repair the order; a green run after it
-# proves nothing.
+# compares with a main that already has the bad order, and passes. Whoever sees
+# `migrations` red on main has to repair the order; a green run after it proves
+# nothing. bin/release-tag still refuses if a database at the last release would
+# miss the migration, but not if only one migrated from main since then would.
+#
+# It exits with 1 if something is wrong with the migrations, and with 3 if it
+# can't compare them.
 #
 # It leaves edits and deletions of merged migrations to review. AGENTS.md §4
 # rules edits out, but the followup PR of a stack has made them, and renumbering
@@ -51,7 +55,7 @@ refuse() {
 }
 stop() {
   refuse "$*"
-  exit 1
+  exit 3
 }
 
 top=$(git rev-parse --show-toplevel)
@@ -128,7 +132,7 @@ check_dates() {
 }
 
 if [ -n "$since" ]; then
-  compare "main before this push" "$since"
+  compare "main as of $since" "$since"
   check_dates
 else
   compare main refs/heads/main

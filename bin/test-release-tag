@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Tests bin/release-tag against throwaway git repositories, with a stand-in for
+# gh. Run: bin/test-release-tag
+#
+# It never touches this repository or its origin. The repositories stay in the
+# temporary directory, a few MB a run.
+set -euo pipefail
+
+script=$(cd "$(dirname "$0")" && pwd)/release-tag
+dir=backend/internal/db/migrations
+
+# The machine's git settings, and a hook that runs this, stay out of it.
+unset "${!GIT_@}" GITHUB_ACTIONS
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-tag.XXXXXX")
+
+# What the script leaves in the temporary directory shows up here.
+mkdir "$tmp/left"
+export TMPDIR=$tmp/left
+
+# gh answers with what $checks holds: a conclusion and a name on each line.
+mkdir "$tmp/bin"
+cat >"$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+printf '%b' "$checks"
+GH
+chmod +x "$tmp/bin/gh"
+export PATH=$tmp/bin:$PATH
+green='success\tbackend\nskipped\tfrontend\nsuccess\tmigrations\n'
+export checks=$green
+
+failed=0
+count=0
+cases=0
+
+# Migration numbers in the tests are days of January 2026, and releases are cut
+# at midnight.
+number() { printf '202601%02d000000' "$1"; }
+release() { printf 'v202601%02d0000' "$1"; }
+
+# add <repository> <day> <name>: write a migration's two files.
+add() {
+  mkdir -p "$1/$dir"
+  echo "up $3" >"$1/$dir/$(number "$2")_$3.up.sql"
+  echo "down $3" >"$1/$dir/$(number "$2")_$3.down.sql"
+}
+commit() { git -C "$1" add -A && git -C "$1" commit -q --allow-empty -m test; }
+tag() { git -C "$1" tag -a "$2" -m test; }
+
+# main has the migrations of day 1 and day 10, and was released on day 10.
+mkdir -p "$tmp/template/origin"
+git -C "$tmp/template/origin" init -q -b main --template=
+add "$tmp/template/origin" 1 init
+add "$tmp/template/origin" 10 newest
+commit "$tmp/template/origin"
+git clone -q --template= "$tmp/template/origin" "$tmp/template/work"
+tag "$tmp/template/origin" "$(release 10)"
+
+# Each case gets its own pair: $origin has main checked out, and $work is the
+# operator's clone. It is not level with $origin unless a case makes it so.
+begin() {
+  name=$1
+  cases=$((cases + 1))
+  pair=$tmp/$cases
+  cp -R "$tmp/template" "$pair"
+  origin=$pair/origin
+  work=$pair/work
+  git -C "$work" remote set-url origin "$origin"
+}
+
+run() {
+  code=0
+  output=$(cd "$work" && "$script" "$@" 2>&1) || code=$?
+  count=$((count + 1))
+}
+report() {
+  echo "FAIL: $name: $1" >&2
+  printf '%s\n' "$output" | sed 's/^/    /' >&2
+  failed=1
+}
+# passes [<text the output must have>], as a rehearsal
+passes() {
+  run --dry-run
+  if [ "$code" -ne 0 ]; then
+    report "should pass, but exited with $code"
+  elif [[ $output != *"${1-}"* ]]; then
+    report "should say: $1"
+  fi
+}
+# refused <text the output must have>
+refused() {
+  run --dry-run
+  if [ "$code" -ne 1 ]; then
+    report "should be refused, but exited with $code"
+  elif [[ $output != *"$1"* ]]; then
+    report "should say: $1"
+  fi
+}
+tags() { git -C "$1" tag | sort | tr '\n' ' '; }
+
+after_10="doesn't sort after $(number 10), the newest migration on main as of $(release 10)."
+
+begin "nothing since the last release"
+passes "Migrations are in order. New here: none"
+
+begin "a later migration since the last release"
+add "$origin" 11 later
+commit "$origin"
+passes "New here: $(number 11)_later.down.sql $(number 11)_later.up.sql"
+
+begin "an earlier migration, in the last push and then under a later one"
+add "$origin" 9 earlier
+commit "$origin"
+refused "$(number 9)_earlier.up.sql $after_10"
+commit "$origin"
+refused "$(number 9)_earlier.up.sql $after_10"
+[[ $output == *"compared with the last release, $(release 10)"* ]] || report "should name the last release"
+
+begin "the order is repaired"
+add "$origin" 9 earlier
+commit "$origin"
+git -C "$origin" rm -q "$dir/$(number 9)*"
+add "$origin" 11 earlier
+commit "$origin"
+passes
+
+begin "it is main that counts, not what is checked out"
+add "$work" 9 mine
+passes
+git -C "$work" checkout -q -b feature
+commit "$work"
+passes
+git -C "$work" checkout -q main
+add "$origin" 9 earlier
+commit "$origin"
+refused "$(number 9)_earlier.up.sql $after_10"
+[[ $output != *_mine* ]] || report "should not look at the checkout"
+
+for subdirectory in backend docs; do
+  begin "from a subdirectory: $subdirectory"
+  add "$origin" 9 earlier
+  commit "$origin"
+  mkdir -p "$work/$subdirectory"
+  work=$work/$subdirectory
+  refused "$(number 9)_earlier.up.sql $after_10"
+done
+
+begin "from a linked worktree"
+add "$origin" 11 later
+commit "$origin"
+git -C "$work" worktree add -q "$pair/linked"
+work=$pair/linked
+passes "New here: $(number 11)_later"
+add "$origin" 9 earlier
+commit "$origin"
+refused "$(number 9)_earlier.up.sql $after_10"
+
+begin "the newest release counts"
+add "$origin" 12 second
+commit "$origin"
+tag "$origin" "$(release 12)"
+add "$origin" 11 late
+commit "$origin"
+refused "$(number 11)_late.up.sql doesn't sort after $(number 12), the newest migration on main as of $(release 12)."
+
+begin "tags that aren't releases"
+add "$origin" 12 second
+commit "$origin"
+for other in v9 vnext v9999999999999 v99999999999 x/v999999999999 v999999999999-rc; do tag "$origin" "$other"; done
+passes "New here: $(number 12)_second"
+tag "$work" v999999999999
+passes "New here: $(number 12)_second"
+
+begin "no release yet"
+git -C "$origin" tag -d "$(release 10)" >/dev/null
+add "$origin" 9 earlier
+commit "$origin"
+passes "No release yet"
+
+begin "the last release is older than the first migration"
+git -C "$origin" tag -d "$(release 10)" >/dev/null
+git -C "$origin" checkout -q --orphan old
+git -C "$origin" rm -rqf .
+commit "$origin"
+tag "$origin" "$(release 1)"
+git -C "$origin" checkout -q main
+passes "$(release 1), has no migrations"
+
+begin "the last release has its migrations somewhere else"
+git -C "$origin" mv backend/internal/db/migrations backend/migrations
+commit "$origin"
+tag "$origin" "$(release 11)"
+git -C "$origin" mv backend/migrations backend/internal/db/migrations
+commit "$origin"
+refused "There is no $dir on main as of $(release 11)"
+
+begin "main has no migrations any more"
+git -C "$origin" rm -rq "$dir"
+commit "$origin"
+refused "No migrations in $dir."
+
+begin "a number that isn't a date, until it is released"
+echo up >"$origin/$dir/20260110250000_x.up.sql"
+commit "$origin"
+refused "20260110250000_x.up.sql needs a real date and time"
+tag "$origin" "$(release 11)"
+add "$origin" 12 later
+commit "$origin"
+passes "New here: $(number 12)_later"
+
+begin "the last release has a later name than the new one"
+tag "$origin" v209901010000
+refused "doesn't sort after the last release, v209901010000"
+
+begin "a tag here that isn't the one on origin"
+git -C "$work" tag "$(release 10)" 'HEAD^{tree}'
+refused "Can't fetch main and the tags from origin"
+
+begin "what to do about a migration out of order"
+add "$origin" 9 earlier
+commit "$origin"
+refused "Repair it on main"
+[[ $output != *"nothing is known to be wrong"* ]] || report "should not say that it could not compare"
+
+begin "what to do if it can't compare"
+git -C "$origin" mv backend/internal/db/migrations backend/migrations
+commit "$origin"
+refused "nothing is known to be wrong"
+[[ $output != *"Repair it on main"* ]] || report "should not ask for a repair"
+
+for bad in 'failure\tmigrations\n' 'RUNNING\tbackend\n' 'cancelled\tbackend\n'; do
+  begin "a check on the tip that isn't green: $bad"
+  checks=$green$bad
+  refused "main is not green"
+  checks=$green
+done
+
+begin "no checks on the tip"
+checks=
+refused "No check runs found"
+checks=$green
+
+begin "the tag is pushed only if all is well"
+add "$origin" 9 earlier
+commit "$origin"
+run
+[ "$code" -eq 1 ] || report "should be refused, but exited with $code"
+[ "$(tags "$origin")" = "$(release 10) " ] || report "has pushed a tag: $(tags "$origin")"
+[ "$(tags "$work")" = "$(release 10) " ] || report "has left a tag behind: $(tags "$work")"
+git -C "$origin" rm -q "$dir/$(number 9)*"
+commit "$origin"
+passes
+[ "$(tags "$origin")" = "$(release 10) " ] || report "a rehearsal has pushed a tag: $(tags "$origin")"
+run
+[ "$code" -eq 0 ] || report "should pass, but exited with $code"
+new=$(git -C "$origin" tag --points-at main)
+[[ $new =~ ^v[0-9]{12}$ ]] || report "should have tagged main's tip"
+
+begin "arguments it doesn't know"
+for argument in --dryrun --since x; do
+  run "$argument"
+  [ "$code" -eq 2 ] || report "'$argument' should be a usage error, but exited with $code"
+done
+
+begin "nothing is left in the temporary directory"
+output=$(ls -A "$tmp/left")
+[ -z "$output" ] || report "these are"
+
+if [ "$failed" -ne 0 ]; then exit 1; fi
+echo "bin/release-tag: $cases cases, $count runs, all as expected."

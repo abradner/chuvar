@@ -77,13 +77,16 @@ passes() {
   run "$@"
   [ "$code" -eq 0 ] || report "should pass, but exited with $code"
 }
-# refused <text the message must have> [<argument>...]
-refused() {
-  local text=$1
-  shift
+# refused, stopped <text the message must have> [<argument>...]: something is wrong
+# with the migrations, or they can't be compared.
+refused() { ends_with 1 "$@"; }
+stopped() { ends_with 3 "$@"; }
+ends_with() {
+  local want=$1 text=$2
+  shift 2
   run "$@"
-  if [ "$code" -ne 1 ]; then
-    report "should be refused, but exited with $code"
+  if [ "$code" -ne "$want" ]; then
+    report "should exit with $want, but exited with $code"
   elif [[ $output != *"$text"* ]]; then
     report "should say: $text"
   fi
@@ -198,7 +201,7 @@ add "$work" 13 mine
 passes base
 
 begin "a base branch that is gone"
-refused "Can't fetch base from origin" base
+stopped "Can't fetch base from origin" base
 
 begin "up without down, and the down file later"
 add_up "$work" 11 alone
@@ -317,30 +320,30 @@ add "$origin" 9 earlier
 commit "$origin"
 git -C "$work" pull -q origin main
 passes
-refused "$(number 9)_earlier.up.sql doesn't sort after $(number 11), the newest migration on main before this push." --since "$before"
-refused "Can't fetch main before this push" --since 0000000000000000000000000000000000000000
+refused "$(number 9)_earlier.up.sql doesn't sort after $(number 11), the newest migration on main as of $before." --since "$before"
+stopped "Can't fetch main as of 0000000000" --since 0000000000000000000000000000000000000000
 
 begin "origin can't be reached"
 git -C "$work" remote set-url origin "$tmp/nowhere"
-refused "Can't fetch main from origin"
+stopped "Can't fetch main from origin"
 
 begin "no migrations in the working tree"
 work=$pair/empty
 new_repository "$work"
 git -C "$work" remote add origin "$origin"
-refused "No migrations in $dir."
+stopped "No migrations in $dir."
 mkdir -p "$work/$dir"
-refused "No migrations in $dir."
+stopped "No migrations in $dir."
 
 begin "no migrations on main"
 new_repository "$pair/empty"
 commit "$pair/empty"
 git -C "$work" remote set-url origin "$pair/empty"
-refused "There is no $dir on main"
+stopped "There is no $dir on main"
 mkdir -p "$pair/empty/$dir"
 echo text >"$pair/empty/$dir/README.md"
 commit "$pair/empty"
-refused "No migrations in $dir on main"
+stopped "No migrations in $dir on main"
 
 begin "from a subdirectory"
 add "$work" 9 earlier
