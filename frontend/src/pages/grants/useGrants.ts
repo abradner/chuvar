@@ -1,8 +1,21 @@
-import { type FormEvent, useEffect, useState } from "react";
-import { api, ApiError, type Grant, type GrantRequest } from "../api/client";
-import { promptSecondFactor } from "./secondFactor";
+// The data side of the Grants feature: fetching, state, domain rules and the
+// prompts that guard each change. No JSX (AGENTS.md §6, "UI component
+// standard"); everything UI-shaped lives in GrantsView.
+import { useEffect, useState } from "react";
+import { api, ApiError, type Grant, type GrantRequest } from "../../api/client";
+import { promptSecondFactor } from "../secondFactor";
 
-export function GrantsPage() {
+// Re-exported so the view can type its props without importing from api/.
+export type { Grant, GrantRequest };
+
+// The "New grant" form as typed. Checking it is this hook's job, not the view's.
+export interface NewGrant {
+  scopes: string;
+  depth: string;
+  ttlMinutes: string;
+}
+
+export function useGrants() {
   const [subject, setSubject] = useState("agent-a");
   const [grants, setGrants] = useState<Grant[]>([]);
   const [requests, setRequests] = useState<GrantRequest[]>([]);
@@ -22,10 +35,6 @@ export function GrantsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-
-  const [newScopes, setNewScopes] = useState("");
-  const [newDepth, setNewDepth] = useState("facts");
-  const [newTTLMinutes, setNewTTLMinutes] = useState("");
 
   // refreshKey exists so create/revoke can trigger a reload through the exact
   // same cancellable effect the subject field uses, instead of firing a separate,
@@ -152,17 +161,17 @@ export function GrantsPage() {
   const isExpiringSoon = (g: Grant) =>
     g.active && g.expires_at != null && new Date(g.expires_at).getTime() - Date.now() <= expiringWarningWindowMs;
 
-  const createGrant = async (e: FormEvent) => {
-    e.preventDefault();
+  // Resolves to whether the grant was created, so the view knows to clear its field.
+  const create = async ({ scopes: scopeList, depth, ttlMinutes }: NewGrant) => {
     setError(null);
 
-    const scopes = newScopes
+    const scopes = scopeList
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
     if (scopes.length === 0) {
       setError("At least one scope is required");
-      return;
+      return false;
     }
 
     // A non-numeric or blank TTL must not silently become "no expiry" — this
@@ -175,11 +184,11 @@ export function GrantsPage() {
     // a non-integer number of seconds (floating-point rounding) that fails the
     // backend's JSON decode instead of surfacing a clear validation message here.
     let ttlSeconds: number | undefined;
-    if (newTTLMinutes.trim() !== "") {
-      const minutes = Number(newTTLMinutes);
+    if (ttlMinutes.trim() !== "") {
+      const minutes = Number(ttlMinutes);
       if (!Number.isInteger(minutes) || minutes <= 0) {
         setError("TTL must be a positive whole number of minutes, or left blank for no expiry");
-        return;
+        return false;
       }
       ttlSeconds = minutes * 60;
     }
@@ -190,120 +199,32 @@ export function GrantsPage() {
     setCreating(true);
     try {
       const factor = await promptSecondFactor("create this grant");
-      if (factor === null) return;
-      await api.createGrant(subject.trim(), scopes, newDepth, factor, ttlSeconds);
-      setNewScopes("");
+      if (factor === null) return false;
+      await api.createGrant(subject.trim(), scopes, depth, factor, ttlSeconds);
       setRefreshKey((k) => k + 1);
+      return true;
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
+      return false;
     } finally {
       setCreating(false);
     }
   };
 
-  return (
-    <section>
-      <h2>Grants</h2>
-      {loadError && <p className="error">{loadError}</p>}
-      {requestsLoadError && <p className="error">{requestsLoadError}</p>}
-      {error && <p className="error">{error}</p>}
-
-      {requests.length > 0 && (
-        <>
-          <h3>Requested by agents</h3>
-          <ul className="grant-request-list">
-            {requests.map((r) => (
-              <li key={r.id} className="grant-card">
-                <p className="diff-meta">
-                  <span className="proposer">from {r.subject}</span>
-                </p>
-                <p className="scopes">{r.requested_scopes.join(", ")}</p>
-                <p className="grant-meta">
-                  depth: {r.depth}
-                  {r.requested_ttl_seconds != null && ` · ${Math.round(r.requested_ttl_seconds / 60)} min`}
-                </p>
-                {r.justification && <p className="diff-content">{r.justification}</p>}
-                <div className="actions">
-                  <button disabled={busyId === r.id} onClick={() => decideRequest(r.id, "approve")}>
-                    Approve
-                  </button>
-                  <button disabled={busyId === r.id} onClick={() => decideRequest(r.id, "deny")} className="secondary">
-                    Deny
-                  </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-
-      <label className="subject-field">
-        Subject
-        <input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="agent-a" />
-      </label>
-
-      <ul className="grant-list">
-        {grants.map((g) => (
-          <li key={g.id} className="grant-card">
-            <p className="scopes">{g.scopes.join(", ")}</p>
-            <p className="grant-meta">
-              depth: {g.depth} · {g.active ? "active" : g.revoked_at ? "revoked" : "expired"}
-              {g.expires_at && ` · expires ${new Date(g.expires_at).toLocaleString()}`}
-              {isExpiringSoon(g) && <span className="expiring-soon"> · expiring soon</span>}
-            </p>
-            {g.active && (
-              <div className="actions">
-                <button disabled={busyId === g.id} onClick={() => renew(g.id)}>
-                  Renew
-                </button>
-                <button disabled={busyId === g.id} onClick={() => revoke(g.id)} className="secondary">
-                  Revoke
-                </button>
-              </div>
-            )}
-          </li>
-        ))}
-        {grants.length === 0 && <p className="empty">No grants for this subject.</p>}
-      </ul>
-
-      <form onSubmit={createGrant} className="new-grant-form">
-        <h3>New grant</h3>
-        <label>
-          Scopes (comma-separated)
-          <input
-            value={newScopes}
-            onChange={(e) => setNewScopes(e.target.value)}
-            placeholder="identity.basic, projects.spritz.read"
-          />
-        </label>
-        <label>
-          Depth
-          <select value={newDepth} onChange={(e) => setNewDepth(e.target.value)}>
-            <option value="summary">summary</option>
-            <option value="facts">facts</option>
-            <option value="full">full</option>
-          </select>
-        </label>
-        <label>
-          TTL (minutes, blank = no expiry)
-          {/* type="text" rather than type="number" is deliberate: a native number
-              input silently blocks form submission on an out-of-range/invalid
-              value (varies by browser) before our own onSubmit handler ever runs,
-              so the clearer, consistently-styled validation message below never
-              gets a chance to show. inputMode still gives mobile keyboards the
-              numeric layout; our own JS validation is the single source of truth
-              for what counts as valid. */}
-          <input
-            type="text"
-            inputMode="numeric"
-            value={newTTLMinutes}
-            onChange={(e) => setNewTTLMinutes(e.target.value)}
-          />
-        </label>
-        <button type="submit" disabled={creating}>
-          Create grant
-        </button>
-      </form>
-    </section>
-  );
+  return {
+    subject,
+    setSubject,
+    grants,
+    requests,
+    loadError,
+    requestsLoadError,
+    error,
+    busyId,
+    creating,
+    isExpiringSoon,
+    decideRequest,
+    revoke,
+    renew,
+    create,
+  };
 }

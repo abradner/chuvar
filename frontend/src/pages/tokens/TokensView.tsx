@@ -105,9 +105,7 @@ export function TokensView({
           </li>
         ))}
         {/* Wrapped in <li> because a <ul> may only contain <li> children —
-            bare <p> here is invalid HTML and reads poorly to a screen reader.
-            The sibling Grants/StagedDiffs pages still have the unwrapped
-            shape; not fixed here to keep this PR to its own surface. */}
+            bare <p> here is invalid HTML and reads poorly to a screen reader. */}
         {/* Gated on !loading && !loadError: tokens starts as [] regardless of
             whether the first fetch has even returned yet, so without these
             an in-flight request or a failed one both rendered as a confirmed

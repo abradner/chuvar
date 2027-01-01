@@ -2,11 +2,11 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GrantsPage } from "./Grants";
-import { api, ApiError } from "../api/client";
-import type { Grant, GrantRequest } from "../api/client";
+import { api, ApiError } from "../../api/client";
+import type { Grant, GrantRequest } from "../../api/client";
 
-vi.mock("../api/client", async () => {
-  const actual = await vi.importActual<typeof import("../api/client")>("../api/client");
+vi.mock("../../api/client", async () => {
+  const actual = await vi.importActual<typeof import("../../api/client")>("../../api/client");
   return {
     ...actual,
     api: {
