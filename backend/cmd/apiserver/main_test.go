@@ -432,8 +432,8 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 	}
 }
 
-// An unacknowledged tripwire event, or a record that cannot be used, stops the start
-// before the custody key is opened. Without either, the start gets as far as that.
+// An unacknowledged tripwire event, a record that cannot be used, or too many rights stop the start
+// before the custody key is opened. Without any of them, the start gets as far as that.
 func TestRun_StaysDownAfterATripwire(t *testing.T) {
 	const childEnv = "CHUVAR_APISERVER_TEST_TRIPWIRE_CHILD"
 	if os.Getenv(childEnv) == "1" {
@@ -474,7 +474,12 @@ func TestRun_StaysDownAfterATripwire(t *testing.T) {
 	statement(`UPDATE tripwire_events SET acknowledged_at = now()`)
 	start(custodyAsked, tripped)
 
-	statement(`ALTER TABLE tripwire_events RENAME TO tripwire_events_away`)
-	defer statement(`ALTER TABLE tripwire_events_away RENAME TO tripwire_events`)
+	statement(`GRANT DELETE ON audit_log TO chuvar_app`)
+	t.Cleanup(func() { statement(`REVOKE DELETE ON audit_log FROM chuvar_app`) })
+	start("chuvar_app: DELETE on table public.audit_log", custodyAsked)
+	statement(`REVOKE DELETE ON audit_log FROM chuvar_app`)
+
+	statement(`ALTER TABLE tripwire_events RENAME TO tripwire_events_away; REVOKE ALL ON tripwire_events_away FROM chuvar_app`)
+	defer statement(`ALTER TABLE tripwire_events_away RENAME TO tripwire_events; GRANT SELECT, INSERT (signal, detail) ON tripwire_events TO chuvar_app`)
 	start(unusable, custodyAsked)
 }

@@ -67,6 +67,10 @@ func run() error {
 		return err
 	}
 	db.WarnIfOverprivileged(ctx, pool, "apiserver")
+	// The tripwire's record is worth nothing if this role can change it.
+	if err := db.CheckRights(ctx, pool); err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
 	// Before the custody key is asked for: after a suspected attack, nothing opens
 	// the vault for serving until a person has looked into it.
 	if err := db.CheckTripwire(ctx, pool); err != nil {

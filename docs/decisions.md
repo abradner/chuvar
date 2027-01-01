@@ -59,6 +59,59 @@ key must never have opened the vault. The rest of that entry stands.
 
 ---
 
+## 2026-12-23 — apiserver refuses to start with more database rights than the migrations give
+
+**At each start `apiserver` compares everything its database role can do with a list of what the
+migrations let it do, and does not start if there is more. `cmd/migrate -reset-rights` puts the
+tables right again.**
+
+**Context.** Several promises rest on what `chuvar_app` cannot do: change the audit log, delete
+reviewer devices, clear the enrollment latch, acknowledge a tripwire event. The migrations take
+those rights away from a role that gets every right on a new table by default. A dump
+restored over a migrated database makes the tables anew, so the default is back and the
+narrower rights are not. Nothing noticed.
+
+**What was decided.**
+- *One list, `internal/db/apiserver_rights.txt`, held to the migrations by a test.* A migration that
+  widens what `apiserver` may do shows as a changed line in its diff.
+- *Every way to a right counts*: granted to the role or to everyone, on a column, to hand on, by
+  default for tables to come, as a member of another role, as an owner, as a superuser. Postgres's own
+  objects count too, against what Postgres itself gives everyone. Types and languages don't, nor do functions that belong to an extension and
+  run with its owner's rights, nor default rights on what a role other than chuvar's owner will make, because the company that hosts the
+  database may have some that nobody else can change. What any role can make by itself doesn't either: otherwise every role could keep `apiserver` down.
+- *What everyone has counts even if `chuvar_app` may have it*, because `brokerd`'s role then has it too.
+- *It comes after the check on the schema `public`* (the entry below on what other roles can put there). That one asks what others could make the owner
+  run, this one what `apiserver`'s role could do to chuvar's data. What both would find, such as `chuvar_app` as an owner in `public`, the first one names.
+- *It refuses.* A warning in a log would leave the promises broken without anyone reading it.
+- *It never repairs by itself.* The same rights could be an intruder's work, so a person has to look first.
+- *The command repairs tables, and only names the rest.* What `chuvar_app` owns is never handed to the owner, as a first
+  version of the guide said: whoever made it could then run code as the owner.
+
+**Rejected alternatives.**
+- *`cmd/migrate` putting the rights back on every run.* It would remove the trace of a break-in in
+  passing.
+- *Printing the statements for the rest.* A first version did. They have names in them that someone else may have chosen, and the operator would
+  paste them as the owner. The lines are worded so that `REVOKE` can be put before them instead.
+- *No default rights for new tables.* Better in itself, but a restore could still go wrong in the
+  other ways, and it changes how every later migration is written.
+- *Refusing to connect as the owner as well.* The quick start does that, and `WarnIfOverprivileged`
+  says when that ends. It stays a warning here, and is now also given for a role that may become the owner.
+
+The entry below on acknowledging a tripwire event says that its check does not look for rights that the role has only after
+switching to another one. This check does, and comes first.
+
+**Accepted costs.**
+- A setup that has too many rights today stops at its next start: after such a restore, with a
+  table of the operator's own in `public`, or with a role given to `chuvar_app`.
+- A new table needs its lines in the list.
+- It looks once per start and at one database, and it does not judge the owner's own code or settings, such as a trigger.
+- An older `apiserver` on a newer schema leaves tables that it does not know out of the comparison. If a later migration
+  gave it more on a table that it does know, it refuses, and going back to that version takes a change by hand. It can't tell such a right from a stray one.
+
+**Status:** standing.
+
+---
+
 ## 2026-12-23 — A tripwire event is acknowledged with the database owner's rights
 
 **`apiserver` does not start while a tripwire event is unacknowledged, or while one could be

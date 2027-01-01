@@ -18,6 +18,9 @@
 //
 // -acknowledge does neither of these. It lets apiserver start again after a tripwire,
 // and is here because apiserver's own database role must not be able to do that.
+//
+// -reset-rights takes back what apiserver's database role should not have, for instance
+// after a restore.
 package main
 
 import (
@@ -26,26 +29,35 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"github.com/abradner/chuvar/backend/internal/config"
 	"github.com/abradner/chuvar/backend/internal/db"
 )
 
 func main() {
+	// Without this, a report to a pipe that nobody reads any more would end the program on the spot, and what it did would be lost.
+	signal.Ignore(syscall.SIGPIPE)
 	rewriteSealed := flag.Bool("rewrite-sealed", false, "also remove old encrypted values from Postgres's files; stop chuvar first")
 	acknowledge := flag.String("acknowledge", "", "say that a person has looked into this tripwire event, by its id, so that apiserver "+
 		"can start again; \"all\" sets the whole record of events aside, also when it is damaged")
+	resetRights := flag.Bool("reset-rights", false, "give apiserver's database role the rights on tables that the migrations do, and no other")
 	flag.Parse()
 	var err error
 	switch {
 	case flag.NArg() > 0:
 		err = fmt.Errorf("unexpected argument %q", flag.Arg(0))
-	case given("acknowledge") && *rewriteSealed:
-		err = errors.New("-acknowledge and -rewrite-sealed do not go together")
+	case given("acknowledge") && (*rewriteSealed || *resetRights) || *rewriteSealed && *resetRights:
+		err = errors.New("one flag at a time")
 	case given("acknowledge"):
 		err = acknowledgeTripwire(*acknowledge, os.Stdout, askAtTerminal)
+	case *resetRights:
+		err = resetApiserverRights(os.Stdout)
 	default:
 		err = run(*rewriteSealed)
 	}
@@ -110,4 +122,37 @@ func cleanUp(databaseURL string, rewriteSealed bool) error {
 	}
 	slog.Info("migrate: no copy of a retired key is left in the files of the key tables")
 	return nil
+}
+
+func resetApiserverRights(out io.Writer) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	taken, left, err := db.ResetRights(context.Background(), cfg.DatabaseURL)
+	did := "Taken away from"
+	if errors.Is(err, db.ErrOutcomeUnknown) {
+		did = "Perhaps taken away from"
+	}
+	var report strings.Builder
+	for _, right := range taken {
+		fmt.Fprintln(&report, did, right)
+	}
+	for i, right := range left {
+		if i == 0 {
+			fmt.Fprintln(&report, "\nLeft for you to judge, and to take away by hand:")
+		}
+		fmt.Fprintln(&report, right)
+	}
+	if err == nil {
+		fmt.Fprintf(&report, "Done. %d rights taken away. chuvar_app has the rights that the migrations give it, and no others.\n", len(taken))
+	}
+	if report.Len() == 0 {
+		return err
+	}
+	if _, writeErr := io.WriteString(out, report.String()); writeErr != nil {
+		// Another run could not say again what this one took.
+		return errors.Join(err, fmt.Errorf("the command has run, but its report could not be written: %w. It was: %s", writeErr, report.String()))
+	}
+	return err
 }

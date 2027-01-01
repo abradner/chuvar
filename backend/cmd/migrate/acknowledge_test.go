@@ -109,7 +109,7 @@ func TestAcknowledgeTripwire_OutputBroken(t *testing.T) {
 	require.NoError(t, db.CheckTripwire(ctx, pool))
 }
 
-// None of these may go on to migrate, or to acknowledge anything.
+// None of these may go on to migrate, or to acknowledge or reset anything.
 func TestMain_RefusesUnclearAcknowledgements(t *testing.T) {
 	const childEnv = "CHUVAR_MIGRATE_TEST_ARGS"
 	if args, isChild := os.LookupEnv(childEnv); isChild {
@@ -119,7 +119,9 @@ func TestMain_RefusesUnclearAcknowledgements(t *testing.T) {
 	}
 	for name, c := range map[string]struct{ args, says string }{
 		"no id":               {"-acknowledge|", "no unacknowledged event has that id"},
-		"with rewrite":        {"-acknowledge|x|-rewrite-sealed", "do not go together"},
+		"with rewrite":        {"-acknowledge|x|-rewrite-sealed", "one flag at a time"},
+		"with reset":          {"-acknowledge|x|-reset-rights", "one flag at a time"},
+		"rewrite and reset":   {"-rewrite-sealed|-reset-rights", "one flag at a time"},
 		"id without the flag": {"0199d2a4-0000-7000-8000-000000000000", "unexpected argument"},
 		"two ids":             {"-acknowledge|x|y", "unexpected argument"},
 	} {
