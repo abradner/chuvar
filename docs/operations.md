@@ -1606,9 +1606,17 @@ curl -X POST http://127.0.0.1:8080/api/tokens \
 **Each one-time code works once.** For the next action, wait for the next code, at most half a minute, or use a passkey. An action that fails doesn't use its code up, except that adding a passkey does so at its first step. If chuvar says that a code has been used and it wasn't you,
 someone has seen it and has that device's token: revoke the token. Such a try is in the audit log as `second_factor_reused`.
 
-If it says that the last code is from the future, the clock of this computer was ahead when you used it. If it never was, someone has changed the database: follow "Shut everyone else out", above. Otherwise check the clock. Use a passkey, or let that one device start afresh, in `psql` as the owner of the database. Reset it by
-its id, not by its label: two devices can have the same label, and a code that the other one has just used would work again. It is the one
-whose last code is in the future:
+If it says that the last code is from the future, look at the clock of this computer first.
+
+- **It is behind:** put it right. That is all.
+- **It was ahead when you used that code:** make sure that it is right now. A passkey works at once, and the device's codes work again by
+  themselves when the time of its last code has passed. The list below shows that time.
+- **Neither:** someone has changed the database. Follow "Shut everyone else out", above, and don't reset anything here.
+
+**Only if the clock was ahead,** that time is too far off and you have no passkey: let that one device start afresh, in `psql` as the owner
+of the database. Somebody who has the device's token and saw the codes that it used while the clock was ahead can then use each of them once
+more, when its time comes. Reset the device by its id, not by its label: two devices can have the same label, and a code that the other one
+has just used would work again. It is the one whose last code is in the future:
 
 ```sql
 SELECT id, label, created_at, to_timestamp(last_code_step * 30) AS last_code FROM reviewer_tokens

@@ -13,7 +13,8 @@ import (
 // ErrCodeUsed means that this one-time code, or a later one of the same device, has been used already.
 var ErrCodeUsed = errors.New("this code has been used: wait for the next one, or use a passkey")
 
-// ErrCodeClock means that the last code of this device is from the future. The clock was ahead then, or someone changed the database.
+// ErrCodeClock means that the last code of this device is from the future. The clock was ahead then or is behind now, or someone changed the
+// database.
 var ErrCodeClock = errors.New("the last code of this device is from the future: see \"Reviewer devices and the second factor\" in docs/operations.md, or use a passkey")
 
 // CodeInUse is the one-time code that a request was let through with. The transaction of whatever the request does marks it as used (see
