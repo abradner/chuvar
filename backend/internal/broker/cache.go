@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/abradner/chuvar/backend/internal/scope"
@@ -59,11 +60,14 @@ type Cache struct {
 	pool *pgxpool.Pool
 
 	// loadMu serializes Load end to end (query included), so two concurrent
-	// reloads (the periodic reconcile tick and watchNotify's post-reconnect
-	// reload) can never apply their snapshots out of order — without it, an
+	// reloads can never apply their snapshots out of order — without it, an
 	// older query's snapshot could land after a newer one's and briefly
-	// reintroduce whatever the newer one had already dropped.
+	// reintroduce whatever the newer one had already dropped. Once brokerd
+	// serves, only Watch's own loop loads, one at a time.
 	loadMu sync.Mutex
+	// loadTimeout and listenTimeout are the constants of these names, except in
+	// tests.
+	loadTimeout, listenTimeout time.Duration
 
 	mu      sync.RWMutex
 	byToken map[string]Entry  // key: hashToken(plaintext), as a string for map-key use
@@ -85,12 +89,16 @@ type Cache struct {
 }
 
 // tombstoneTTL bounds how long a Remove'd grant id keeps suppressing
-// reloads. It only needs to outlive the longest plausible gap between a
-// reload's database snapshot and its map swap (a single query's duration —
-// seconds at worst); minutes is comfortably past that while keeping the
-// tombstone map bounded by "revocations in the last few minutes," which at
-// human revocation rates is a handful of entries.
+// reloads. It has to outlive the gap between a reload's database snapshot and
+// its map swap, which loadTimeout bounds; minutes is comfortably past that
+// while keeping the tombstone map bounded by "revocations in the last few
+// minutes," which at human revocation rates is a handful of entries.
 const tombstoneTTL = 5 * time.Minute
+
+// loadTimeout bounds one load. One that takes longer fails and changes nothing,
+// so no snapshot older than this is ever applied: see tombstoneTTL, which has to
+// stay well above it.
+const loadTimeout = 10 * time.Second
 
 // NewCache returns an empty Cache. Callers must call Load before serving any
 // request — an empty-but-never-loaded cache and an empty-because-no-grants-
@@ -102,21 +110,26 @@ const tombstoneTTL = 5 * time.Minute
 // serving NO_GRANT to everyone and hope someone notices").
 func NewCache(pool *pgxpool.Pool) *Cache {
 	return &Cache{
-		pool:       pool,
-		byToken:    make(map[string]Entry),
-		tokenOf:    make(map[string]string),
-		tombstones: make(map[string]time.Time),
+		pool:          pool,
+		loadTimeout:   loadTimeout,
+		listenTimeout: listenTimeout,
+		byToken:       make(map[string]Entry),
+		tokenOf:       make(map[string]string),
+		tombstones:    make(map[string]time.Time),
 	}
 }
 
 // Load replaces the cache's contents wholesale with the current set of
-// active capability grants read from the database. Safe to call
+// active capability grants read from the database. If it fails, or takes
+// longer than loadTimeout, the contents stay as they were. Safe to call
 // concurrently with Lookup and Remove — see apply for how the swap
 // interacts with a Remove that raced the query, and the loadMu field for
 // how concurrent Loads are ordered.
 func (c *Cache) Load(ctx context.Context) error {
 	c.loadMu.Lock()
 	defer c.loadMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, c.loadTimeout)
+	defer cancel()
 	rows, err := loadCapabilityGrants(ctx, c.pool)
 	if err != nil {
 		return fmt.Errorf("broker: cache load: %w", err)
@@ -283,7 +296,7 @@ func (c *Cache) Remove(grantID string) {
 //     (Postgres), needs no new schema surface beyond the trigger, and
 //     needs no HTTP client, timeout, or retry policy of its own.
 //  2. A periodic full Load, independent of (1). LISTEN connections can
-//     drop (network blip, pool churn) without an application-visible
+//     drop (network blip, a restart of Postgres) without an application-visible
 //     error until the next attempted read — a dropped LISTEN silently
 //     stops delivering notifications rather than failing loudly. The
 //     periodic reload is the fallback that bounds how long that gap can
@@ -291,37 +304,68 @@ func (c *Cache) Remove(grantID string) {
 //     capability-grant creation surface exists yet — issue #96 — so this
 //     matters more for future-proofing than for anything reachable today).
 //
-// A dropped LISTEN connection reconnects with a fixed backoff and forces an
-// immediate reload on reconnect, to close the gap the drop opened rather
-// than waiting out the rest of the current reconcile interval.
+// A dropped LISTEN connection is replaced after listenReconnectDelay. Each time
+// it has begun to listen, the first time included, Watch reloads at once: that
+// is how it learns what was revoked while it was not listening. While it cannot
+// listen, it reloads before each new attempt. A reload that fails is repeated
+// after reloadRetryDelay. None of these waits out the rest of the current
+// reconcile interval. Listening never waits for a reload, nor for a connection of
+// the pool, so a reload that hangs holds up neither notifications nor a new
+// connection.
+//
+// The LISTEN connection is Watch's own (see listenOnce). It has ended by the time
+// that Watch returns.
 func (c *Cache) Watch(ctx context.Context, reconcileInterval time.Duration) {
-	go c.watchNotify(ctx)
+	reload := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() { c.watchNotify(ctx, reload) })
+	defer wg.Wait()
 
 	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
+	var retry <-chan time.Time // set after a reload that failed
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := c.Load(ctx); err != nil {
-				slog.Error("broker: periodic cache reload failed", "error", err)
-			}
+		case <-reload:
+		case <-retry:
+		}
+		retry = nil
+		if err := c.Load(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("broker: cache reload failed, trying again", "error", err, "retry_in", reloadRetryDelay)
+			retry = time.After(reloadRetryDelay)
 		}
 	}
 }
+
+// reloadRetryDelay is how soon Watch repeats a reload that failed. Until one
+// succeeds, a revocation that no notification told it of is still unknown.
+const reloadRetryDelay = 2 * time.Second
 
 // listenReconnectDelay bounds how fast watchNotify retries a dropped LISTEN
 // connection — fast enough that a transient blip barely matters, slow
 // enough not to hammer a database that's down for a real reason.
 const listenReconnectDelay = 2 * time.Second
 
-func (c *Cache) watchNotify(ctx context.Context) {
+// requestReload wakes Watch's loop. If an earlier request is still waiting there,
+// its reload covers this one too.
+func requestReload(reload chan<- struct{}) {
+	select {
+	case reload <- struct{}{}:
+	default:
+	}
+}
+
+// watchNotify keeps a connection listening until ctx is cancelled. It never loads
+// by itself, since it would not hear anything meanwhile.
+func (c *Cache) watchNotify(ctx context.Context, reload chan<- struct{}) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.listenOnce(ctx); err != nil && ctx.Err() == nil {
+		if err := c.listenOnce(ctx, reload); err != nil && ctx.Err() == nil {
 			slog.Warn("broker: revocation-watch LISTEN connection failed, reconnecting",
 				"error", err, "retry_in", listenReconnectDelay)
 		}
@@ -330,31 +374,50 @@ func (c *Cache) watchNotify(ctx context.Context) {
 			return
 		case <-time.After(listenReconnectDelay):
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		// Close the gap the drop opened rather than waiting out the rest
-		// of the periodic reconcile interval — see Watch's doc comment,
-		// point 2.
-		if err := c.Load(ctx); err != nil {
-			slog.Error("broker: post-reconnect cache reload failed", "error", err)
-		}
+		// The next attempt may fail too, and until one succeeds only a reload
+		// tells of a revocation.
+		requestReload(reload)
 	}
 }
 
-func (c *Cache) listenOnce(ctx context.Context) error {
-	conn, err := c.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("broker: acquiring LISTEN connection: %w", err)
-	}
-	defer conn.Release()
+// listenTimeout bounds one attempt to begin listening: to connect, and to have
+// Postgres confirm the LISTEN.
+const listenTimeout = 10 * time.Second
 
-	if _, err := conn.Exec(ctx, "LISTEN chuvar_grant_revoked"); err != nil {
+// listenCloseTimeout bounds how long saying goodbye to Postgres may take when
+// the LISTEN connection ends.
+const listenCloseTimeout = 2 * time.Second
+
+// listenOnce listens on a connection that it opens itself, with the pool's
+// settings. One from the pool would be missing there for as long as this listens,
+// and signing writes its audit entry through the pool. It could also be one that
+// died unnoticed, or a full pool could make this wait. It requests a reload once
+// Postgres will notify it.
+//
+// Only the pool's ConnConfig applies here. Hooks set on the pool itself, such as
+// BeforeConnect and AfterConnect, do not run for this connection. There are none
+// today; one that every connection needs has to be called here as well.
+func (c *Cache) listenOnce(ctx context.Context, reload chan<- struct{}) error {
+	setupCtx, cancel := context.WithTimeout(ctx, c.listenTimeout)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(setupCtx, c.pool.Config().ConnConfig)
+	if err != nil {
+		return fmt.Errorf("broker: connecting to LISTEN: %w", err)
+	}
+	defer func() {
+		// ctx has usually been cancelled by now.
+		closeCtx, cancel := context.WithTimeout(context.Background(), listenCloseTimeout)
+		defer cancel()
+		conn.Close(closeCtx) //nolint:errcheck // there is nothing left to do about it
+	}()
+
+	if _, err := conn.Exec(setupCtx, "LISTEN chuvar_grant_revoked"); err != nil {
 		return fmt.Errorf("broker: LISTEN chuvar_grant_revoked: %w", err)
 	}
+	requestReload(reload)
 
 	for {
-		notif, err := conn.Conn().WaitForNotification(ctx)
+		notif, err := conn.WaitForNotification(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
