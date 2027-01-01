@@ -482,6 +482,26 @@ describe("GrantsPage with a list that is long, changing or failing", () => {
       expect(rows()).toHaveLength(2);
     });
 
+    it("shows a new grant if the newer list never came", async () => {
+      db = [grant(1), grant(2)];
+      answerAtOnce();
+      let created: (g: Grant) => void = () => {};
+      vi.mocked(api.createGrant).mockReturnValue(new Promise((resolve) => (created = resolve)));
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s2");
+      await userEvent.type(screen.getByLabelText(/Scopes/), "x");
+      await click(button("Create grant"));
+      failToList();
+      await click(row(2).getByRole("button", { name: "Revoke" }));
+      expect(screen.getByText("could not list grants")).toBeInTheDocument();
+
+      await act(async () => created(grant(3)));
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      expect(rows()).toHaveLength(3);
+      expect(rows()[0]).toContain("agent-a.s3");
+      expect(row(2).getByText(/revoked/)).toBeInTheDocument();
+    });
+
     it("doesn't make a grant active again that a newer list says is revoked", async () => {
       db = [grant(1)];
       answerWhenTold();

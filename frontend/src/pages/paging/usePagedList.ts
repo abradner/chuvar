@@ -17,6 +17,9 @@ interface List<T> {
   // Cleared by the next load and by nothing else. Errors of what the page itself does are not in here.
   loadError: string | null;
   items: T[];
+  // The load that `items` came from, which is an earlier one until this one has
+  // its first page. 0 if none has answered yet.
+  itemsFrom: number;
   nextCursor?: string;
   loadingMore: boolean;
   loadMoreError: string | null;
@@ -46,6 +49,7 @@ function start<T>(key: string, before?: List<T>): List<T> {
     status: "loading",
     loadError: null,
     items: before?.items ?? [],
+    itemsFrom: before?.itemsFrom ?? 0,
     loadingMore: false,
     loadMoreError: null,
     offer: before?.offer ?? null,
@@ -77,6 +81,7 @@ export function usePagedList<T extends { id: string }>(fetchPage: FetchPage<T>, 
         answer(load, () => ({
           status: "loaded",
           items: page.items,
+          itemsFrom: load,
           nextCursor: page.next_cursor,
           offer: offerAfter(page),
         })),
@@ -123,11 +128,12 @@ export function usePagedList<T extends { id: string }>(fetchPage: FetchPage<T>, 
   // there; `status` says that they are from before. `change` puts in what the
   // API has just confirmed about a row, so that it shows at once, and also if
   // loading the list again fails. With `sentAt`, the tick at which the change was
-  // sent, it does so only if no load has started since: a newer one knows better.
+  // sent, it does so only if the rows aren't from a load that started since: such
+  // rows know better. A newer load that hasn't answered, or failed, knows nothing.
   const reload = (change?: (items: T[], listKey: string) => T[], sentAt = Infinity) =>
     setList((now) => ({
       ...start(now.key, now),
-      items: change && now.load < sentAt ? change(now.items, now.key) : now.items,
+      items: change && now.itemsFrom < sentAt ? change(now.items, now.key) : now.items,
     }));
 
   return {

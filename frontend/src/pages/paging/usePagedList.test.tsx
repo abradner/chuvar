@@ -4,7 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { StrictMode, useLayoutEffect } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ApiError, type Page } from "../../api/client";
-import { usePagedList } from "./usePagedList";
+import { tick, usePagedList } from "./usePagedList";
 
 interface Row {
   id: string;
@@ -193,6 +193,26 @@ describe("usePagedList", () => {
     // The rows are of an earlier load, so no page is added to them.
     await more(result);
     expect(requests).toHaveLength(2);
+  });
+
+  it("puts in a late answer only if the rows aren't from a newer load", async () => {
+    const { result } = start();
+    await requests[0].answer(["1"]);
+    const sentAt = tick();
+    const add = (rows: Row[]) => [...rows, { id: "late" }];
+
+    // A newer load that failed says nothing about the rows.
+    await reload(result);
+    await requests[1].fail();
+    await reload(result, add, sentAt);
+    expect(ids(result)).toEqual(["1", "late"]);
+
+    // One that has answered does, and still does after another has failed.
+    await requests[2].answer(["1"]);
+    await reload(result);
+    await requests[3].fail();
+    await reload(result, add, sentAt);
+    expect(ids(result)).toEqual(["1"]);
   });
 
   it("doesn't send a refused cursor again", async () => {
