@@ -281,7 +281,7 @@ func TestResetRights(t *testing.T) {
 	execAll(t, admin, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO chuvar_app`,
 		`GRANT UPDATE (label) ON reviewer_tokens TO PUBLIC`, `CREATE TABLE facts_copy AS SELECT * FROM facts`)
 	_, _, err := ResetRights(ctx, app.Config().ConnString())
-	require.ErrorIs(t, err, ErrNotOwner)
+	require.ErrorIs(t, err, errNotToGive)
 	require.ErrorIs(t, CheckRights(ctx, app), ErrTooManyRights)
 	taken, left, err := reset()
 	require.NoError(t, err)
@@ -344,8 +344,65 @@ func TestResetRights_SaysWhenItCannotGiveARight(t *testing.T) {
 	execAll(t, admin, `CREATE ROLE chuvar_test_owner`, `ALTER DATABASE `+database+` OWNER TO chuvar_test_owner`, `GRANT ALL ON SCHEMA public TO chuvar_test_owner WITH GRANT OPTION`, `GRANT SELECT ON ALL TABLES IN SCHEMA public TO chuvar_test_owner WITH GRANT OPTION`, `ALTER TABLE schema_migrations OWNER TO chuvar_test_owner`,
 		`REVOKE INSERT ON facts FROM chuvar_app`, `GRANT INSERT ON facts TO PUBLIC`)
 	_, _, err := ResetRights(ctx, connectAs(t, admin, "chuvar_test_owner").Config().ConnString())
-	require.ErrorIs(t, err, ErrNotOwner)
-	require.ErrorContains(t, err, "could not be given")
+	require.ErrorIs(t, err, errNotToGive)
+	require.ErrorContains(t, err, "INSERT on table public.facts")
+	// Postgres refuses, instead of only warning, where the caller has no right at all.
+	execAll(t, admin, `REVOKE ALL ON facts FROM chuvar_test_owner`)
+	_, _, err = ResetRights(ctx, connectAs(t, admin, "chuvar_test_owner").Config().ConnString())
+	require.ErrorIs(t, err, errNotToGive)
+	require.ErrorContains(t, err, "on table public.facts")
+}
+
+// The role has what it should then, and more: that is for a person to judge, not a right that could not be given.
+func TestResetRights_LeavesARightToHandOnByDefault(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	const defaults = `ALTER DEFAULT PRIVILEGES IN SCHEMA public `
+	t.Cleanup(func() {
+		execAll(t, admin, defaults+`REVOKE SELECT ON TABLES FROM chuvar_app`, defaults+`GRANT SELECT ON TABLES TO chuvar_app`, `REVOKE DELETE ON audit_log FROM chuvar_app`)
+	})
+	execAll(t, admin, defaults+`GRANT SELECT ON TABLES TO chuvar_app WITH GRANT OPTION`, `GRANT DELETE ON audit_log TO chuvar_app`)
+	taken, left, err := ResetRights(ctx, testDatabaseURL(t))
+	require.ErrorIs(t, err, ErrTooManyRights)
+	require.Equal(t, []string{"chuvar_app: DELETE on table public.audit_log"}, taken)
+	require.Len(t, left, 1)
+	require.Contains(t, left[0], "chuvar_app: SELECT on all tables still to be made in schema public WITH GRANT OPTION")
+
+	execAll(t, admin, byGuide(t, left[0]))
+	_, _, err = ResetRights(ctx, testDatabaseURL(t))
+	require.NoError(t, err)
+	require.NoError(t, CheckRights(ctx, connectAs(t, admin, "chuvar_app")))
+}
+
+func TestResetRights_SaysWhenItCannotOpenTheSchema(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	owner, database := admin.Config().ConnConfig.User, admin.Config().ConnConfig.Database
+	tables := func(to string) string {
+		return `DO $$ DECLARE t regclass; BEGIN FOR t IN SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' LOOP
+			EXECUTE format('ALTER TABLE %s OWNER TO ` + to + `', t); END LOOP; END $$`
+	}
+	t.Cleanup(func() {
+		execAll(t, admin, tables(owner), `ALTER DATABASE `+database+` OWNER TO `+owner, `GRANT USAGE ON SCHEMA public TO PUBLIC, chuvar_app`, `REVOKE ALL ON SCHEMA public FROM chuvar_test_owner`,
+			`ALTER SCHEMA public OWNER TO pg_database_owner`, `DROP OWNED BY chuvar_test_owner`, `DROP ROLE chuvar_test_owner`)
+	})
+	// The schema belongs to someone else, who gave the owner no right to hand on.
+	execAll(t, admin, `CREATE ROLE chuvar_test_owner`, `ALTER DATABASE `+database+` OWNER TO chuvar_test_owner`, tables("chuvar_test_owner"),
+		`ALTER SCHEMA public OWNER TO `+owner, `GRANT USAGE, CREATE ON SCHEMA public TO chuvar_test_owner`, `REVOKE USAGE ON SCHEMA public FROM PUBLIC, chuvar_app`)
+	url := connectAs(t, admin, "chuvar_test_owner").Config().ConnString()
+	_, _, err := ResetRights(ctx, url)
+	require.ErrorIs(t, err, errNotToGive)
+	require.ErrorContains(t, err, "USAGE on schema public")
+
+	// As the guide says: a superuser can.
+	_, _, err = ResetRights(ctx, testDatabaseURL(t))
+	require.NoError(t, err)
+	execAll(t, admin, `REVOKE USAGE ON SCHEMA public FROM chuvar_app`)
+
+	// It is enough that everyone has it.
+	execAll(t, admin, `GRANT USAGE ON SCHEMA public TO PUBLIC`)
+	_, _, err = ResetRights(ctx, url)
+	require.NoError(t, err)
 }
 
 // Whoever has apiserver's password can lock any table that it writes to.

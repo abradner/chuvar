@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -17,6 +19,9 @@ import (
 // let it. A restored dump does that: a new table gets every right by default, and
 // what a migration took away again is lost.
 var ErrTooManyRights = errors.New("the database gives apiserver rights that chuvar's migrations do not " + rightsGuide)
+
+// errNotToGive can also meet the owner of the database, who need not own all that is in it.
+var errNotToGive = errors.New("only a superuser, or the owner of that table or schema, can give chuvar_app a right that it needs")
 
 const rightsGuide = `(docs/operations.md, "When apiserver has too many rights")`
 
@@ -277,24 +282,34 @@ func ResetRights(ctx context.Context, databaseURL string) (taken, left []string,
 			}
 		}
 		// Afterwards, because taking a right on a table takes it on each column too. The
-		// default privileges fail for anyone but the owner, where GRANT and REVOKE only warn.
+		// default privileges fail for anyone but the owner, where GRANT and REVOKE can also only warn.
 		for text := range intendedRights() {
-			if _, err := tx.Exec(ctx, grantFor(text, owner)); err != nil {
+			if err := give(ctx, tx, text, grantFor(text, owner)); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `GRANT USAGE ON SCHEMA public TO chuvar_app`); err != nil {
+		if err := give(ctx, tx, "USAGE on schema public", `GRANT USAGE ON SCHEMA public TO chuvar_app`); err != nil {
 			return err
 		}
 		has, err := rights(ctx, tx)
 		if err != nil {
 			return err
 		}
-		// GRANT only warns when it is not the caller's to give.
+		// GRANT only warns where the caller has some right, but may not give this one. A right that may be handed on is there, and too much.
 		for text := range intendedRights() {
-			if !slices.ContainsFunc(has, func(r right) bool { return r.Who == "chuvar_app" && r.Text == text }) {
-				return fmt.Errorf("%w: chuvar_app could not be given %s", ErrNotOwner, text)
+			if !slices.ContainsFunc(has, func(r right) bool {
+				return r.Who == "chuvar_app" && strings.TrimSuffix(r.Text, " WITH GRANT OPTION") == text
+			}) {
+				return fmt.Errorf("%w: %s", errNotToGive, text)
 			}
+		}
+		// The list leaves this one out, because everyone may have it.
+		var opens bool
+		if err := tx.QueryRow(ctx, `SELECT has_schema_privilege('chuvar_app', 'public', 'USAGE')`).Scan(&opens); err != nil {
+			return err
+		}
+		if !opens {
+			return fmt.Errorf("%w: USAGE on schema public", errNotToGive)
 		}
 		if after, err = excessRights(ctx, tx); err != nil {
 			return err
@@ -317,6 +332,16 @@ func ResetRights(ctx context.Context, databaseURL string) (taken, left []string,
 		return nil, nil, err
 	}
 	return taken, texts(after), asTooMany(after)
+}
+
+// give runs the statement that gives chuvar_app the right that text names.
+func give(ctx context.Context, tx pgx.Tx, text, statement string) error {
+	_, err := tx.Exec(ctx, statement)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.InsufficientPrivilege {
+		return fmt.Errorf("%w: %s", errNotToGive, text) // Postgres says no more than "permission denied"
+	}
+	return err
 }
 
 // grantFor turns a line of apiserver_rights.txt back into a statement.

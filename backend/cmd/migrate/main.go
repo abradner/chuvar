@@ -32,12 +32,17 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"github.com/abradner/chuvar/backend/internal/config"
 	"github.com/abradner/chuvar/backend/internal/db"
 )
 
 func main() {
+	// Without this, a report to a pipe that nobody reads any more would end the program on the spot, and what it did would be lost.
+	signal.Ignore(syscall.SIGPIPE)
 	rewriteSealed := flag.Bool("rewrite-sealed", false, "also remove old encrypted values from Postgres's files; stop chuvar first")
 	acknowledge := flag.String("acknowledge", "", "say that a person has looked into this tripwire event, by its id, so that apiserver "+
 		"can start again; \"all\" sets the whole record of events aside, also when it is damaged")
@@ -129,18 +134,25 @@ func resetApiserverRights(out io.Writer) error {
 	if errors.Is(err, db.ErrOutcomeUnknown) {
 		did = "Perhaps taken away from"
 	}
+	var report strings.Builder
 	for _, right := range taken {
-		fmt.Fprintln(out, did, right)
+		fmt.Fprintln(&report, did, right)
 	}
 	for i, right := range left {
 		if i == 0 {
-			fmt.Fprintln(out, "\nLeft for you to judge, and to take away by hand:")
+			fmt.Fprintln(&report, "\nLeft for you to judge, and to take away by hand:")
 		}
-		fmt.Fprintln(out, right)
+		fmt.Fprintln(&report, right)
 	}
-	if err != nil {
+	if err == nil {
+		fmt.Fprintf(&report, "Done. %d rights taken away. chuvar_app has the rights that the migrations give it, and no others.\n", len(taken))
+	}
+	if report.Len() == 0 {
 		return err
 	}
-	fmt.Fprintf(out, "Done. %d rights taken away. chuvar_app has the rights that the migrations give it, and no others.\n", len(taken))
-	return nil
+	if _, writeErr := io.WriteString(out, report.String()); writeErr != nil {
+		// Another run could not say again what this one took.
+		return errors.Join(err, fmt.Errorf("the command has run, but its report could not be written: %w. It was: %s", writeErr, report.String()))
+	}
+	return err
 }

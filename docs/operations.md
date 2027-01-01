@@ -1269,6 +1269,9 @@ before this one, also for the command below.
    `chuvar_app` had handed something on. It doesn't put `brokerd`'s rights right, nor those of a role of
    your own: if `apiserver` still names such a role afterwards, do step 4 for it.
 
+   If it says that only a superuser or the owner of a table or schema can give a right, it changed nothing. First check that you gave it the owner's address, not
+   `apiserver`'s. If you did, run the same command with a superuser's address. If you have none, ask the company that hosts the database. `\dt public.*` and `\dn` show whom the tables and the schema belong to.
+
    If it says that `tripwire_events` does not exist, first follow step 3 of "When the record of events cannot be used", above. If the command there says that `chuvar_app` could
    acknowledge events, `chuvar_app` is a member of another role: take that away first, as step 4 here shows.
 4. **Take away by hand what it leaves.** It lists that too. Look at each line first. Then type the statement yourself, in `psql` as the owner, and run the command again:
