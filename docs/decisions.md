@@ -27,6 +27,34 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2027-01-01 — A one-time code works once
+
+**The database keeps the half-minute step of the last code that each device used. That code, and any earlier one, is refused from then on.**
+
+**Context.** A code stays valid for about 90 seconds, because clocks differ. Whoever had a device's token and saw its code could use it again in that time, for instance to enrol a device of their own.
+
+**What was decided.**
+- *The action's own transaction marks the code as used.* If the action fails, the code still works. Of two requests with the same code, only one is carried out. Adding a passkey takes two requests, and
+  the first one uses the code up, whatever becomes of the second.
+- *One place does it:* `Store.begin`, where every transaction starts that a request can cause. A test tries each route that takes a code.
+- *A step from the future stops that device's codes* until time catches up. The clock was ahead then or is behind now, or someone changed the
+  database. To ignore the step would let codes work again, and so would a way to reset it. So there is none: a passkey or another device helps
+  at once, and otherwise the recovery for lost devices.
+- *A code that was used before is recorded* as `second_factor_reused`. It counts as neither wrong nor right.
+
+**Rejected alternatives.**
+- *Marking it when it is checked.* Simpler, but each mistake in a request would cost the operator half a minute.
+- *Keeping it in memory.* A restart would forget it.
+
+**Accepted costs.**
+- Two actions within half a minute need two codes, or a passkey.
+- After an action that failed, whoever saw the code can still use it until it runs out, if they have the device's token too.
+- With the password of `apiserver`'s database role one can make an old code work again. That role can give itself grants anyway.
+
+**Status:** standing.
+
+---
+
 ## 2027-01-01 — One second factor can approve several proposals, if each is named
 
 **`POST /api/staged-diffs/approve` takes up to 20 proposals by id. All of them become facts, or none does.**

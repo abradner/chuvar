@@ -79,6 +79,7 @@ func doWebAuthn(t *testing.T, method, url, token, totpCode, assertion string, bo
 	}
 	if totpCode != "" {
 		req.Header.Set("X-Chuvar-TOTP-Code", totpCode)
+		forgetUsedCodes(t)
 	}
 	if assertion != "" {
 		req.Header.Set(webauthnAssertionHeader, assertion)

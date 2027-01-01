@@ -98,9 +98,9 @@ func (s *Store) RequestGrant(ctx context.Context, subject string, scopes []strin
 	if err != nil {
 		return GrantRequest{}, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return GrantRequest{}, fmt.Errorf("store: begin tx: %w", err)
+		return GrantRequest{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -202,9 +202,9 @@ func (s *Store) ApproveGrantRequest(ctx context.Context, id, decidedBy string) (
 		return Grant{}, fmt.Errorf("store: decidedBy must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return Grant{}, fmt.Errorf("store: begin tx: %w", err)
+		return Grant{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -295,9 +295,9 @@ func (s *Store) DenyGrantRequest(ctx context.Context, id, decidedBy string) erro
 		return fmt.Errorf("store: decidedBy must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)

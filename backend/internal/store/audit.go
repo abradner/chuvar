@@ -71,9 +71,9 @@ func (s *Store) audited(ctx context.Context, eventType string, by AuthenticatedR
 	if by.Label == "" {
 		return fmt.Errorf("store: %s needs to know who acts", eventType)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)

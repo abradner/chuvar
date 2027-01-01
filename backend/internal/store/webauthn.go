@@ -156,9 +156,9 @@ func (s *Store) CreateWebAuthnCredential(
 	// reset reopen createToken's gate (principle 12; see the enrollment_latch
 	// migration). SetEnrollmentLatch is idempotent, so re-latching on every
 	// subsequent credential is a harmless no-op.
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return WebAuthnCredential{}, fmt.Errorf("store: begin tx: %w", err)
+		return WebAuthnCredential{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -369,9 +369,9 @@ func (s *Store) RecordWebAuthnAssertionUse(ctx context.Context, credentialRowID 
 		return fmt.Errorf("store: actor must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -406,9 +406,9 @@ func (s *Store) FlagWebAuthnCredentialCloneWarningAudited(ctx context.Context, c
 		return fmt.Errorf("store: actor must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -462,13 +462,21 @@ const (
 // SessionData, opaque to this package — it round-trips through JSONB
 // unexamined, since none of it is secret (see the migration's doc comment).
 func (s *Store) PutWebAuthnChallenge(ctx context.Context, reviewerTokenID, purpose string, sessionData []byte, expiresAt time.Time) error {
-	if err := s.q.UpsertWebAuthnChallenge(ctx, sqlcgen.UpsertWebAuthnChallengeParams{
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	if err := s.q.WithTx(tx).UpsertWebAuthnChallenge(ctx, sqlcgen.UpsertWebAuthnChallengeParams{
 		ReviewerTokenID: reviewerTokenID,
 		Purpose:         purpose,
 		SessionData:     sessionData,
 		ExpiresAt:       pgtype.Timestamptz{Time: expiresAt, Valid: true},
 	}); err != nil {
 		return fmt.Errorf("store: put webauthn challenge: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit tx: %w", err)
 	}
 	return nil
 }

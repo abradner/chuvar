@@ -40,14 +40,19 @@ func (q *Queries) CountEverEnrolledReviewerTokens(ctx context.Context) (int64, e
 }
 
 const getReviewerTOTPSecret = `-- name: GetReviewerTOTPSecret :one
-SELECT totp_secret_enc FROM reviewer_tokens WHERE id = $1
+SELECT totp_secret_enc, last_code_step FROM reviewer_tokens WHERE id = $1
 `
 
-func (q *Queries) GetReviewerTOTPSecret(ctx context.Context, id string) ([]byte, error) {
+type GetReviewerTOTPSecretRow struct {
+	TotpSecretEnc []byte
+	LastCodeStep  int64
+}
+
+func (q *Queries) GetReviewerTOTPSecret(ctx context.Context, id string) (GetReviewerTOTPSecretRow, error) {
 	row := q.db.QueryRow(ctx, getReviewerTOTPSecret, id)
-	var totp_secret_enc []byte
-	err := row.Scan(&totp_secret_enc)
-	return totp_secret_enc, err
+	var i GetReviewerTOTPSecretRow
+	err := row.Scan(&i.TotpSecretEnc, &i.LastCodeStep)
+	return i, err
 }
 
 const insertReviewerToken = `-- name: InsertReviewerToken :one
@@ -205,4 +210,22 @@ UPDATE reviewer_tokens SET last_used_at = now() WHERE id = $1
 func (q *Queries) TouchReviewerToken(ctx context.Context, id string) error {
 	_, err := q.db.Exec(ctx, touchReviewerToken, id)
 	return err
+}
+
+const useCodeStep = `-- name: UseCodeStep :execrows
+UPDATE reviewer_tokens SET last_code_step = $1::bigint WHERE id = $2 AND last_code_step < $1::bigint
+`
+
+type UseCodeStepParams struct {
+	Step int64
+	ID   string
+}
+
+// No row means that this code, or a later one, has been used.
+func (q *Queries) UseCodeStep(ctx context.Context, arg UseCodeStepParams) (int64, error) {
+	result, err := q.db.Exec(ctx, useCodeStep, arg.Step, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -72,7 +72,7 @@ type Querier interface {
 	GetDataKey(ctx context.Context, purpose string) (DataKey, error)
 	GetFact(ctx context.Context, id string) (GetFactRow, error)
 	GetGrantRequest(ctx context.Context, id string) (GrantRequest, error)
-	GetReviewerTOTPSecret(ctx context.Context, id string) ([]byte, error)
+	GetReviewerTOTPSecret(ctx context.Context, id string) (GetReviewerTOTPSecretRow, error)
 	GetSigningPolicy(ctx context.Context, repo string) (SigningPolicy, error)
 	GetStagedDiff(ctx context.Context, id string) (StagedDiff, error)
 	// depth IS NOT NULL is implied by kind = 'memory' (the grants_kind_depth_pairing
@@ -304,6 +304,8 @@ type Querier interface {
 	// overwrites whatever the previous, presumably-abandoned one was rather than
 	// accumulating rows nothing will ever consume.
 	UpsertWebAuthnChallenge(ctx context.Context, arg UpsertWebAuthnChallengeParams) error
+	// No row means that this code, or a later one, has been used.
+	UseCodeStep(ctx context.Context, arg UseCodeStepParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

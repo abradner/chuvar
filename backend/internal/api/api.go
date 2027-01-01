@@ -200,7 +200,7 @@ func (a *API) Routes() http.Handler {
 	// forwards into mux. See that function's doc comment for why this closes
 	// finding 3 of the round-2 signing-policies review. Scoped to
 	// /api/signing-policies; every other route is unaffected.
-	return a.cors(a.requireAuth(a.limitBody(rejectUncleanSigningPolicyPath(top))))
+	return a.cors(a.requireAuth(a.limitBody(a.usesUpCodes(rejectUncleanSigningPolicyPath(top)))))
 }
 
 // withRequestTimeout bounds the context every handler receives at a.RequestTimeout.
@@ -256,8 +256,46 @@ func writeError(w http.ResponseWriter, status int, err error) {
 // generic message. Returning err.Error() verbatim here would put raw driver text —
 // query fragments, column/constraint names — directly into an HTTP response body.
 func writeStoreError(w http.ResponseWriter, status int, op, clientMessage string, err error) {
+	for _, known := range []error{store.ErrCodeUsed, store.ErrCodeClock} {
+		if errors.Is(err, known) { // whatever it was for, this is what the person has to know
+			writeError(w, http.StatusUnauthorized, known)
+			return
+		}
+	}
 	slog.Error("api: internal error", "op", op, "error", err)
 	writeJSON(w, status, errorResponse{Error: clientMessage})
+}
+
+// statusWriter remembers the status of an answer. http.ResponseController finds the real writer through Unwrap.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// usesUpCodes makes room for the one-time code of each request. Whatever needs one marks it as used in its own transaction. This is the last
+// resort for an action that forgot to, and it can't keep two such requests at the same time from both going through.
+func (a *API) usesUpCodes(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, code := store.WithCode(r.Context())
+		answer := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(answer, r.WithContext(ctx))
+		if answer.status >= http.StatusBadRequest || !code.Forgotten() {
+			return
+		}
+		slog.Error("api: an action did not mark its code as used; please report this", "action", actionOf(r))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := a.Store.UseNow(ctx, code); err != nil {
+			slog.Error("api: marking it now failed too", "error", err)
+		}
+	})
 }
 
 // requireAuth authenticates the bearer token against store.AuthenticateReviewerToken

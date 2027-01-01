@@ -98,6 +98,9 @@ type sealer struct{ key *custody.Key }
 // sealer returns the sealer for the transaction q belongs to, and holds off a
 // replacement of the key until that transaction ends. Call it before the
 // transaction locks anything else, or it and Store.ReplaceKeys can deadlock.
+// Store.begin is an exception: it has locked the reviewer's own row by then, if
+// the request came with a one-time code. Then Postgres ends one of the two, and
+// undoes it. Apiserver has to be stopped for a replacement anyway.
 //
 // Without a key it refuses: leaving a sealed column empty would look like a row
 // nobody has sealed yet, and writing a secret readable is what sealing prevents.

@@ -203,9 +203,9 @@ func (s *Store) CreateGrant(ctx context.Context, subject string, scopes []string
 		expiresAt = &t
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return Grant{}, fmt.Errorf("store: begin tx: %w", err)
+		return Grant{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -368,9 +368,9 @@ func (s *Store) RevokeGrant(ctx context.Context, grantID, actor string) error {
 		return fmt.Errorf("store: actor must not be empty")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin tx: %w", err)
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
@@ -413,9 +413,9 @@ func (s *Store) RenewGrant(ctx context.Context, grantID string, ttl time.Duratio
 		return Grant{}, fmt.Errorf("store: ttl must be positive")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
-		return Grant{}, fmt.Errorf("store: begin tx: %w", err)
+		return Grant{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
 	qtx := s.q.WithTx(tx)
