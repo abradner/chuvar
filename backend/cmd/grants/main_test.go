@@ -22,7 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testToken = "TOKEN-made-up"
+const (
+	testToken = "TOKEN-made-up"
+	goodCode  = "246810"
+)
 
 // serving is held while a fakeAPI handles a request. A client that gave up does not wait for the end of one, so the tests do.
 var serving sync.Mutex
@@ -32,6 +35,7 @@ type fakeAPI struct {
 	t      *testing.T
 	url    string
 	grants []grant // newest first
+	used   bool    // goodCode works once
 	// requests has the method and path of each request that came in.
 	requests []string
 	// first sees each request before the fake does. If it returns true, it has answered.
@@ -95,6 +99,27 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.revoke(i)
 		w.WriteHeader(204)
+	case r.Method == "POST" && parts[len(parts)-1] == "renew":
+		if r.Header.Get("X-Chuvar-TOTP-Code") != goodCode {
+			answerError(w, 401, "invalid or expired TOTP code")
+			return
+		}
+		if f.used {
+			answerError(w, 401, "this code has been used: wait for the next one, or use a passkey")
+			return
+		}
+		var body renewal
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.TTLSeconds <= 0 {
+			answerError(w, 400, "ttl_seconds must be positive")
+			return
+		}
+		if i < 0 || !*f.grants[i].Active || f.grants[i].Depth == "" {
+			answerError(w, 409, "could not renew grant — it may not exist, be revoked, or already be expired")
+			return
+		}
+		f.used = true
+		f.grants[i].ExpiresAt = in(time.Duration(body.TTLSeconds) * time.Second)
+		_ = json.NewEncoder(w).Encode(f.grants[i])
 	default:
 		http.NotFound(w, r)
 	}
@@ -183,7 +208,10 @@ func runWith(t *testing.T, ctx context.Context, who *fakePerson, args ...string)
 	code := run(ctx, args, who, &out, &errOut)
 	serving.Lock()
 	defer serving.Unlock()
-	require.NotContains(t, out.String()+errOut.String(), testToken) // whatever happens
+	// Holds for everything that this program can print.
+	for _, secret := range []string{testToken, goodCode} {
+		require.NotContains(t, out.String()+errOut.String(), secret)
+	}
 	return result{code, out.String(), errOut.String()}
 }
 
@@ -356,6 +384,12 @@ func TestGrants_ThatMayOrMayNotWork(t *testing.T) {
 				require.Contains(t, got.out, "UNCLEAR  g1")
 				require.NotContains(t, got.out, "no active grant")
 			}
+
+			who := &fakePerson{answer: goodCode}
+			got = runGrants(t, who, "renew", "agent-a", "g1", "-for", "1h")
+			require.Equal(t, exitNotDone, got.code)
+			require.Contains(t, got.errOut, "nothing was renewed: apiserver does not say")
+			require.Empty(t, who.saw)
 		})
 	}
 }
@@ -418,6 +452,9 @@ func TestOutput_HasNoControlCharactersFromElsewhere(t *testing.T) {
 	}
 	check(runGrants(t, &fakePerson{}, "list", evil))
 	who := &fakePerson{}
+	check(runGrants(t, who, "renew", evil, "g1", "-for", "1h"))
+	require.NotRegexp(t, "[\x1b\u009b\u202e\r]", who.saw[0])
+	who = &fakePerson{}
 	check(runGrants(t, who, "revoke", evil, "-all"))
 	require.NotRegexp(t, "[\x1b\u009b\u202e\r]", who.saw[0])
 	f.first = func(w http.ResponseWriter, r *http.Request) bool {
@@ -428,6 +465,166 @@ func TestOutput_HasNoControlCharactersFromElsewhere(t *testing.T) {
 	}
 	check(runGrants(t, &fakePerson{}, "revoke", evil, "g1"))
 	check(runGrants(t, &fakePerson{}, "revoke", evil, "-all", "-yes"))
+	check(runGrants(t, &fakePerson{answer: goodCode}, "renew", evil, "g1", "-for", "1h"))
+}
+
+func TestRenew_ShowsTheGrantBeforeItAsksForTheCode(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "other"), activeGrant("g2", "mail.read", "notes"))
+	who := &fakePerson{answer: "246 810"} // as the apps show it
+	got := runGrants(t, who, "renew", "agent-a", "g2", "-for", "8h")
+	require.Equal(t, 0, got.code, got.errOut)
+	require.Len(t, who.saw, 1)
+	require.True(t, who.hidden)
+	for _, want := range []string{"agent-a", "g2", "2: mail.read, notes", "facts", "left, until"} {
+		require.Contains(t, who.saw[0], want)
+	}
+	// Fifty long scopes can push everything above them off the screen.
+	lines := strings.Split(who.saw[0], "\n")
+	require.Regexp(t, `^agent-a gets the 2 scopes above for 8h 0m from when you type the code, until about 20..-`, lines[len(lines)-2])
+	require.NotContains(t, who.saw[0], "EARLIER")
+	require.Contains(t, got.out, "Renewed: g2 of agent-a, until ")
+	require.WithinDuration(t, time.Now().Add(8*time.Hour), *f.grants[1].ExpiresAt, time.Minute)
+	require.WithinDuration(t, time.Now().Add(2*time.Hour), *f.grants[0].ExpiresAt, time.Minute)
+}
+
+func TestRenew_SaysWhenItTakesTimeAway(t *testing.T) {
+	endless := activeGrant("g2", "b")
+	endless.ExpiresAt = nil
+	newFakeAPI(t, activeGrant("g1", "a"), endless)
+	who := &fakePerson{}
+	runGrants(t, who, "renew", "agent-a", "g1", "-for", "1h")
+	require.Contains(t, who.saw[0], "EARLIER")
+	require.Contains(t, who.saw[0], "gets the 1 scope above for 1h 0m")
+	who = &fakePerson{}
+	runGrants(t, who, "renew", "agent-a", "g2", "-for", "1h")
+	require.Contains(t, who.saw[0], "no end")
+}
+
+func TestRenew_WithoutAPersonNothingIsSent(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"))
+	got := runGrants(t, &fakePerson{away: true, answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
+	require.Equal(t, exitUsage, got.code)
+	require.Contains(t, got.errOut, "at a terminal")
+	require.Empty(t, f.requests)
+}
+
+func TestRenew_WithoutACodeNothingIsSent(t *testing.T) {
+	for name, who := range map[string]*fakePerson{
+		"only Enter":       {},
+		"the end of input": {err: io.EOF},
+		"Ctrl-C":           {err: errStopped},
+		"five digits":      {answer: "24681"},
+		"not digits":       {answer: "yes!!!"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeAPI(t, activeGrant("g1", "a"))
+			got := runGrants(t, who, "renew", "agent-a", "g1", "-for", "8h")
+			require.Equal(t, exitNotDone, got.code)
+			require.Contains(t, got.errOut, "nothing was renewed")
+			require.Equal(t, who.answer != "", strings.Contains(got.errOut, "six digits"), "whoever typed nothing made no mistake")
+			require.Len(t, who.saw, 1)
+			require.Zero(t, f.posts())
+		})
+	}
+}
+
+func TestRenew_AsksForNoCodeThatCannotHelp(t *testing.T) {
+	capability := activeGrant("g4", "git.sign:example.com/x")
+	capability.Depth = ""
+	f := newFakeAPI(t, revokedGrant("g1"), expiredGrant("g2"), capability)
+	for id, says := range map[string]string{"g1": "is revoked", "g2": "is expired", "g3": "no grant with this id", "g4": "not for memories"} {
+		who := &fakePerson{answer: goodCode}
+		got := runGrants(t, who, "renew", "agent-a", id, "-for", "8h")
+		require.Equal(t, exitNotDone, got.code)
+		require.Contains(t, got.errOut, says)
+		require.Empty(t, who.saw)
+	}
+	require.Zero(t, f.posts())
+}
+
+// Each wrong code counts against the device, and someone who guesses gets no help here.
+func TestRenew_TriesACodeOnce(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"))
+	for answer, says := range map[string]string{"111111": "invalid or expired", goodCode: "has been used"} {
+		f.used = true
+		before := f.posts()
+		who := &fakePerson{answer: answer}
+		got := runGrants(t, who, "renew", "agent-a", "g1", "-for", "8h")
+		require.Equal(t, exitRefused, got.code)
+		require.Contains(t, got.errOut, says)
+		require.Contains(t, got.errOut, "nothing was renewed")
+		require.Len(t, who.saw, 1)
+		require.Equal(t, 1, f.posts()-before)
+	}
+}
+
+// Nothing was sent, so it is clear that nothing was renewed, whatever is wrong with the list.
+func TestRenew_WithAListThatNeverSettles(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"), activeGrant("g2", "b"), activeGrant("g3", "c"))
+	f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Query().Get("cursor") == "" {
+			f.grants = append([]grant{activeGrant(fmt.Sprint("n", len(f.requests)), "x")}, f.grants...)
+		}
+		return false
+	}
+	who := &fakePerson{answer: goodCode}
+	got := runGrants(t, who, "renew", "agent-a", "g1", "-for", "8h")
+	require.Equal(t, exitNotDone, got.code)
+	require.Contains(t, got.errOut, "nothing was renewed: new grants kept appearing")
+	require.Empty(t, who.saw)
+	require.Zero(t, f.posts())
+}
+
+func TestRenew_SaysWhatIsTrueWhenItDidNotWork(t *testing.T) {
+	t.Run("no answer, but carried out", func(t *testing.T) {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.Method == "POST" {
+				f.grants[0].ExpiresAt = in(8 * time.Hour)
+				hangUp()
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.errOut, "not clear")
+		require.Regexp(t, `was active at .*: (8h 0m|7h 59m) left`, got.out)
+		require.Equal(t, 1, f.posts(), "the code may be used up, so it is not sent again")
+	})
+	t.Run("Ctrl-C while the answer is awaited", func(t *testing.T) {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		ctx, cancel := context.WithCancel(context.Background())
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.Method == "POST" {
+				_, _ = io.Copy(io.Discard, r.Body) // only then does the server notice that the client is gone
+				cancel()
+				<-r.Context().Done()
+				hangUp()
+			}
+			return false
+		}
+		got := runWith(t, ctx, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "was active at")
+	})
+	t.Run("an answer that says nothing", func(t *testing.T) {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == "POST" {
+				_, _ = io.WriteString(w, "{}")
+			}
+			return r.Method == "POST"
+		}
+		got := runGrants(t, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "8h")
+		require.Equal(t, exitUnclear, got.code)
+		require.NotContains(t, got.out, "Renewed")
+	})
+	t.Run("revoked while the person looked for the code", func(t *testing.T) {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		got := runGrants(t, &fakePerson{answer: goodCode, meanwhile: func() { f.revoke(0) }}, "renew", "agent-a", "g1", "-for", "8h")
+		require.Equal(t, exitNotDone, got.code)
+		require.Contains(t, got.out, "was revoked at")
+	})
 }
 
 func TestRevokeOne(t *testing.T) {
@@ -714,14 +911,14 @@ func TestServer_DownOrSilent(t *testing.T) {
 func TestToken_Refused(t *testing.T) {
 	newFakeAPI(t, activeGrant("g1", "a"))
 	t.Setenv("CHUVAR_API_TOKEN", "another")
-	for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "g1"}, {"revoke", "agent-a", "-all"}} {
+	for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "g1"}, {"revoke", "agent-a", "-all"}, {"renew", "agent-a", "g1", "-for", "1h"}} {
 		got := runGrants(t, &fakePerson{}, args...)
 		require.Equal(t, exitRefused, got.code, args)
 		require.Contains(t, got.errOut, "unauthorized")
 	}
 }
 
-// The token is for the address that the person configured.
+// The token and the code are for the address that the person configured.
 func TestClient_FollowsNoRedirect(t *testing.T) {
 	reached := false
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
@@ -733,9 +930,9 @@ func TestClient_FollowsNoRedirect(t *testing.T) {
 		}
 		return r.Method == "POST"
 	}
-	got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "g1")
+	got := runGrants(t, &fakePerson{answer: goodCode}, "renew", "agent-a", "g1", "-for", "1h")
 	require.Equal(t, exitUnclear, got.code)
-	require.Contains(t, got.out, "status 307")
+	require.Contains(t, got.errOut, "status 307")
 	require.False(t, reached)
 }
 
@@ -782,7 +979,7 @@ func TestMain_EndsInOrderOnASignal(t *testing.T) {
 	}
 }
 
-// A proxy would get to see the token.
+// A proxy would get to see the token and the code.
 func TestMain_UsesNoProxy(t *testing.T) {
 	var reached atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
@@ -834,6 +1031,10 @@ func TestSettings(t *testing.T) {
 func TestParse(t *testing.T) {
 	for line, want := range map[string]command{
 		"list a":               {name: "list", subject: "a"},
+		"renew a g -for 90m":   {name: "renew", subject: "a", grant: "g", ttl: 90 * time.Minute},
+		"renew -for 90m a g":   {name: "renew", subject: "a", grant: "g", ttl: 90 * time.Minute},
+		"renew a g -for 8760h": {name: "renew", subject: "a", grant: "g", ttl: 365 * 24 * time.Hour},
+		"renew a -for 90m g":   {name: "renew", subject: "a", grant: "g", ttl: 90 * time.Minute},
 		"revoke a g":           {name: "revoke", subject: "a", grant: "g"},
 		"revoke a -all":        {name: "revoke", subject: "a", all: true},
 		"revoke -all a -yes":   {name: "revoke", subject: "a", all: true, yes: true},
@@ -846,9 +1047,12 @@ func TestParse(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"lst", "a"}, {"list"}, {"list", ""}, {"list", "a", "b"}, {"list", "a", "-all"},
 		{"revoke", "a"}, {"revoke", "a", ""}, {"revoke", "", "-all"}, {"revoke", "", "g"}, {"revoke", "-all"}, {"revoke", "a", "g", "-all"},
+		{"renew", "a", "g"}, {"renew", "a", "-for", "1h"}, {"renew", "a", "g", "-for", "0s"}, {"renew", "a", "g", "-for", "-1h"},
+		{"renew", "a", "g", "-for", "1500ms"}, {"renew", "a", "g", "-for", "8761h"}, {"renew", "a", "g", "-for", "1h", "-yes"}, {"renew", "a", "g", "-for", "1h", "-all"},
+		{"renew", "a", "g", goodCode, "-for", "1h"},
 	} {
 		f := newFakeAPI(t)
-		got := runGrants(t, &fakePerson{}, args...)
+		got := runGrants(t, &fakePerson{}, args...) // also checks that a code is not repeated
 		require.Equal(t, exitUsage, got.code, fmt.Sprint(args))
 		require.Empty(t, f.requests)
 	}

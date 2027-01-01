@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,6 +78,10 @@ type grantPage struct {
 	NextCursor *string `json:"next_cursor,omitempty"`
 }
 
+type renewal struct {
+	TTLSeconds int `json:"ttl_seconds"`
+}
+
 // refusal is an answer from apiserver other than the one that means success.
 type refusal struct {
 	status int
@@ -92,14 +97,20 @@ func (r *refusal) Error() string {
 
 var errStopped = errors.New("stopped")
 
-// credentialRefused reports whether the token was turned down.
+// credentialRefused reports whether the token or the code was turned down.
 func credentialRefused(err error) bool {
 	var r *refusal
 	return errors.As(err, &r) && (r.status == http.StatusUnauthorized || r.status == http.StatusForbidden || r.status == http.StatusTooManyRequests)
 }
 
+// mayBeDone reports whether an action that ended in err may have been carried out all the same.
+func mayBeDone(err error) bool {
+	var r *refusal
+	return !errors.As(err, &r) || r.status < 400 || r.status >= 500
+}
+
 // client has its own few lines of HTTP instead of using sseclient.Client: that one drops the reason that apiserver gives, and
-// here the person has to know why access is still there.
+// here the person has to know whether the code was wrong, already used, or never looked at.
 type client struct {
 	base  string
 	token string
@@ -111,7 +122,7 @@ func newClient(address, token string) (*client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("CHUVAR_API_BASE_URL has to look like http://127.0.0.1:8080 (the value is not shown, in case it is a secret)")
 	}
-	// The token goes to this address only: not to one that it redirects to, and not to a proxy from the environment.
+	// The token and the code go to this address only: not to one that it redirects to, and not to a proxy from the environment.
 	direct := http.DefaultTransport.(*http.Transport).Clone()
 	direct.Proxy = nil
 	return &client{
@@ -125,14 +136,28 @@ func newClient(address, token string) (*client, error) {
 }
 
 // do sends one request and reads the answer into answer, unless that is nil. Any status but want is a refusal.
-func (c *client) do(ctx context.Context, method, path string, answer any, want int) (http.Header, error) {
+func (c *client) do(ctx context.Context, method, path, code string, body, answer any, want int) (http.Header, error) {
+	var sent io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		sent = bytes.NewReader(b)
+	}
 	limited, cancel := context.WithTimeout(ctx, answerTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(limited, method, c.base+path, nil)
+	req, err := http.NewRequestWithContext(limited, method, c.base+path, sent)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if code != "" {
+		req.Header.Set("X-Chuvar-TOTP-Code", code)
+	}
 
 	noAnswer := func(err error) error {
 		var u *url.Error
@@ -189,7 +214,7 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 				return found, now, fail(exitUnclear, "it has more than %d pages", maxPages)
 			}
 			var page grantPage
-			header, err := c.do(ctx, http.MethodGet, "/api/grants?"+query.Encode(), &page, http.StatusOK)
+			header, err := c.do(ctx, http.MethodGet, "/api/grants?"+query.Encode(), "", nil, &page, http.StatusOK)
 			if err != nil {
 				return found, now, err
 			}
@@ -235,6 +260,15 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 }
 
 func (c *client) revoke(ctx context.Context, id string) error {
-	_, err := c.do(ctx, http.MethodPost, "/api/grants/"+url.PathEscape(id)+"/revoke", nil, http.StatusNoContent)
+	_, err := c.do(ctx, http.MethodPost, "/api/grants/"+url.PathEscape(id)+"/revoke", "", nil, nil, http.StatusNoContent)
 	return err
+}
+
+func (c *client) renew(ctx context.Context, id string, ttl time.Duration, code string) (grant, error) {
+	var renewed grant
+	_, err := c.do(ctx, http.MethodPost, "/api/grants/"+url.PathEscape(id)+"/renew", code, renewal{TTLSeconds: int(ttl / time.Second)}, &renewed, http.StatusOK)
+	if err == nil && (renewed.ID != id || renewed.ExpiresAt == nil || renewed.Active == nil || !*renewed.Active) {
+		err = fmt.Errorf("no usable answer from %s: it does not describe the renewed grant", c.base)
+	}
+	return renewed, err
 }

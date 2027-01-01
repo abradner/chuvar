@@ -1,10 +1,11 @@
-// Command grants lists an agent's grants, and takes one or all of them away, from a
-// terminal. Like cmd/approver it is a client of apiserver's reviewer API and has no
-// database access.
+// Command grants lists an agent's grants, renews one, and takes one or all of them
+// away, from a terminal. Like cmd/approver it is a client of apiserver's reviewer
+// API and has no database access.
 //
-// It decides nothing itself: apiserver asks for no second factor before it revokes
-// a grant, since that only takes authority away. The question here is for the person
-// who types. It stops nobody who holds the reviewer token.
+// It decides nothing itself: apiserver asks for a second factor before it renews a
+// grant, and for none before it revokes one, since that only takes authority away.
+// The questions here are for the person who types. They stop nobody who holds the
+// reviewer token.
 package main
 
 import (
@@ -27,6 +28,9 @@ import (
 const usage = `usage: grants <command>
 
   list <subject>                   show every grant that the subject has or had
+  renew <subject> <grant> -for 8h  let an active grant run until that long from
+                                   now (90m, 8h, 168h; at most 8760h); asks for
+                                   a one-time code
   revoke <subject> <grant>         take one grant away, at once
   revoke <subject> -all            take every active grant away, and those that
                                    ended in the last 5 minutes, after a question
@@ -40,7 +44,7 @@ It ends with
   0  what you asked for is done
   1  it is not done
   2  the command or a setting is wrong, or there is no terminal to ask at
-  3  apiserver refused the token
+  3  apiserver refused the token or the one-time code
   4  it is not finished, or nobody can tell: what is known is in the output
 After revoke, anything but 0 means that the subject may still have access. A grant
 that somebody makes after the last look can't be in the answer.
@@ -52,6 +56,9 @@ const (
 	exitRefused = 3
 	exitUnclear = 4
 )
+
+// maxRenewal is apiserver's limit, so that nobody is asked for a code that can't help.
+const maxRenewal = 365 * 24 * time.Hour
 
 // failure is an error with the exit code that a script sees.
 type failure struct {
@@ -105,6 +112,7 @@ type command struct {
 	name    string
 	subject string
 	grant   string
+	ttl     time.Duration
 	all     bool
 	yes     bool
 }
@@ -119,6 +127,8 @@ func parse(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	switch cmd.name {
 	case "list":
+	case "renew":
+		flags.DurationVar(&cmd.ttl, "for", 0, "")
 	case "revoke":
 		flags.BoolVar(&cmd.all, "all", false, "")
 		flags.BoolVar(&cmd.yes, "yes", false, "")
@@ -146,11 +156,16 @@ func parse(args []string) (command, error) {
 	case len(names) > want && cmd.all:
 		return command{}, errors.New("-all takes every grant away: leave out the grant's id, or -all")
 	case len(names) > want:
-		return command{}, errors.New("too many arguments")
+		// Not quoted: it may be a code.
+		return command{}, errors.New("too many arguments; a one-time code is asked for later, and is never an argument")
 	case len(names) == 0 || names[0] == "":
 		return command{}, errors.New("whose grants? Name the subject")
 	case len(names) < want || names[want-1] == "":
 		return command{}, errors.New("which grant? Give its id, as list shows it")
+	case cmd.name == "renew" && (cmd.ttl < time.Second || cmd.ttl%time.Second != 0):
+		return command{}, errors.New("for how long from now? Say it with -for, in whole seconds or more, such as -for 8h")
+	case cmd.ttl > maxRenewal:
+		return command{}, errors.New("apiserver renews a grant for 365 days (8760h) at most")
 	}
 	cmd.subject = names[0]
 	if want == 2 {
@@ -160,8 +175,12 @@ func parse(args []string) (command, error) {
 }
 
 func (cmd command) run(ctx context.Context, who person, out, errOut io.Writer) error {
-	if cmd.all && !cmd.yes && !who.here() {
-		return fail(exitUsage, "nothing was revoked: there is no terminal to ask at. Use -yes to revoke without the question")
+	asks := cmd.name == "renew" || cmd.all && !cmd.yes
+	if asks && !who.here() {
+		if cmd.all {
+			return fail(exitUsage, "nothing was revoked: there is no terminal to ask at. Use -yes to revoke without the question")
+		}
+		return fail(exitUsage, "nothing was renewed: a person has to do this, at a terminal, with a one-time code")
 	}
 	token, err := config.Secret("CHUVAR_API_TOKEN")
 	if err != nil {
@@ -180,6 +199,8 @@ func (cmd command) run(ctx context.Context, who person, out, errOut io.Writer) e
 	switch {
 	case cmd.name == "list":
 		return a.list(ctx)
+	case cmd.name == "renew":
+		return a.renew(ctx, cmd.grant, cmd.ttl)
 	case cmd.all:
 		return a.revokeAll(ctx, cmd.yes)
 	default:
@@ -221,6 +242,69 @@ func (a *app) list(ctx context.Context) error {
 		return fail(exitUnclear, "apiserver does not say clearly whether %s can be used. revoke -all would take it away as well", many(n[unclear], "grant"))
 	}
 	return nil
+}
+
+func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
+	grants, now, err := a.api.grants(ctx, a.subject)
+	if credentialRefused(err) {
+		return fmt.Errorf("nothing was renewed: %w", err)
+	}
+	if err != nil {
+		return fail(exitNotDone, "nothing was renewed: %w", err)
+	}
+	g, err := a.find(grants, id)
+	if err != nil {
+		return err
+	}
+	switch {
+	case g.state == unclear:
+		return fail(exitNotDone, "nothing was renewed: apiserver does not say clearly whether this grant is active")
+	case g.state != active:
+		return fail(exitNotDone, "nothing was renewed: this grant is %s, and only an active one can be renewed", g.state)
+	case g.Depth == "":
+		return fail(exitNotDone, "nothing was renewed: this grant has no depth, so it is not for memories, and apiserver renews only those")
+	}
+
+	fmt.Fprintf(a.errOut, "Renew this grant?\n\n  subject  %s\n  grant    %s\n  depth    %s\n  now      %s\n  scopes   %d: %s\n\n",
+		a.name, safe(g.ID), depth(g), lasts(g, now), len(g.Scopes), scopes(g))
+	end := now.Add(ttl)
+	switch {
+	case g.ExpiresAt == nil:
+		fmt.Fprint(a.errOut, "It has no end now. This gives it one.\n")
+	case end.Before(*g.ExpiresAt):
+		fmt.Fprint(a.errOut, "That is EARLIER than it ends now.\n")
+	}
+	// This comes last, because many scopes can push what is above them off the screen.
+	code, err := a.who.ask(ctx, fmt.Sprintf("%s gets the %s above for %s from when you type the code, until about %s.\nOne-time code to renew it, or only Enter to leave it as it is: ",
+		a.name, many(len(g.Scopes), "scope"), length(ttl), clock(end)), true)
+	code = strings.ReplaceAll(code, " ", "") // apps show it as 123 456
+	if err != nil || code == "" {
+		return notAnswered("renewed", err)
+	}
+	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		return fail(exitNotDone, "nothing was renewed: a one-time code has six digits. This one was not sent")
+	}
+
+	renewed, err := a.api.renew(ctx, id, ttl, code)
+	if err == nil {
+		fmt.Fprintf(a.out, "Renewed: %s of %s, until %s\n", safe(renewed.ID), a.name, clock(*renewed.ExpiresAt))
+		return nil
+	}
+	var r *refusal
+	if !mayBeDone(err) && !(errors.As(err, &r) && r.status == 409) {
+		return fmt.Errorf("nothing was renewed: %w", err)
+	}
+	// What is true now says more than the error does.
+	current, now, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
+	if g, findErr := a.find(current, id); findErr == nil {
+		fmt.Fprintf(a.out, "This grant was %s at %s: %s\n", g.state, moment(now), lasts(g, now))
+	} else if listErr != nil {
+		fmt.Fprintf(a.errOut, "What is true now could not be looked up: %v\n", listErr)
+	}
+	if mayBeDone(err) {
+		return fail(exitUnclear, "it is not clear whether the grant was renewed: %w", err)
+	}
+	return fmt.Errorf("nothing was renewed: %w", err)
 }
 
 func (a *app) revokeOne(ctx context.Context, id string) error {
