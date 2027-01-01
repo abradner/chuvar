@@ -480,6 +480,29 @@ func TestBoot_FailsFastOnUnreachableBaseURL(t *testing.T) {
 	}
 }
 
+// A redirect is a third kind of no: the address is wrong, and the token may be
+// fine. The message names the setting to change, and not the token.
+func TestBoot_FailsFastOnRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.RedirectHandler("/elsewhere", http.StatusTemporaryRedirect))
+	defer srv.Close()
+	t.Setenv("CHUVAR_AGENT_API_URL", srv.URL)
+	t.Setenv("CHUVAR_AGENT_TOKEN_FILE", "") // hermetic: an ambient _FILE would otherwise win
+	t.Setenv("CHUVAR_AGENT_TOKEN", "agent-token-marker")
+
+	_, _, err := boot(context.Background())
+	if err == nil {
+		t.Fatal("boot() against an address that redirects succeeded, want an error")
+	}
+	for _, want := range []string{"status 307", "redirect", "Set CHUVAR_AGENT_API_URL"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("boot() error = %q, want it to have %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "marker") || strings.Contains(err.Error(), "bad or revoked") {
+		t.Errorf("boot() error = %q, want neither the token nor a complaint about it", err)
+	}
+}
+
 // TestBoot_FailsFastOnMissingToken proves the CHUVAR_AGENT_TOKEN-absent case —
 // the config.Secret/config.ErrNotSet path, never reached in the two tests
 // above — also fails loudly rather than proceeding with an empty token.

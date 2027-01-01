@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/abradner/chuvar/backend/internal/noredirect"
 )
 
 // StagedDiff and GrantRequest mirror the JSON shapes internal/api's
@@ -87,7 +89,8 @@ type Client struct {
 }
 
 func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	// apiserver redirects a doubled slash, and do refuses that.
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +99,23 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 		req.Header.Set("Content-Type", "application/json")
 	}
 	return req, nil
+}
+
+// do sends req and refuses a redirect: the reviewer's token and one-time code are
+// for the server at BaseURL, and not for another one that it names. One within
+// the same server is refused too: after most redirects a POST goes on as a GET,
+// and the answer to that says nothing about whether an approval went through.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := noredirect.Client(c.HTTP).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if noredirect.Refused(resp) {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s %s: status %d: this is a redirect, which is not followed. "+
+			"Set CHUVAR_API_BASE_URL to the address that apiserver itself answers on", req.Method, req.URL.Path, resp.StatusCode)
+	}
+	return resp, nil
 }
 
 // Stream connects to GET /api/events and pushes parsed frames to out until ctx
@@ -109,7 +129,7 @@ func (c *Client) Stream(ctx context.Context, out chan<- Event) error {
 	if err != nil {
 		return err
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return err
 	}
@@ -219,7 +239,7 @@ func (c *Client) postActionBody(ctx context.Context, path, totpCode string, body
 	if totpCode != "" {
 		req.Header.Set("X-Chuvar-TOTP-Code", totpCode)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return err
 	}
