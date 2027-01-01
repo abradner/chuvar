@@ -1250,7 +1250,7 @@ before this one, also for the command below.
    - *The line names a role other than the owner* (after `granted by`, `it belongs to` or `with the rights of`), *or says that `chuvar_app` is the `owner of`
      something,* **and you had once given that role a right that explains this very line**: `CREATE` on that schema or on the database, or the same right to hand on. Then it was
      probably that role. So it was if `chuvar_app` is a `member of` a role that you don't know, and you had given it `CREATEROLE`.
-     Follow "Shut everyone else out", under "Least-privilege database roles" above. Steps 2 to 5 here are the work that its step 5 speaks of.
+     Follow "Shut everyone else out", under "Least-privilege database roles" above. Steps 2 to 6 here are the work that its step 5 speaks of.
    - *Anything else, or you aren't sure:* chuvar's roles can't bring this about by themselves, so it was probably someone with the owner's password. Follow "After
      someone had the owner's password", above, instead of the steps here.
 
@@ -1279,8 +1279,8 @@ before this one, also for the command below.
    | The line | The statement |
    |---|---|
    | `chuvar_app: CREATE on schema other` | `REVOKE CREATE ON SCHEMA other FROM chuvar_app;` |
-   | any other with `on`, except the next | the same: `REVOKE`, the line, `FROM` and the role or `PUBLIC` |
-   | `chuvar_app: TRUNCATE on all tables still to be made in schema public (when chuvar makes them)` | `ALTER DEFAULT PRIVILEGES FOR ROLE chuvar IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM chuvar_app;` Leave out `IN SCHEMA` if the line names none. |
+   | any other with `on`, except those with `still to be made` | the same: `REVOKE`, the line, `FROM` and the role or `PUBLIC` |
+   | `chuvar_app: TRUNCATE on all tables still to be made in schema public (when chuvar makes them)` | `ALTER DEFAULT PRIVILEGES FOR ROLE chuvar IN SCHEMA public REVOKE TRUNCATE ON TABLES FROM chuvar_app;` The same for every line with `still to be made`: put in its right, its kind (`SEQUENCES`, `ROUTINES` and so on), its role, and who makes them. Leave out `IN SCHEMA` if the line names none. |
    | `chuvar_app: member of the role x` | `REVOKE x FROM chuvar_app;` |
    | `my_login: member of the role chuvar_app WITH ADMIN OPTION` | `REVOKE ADMIN OPTION FOR chuvar_app FROM my_login;` Without the first words, `apiserver` could no longer use the database. |
    | `chuvar_app: CREATEROLE`, or another single word | `ALTER ROLE chuvar_app NOCREATEROLE;` |
@@ -1303,7 +1303,9 @@ before this one, also for the command below.
    **Never hand it to another role** with `REASSIGN OWNED` or
    `OWNER TO`: a function can be made so that it runs with its owner's rights, and it
    would then run with yours.
-6. **Start `apiserver`**, with step 6 of "Shut everyone else out" if you followed that.
+6. **Look at `\dp public.tripwire_events`**, in `psql` as the owner. Only the owner and `chuvar_app` should be listed. `apiserver` doesn't check what other roles can do to this table, and one that
+   can change or delete its rows can hide an event. If you find one, take its rights away with `REVOKE ALL ON public.tripwire_events FROM that_role CASCADE;`.
+7. **Start `apiserver`**, with step 6 of "Shut everyone else out" if you followed that.
 
 The same command helps when `apiserver` says `permission denied for table schema_migrations`. That is
 what a dump restored with `--no-acl` into an empty database leads to: `chuvar_app` has no rights at all. `brokerd`'s role has none then either, and the command does not
