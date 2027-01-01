@@ -1,6 +1,64 @@
 package main
 
-import "strings"
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+
+	"golang.org/x/term"
+)
+
+// person is whoever can answer a question. Tests have their own.
+type person interface {
+	here() bool
+	// ask reads one line. What is typed after a hidden question does not appear on the screen.
+	ask(ctx context.Context, question string, hidden bool) (string, error)
+}
+
+type terminal struct{}
+
+// here also wants the questions to be seen: they go to stderr, so that the output can go to a file.
+func (terminal) here() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd()))
+}
+
+func (terminal) ask(ctx context.Context, question string, hidden bool) (string, error) {
+	fd := int(os.Stdin.Fd())
+	before, err := term.GetState(fd)
+	if err != nil {
+		return "", fmt.Errorf("reading from the terminal: %w", err)
+	}
+	// Ctrl-C can come while the terminal hides what is typed. Without this it would go on doing so.
+	defer func() { _ = term.Restore(fd, before) }()
+
+	fmt.Fprint(os.Stderr, question)
+	type answer struct {
+		line []byte
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		var a answer
+		if hidden {
+			a.line, a.err = term.ReadPassword(fd)
+		} else {
+			a.line, a.err = bufio.NewReader(os.Stdin).ReadBytes('\n')
+		}
+		answered <- a
+	}()
+	select {
+	case <-ctx.Done():
+		fmt.Fprintln(os.Stderr)
+		return "", errStopped
+	case a := <-answered:
+		if hidden || a.err != nil {
+			fmt.Fprintln(os.Stderr)
+		}
+		return strings.TrimSpace(string(a.line)), a.err
+	}
+}
 
 // safe, isBidiControl and truncate are copies of cmd/approver's. Scopes and subjects can come from an agent, and a control character
 // in one could rewrite what the person reads before they decide.

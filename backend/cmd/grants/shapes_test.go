@@ -43,7 +43,7 @@ func TestShapes_MatchTheAPI(t *testing.T) {
 	}
 	_, err := time.Parse(time.RFC3339, time.Now().Format(timeFormat))
 	require.NoError(t, err, "encoding/json reads only this format")
-	for route, factor := range map[string]bool{"GET /api/grants": false} {
+	for route, factor := range map[string]bool{"GET /api/grants": false, "POST /api/grants/{id}/revoke": false} {
 		asks, exists := routes[route]
 		require.True(t, exists, route)
 		require.Equal(t, factor, asks, route)

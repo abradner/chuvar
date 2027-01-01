@@ -82,8 +82,50 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(page)
 		return
 	}
-	http.NotFound(w, r)
+	parts := strings.Split(r.URL.Path, "/") // "", api, grants, id, action
+	i := slices.IndexFunc(f.grants, func(g grant) bool { return len(parts) == 5 && g.ID == parts[3] })
+	switch {
+	case r.Method == "POST" && parts[len(parts)-1] == "revoke":
+		if r.Header.Get("X-Chuvar-TOTP-Code") != "" {
+			f.t.Error("a code was sent along with a revocation, which needs none")
+		}
+		if i < 0 || f.grants[i].RevokedAt != nil {
+			answerError(w, 409, "could not revoke grant — it may not exist or already be revoked")
+			return
+		}
+		f.revoke(i)
+		w.WriteHeader(204)
+	default:
+		http.NotFound(w, r)
+	}
 }
+
+func (f *fakeAPI) revoke(i int) {
+	f.grants[i].RevokedAt, f.grants[i].Active = in(0), new(false)
+}
+
+// posts is how many requests could have changed something.
+func (f *fakeAPI) posts() (n int) {
+	for _, r := range f.requests {
+		if strings.HasPrefix(r, "POST") {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeAPI) state(id string) string {
+	for _, g := range f.grants {
+		if g.ID == id {
+			g.judge(time.Now())
+			return g.state
+		}
+	}
+	return "missing"
+}
+
+// hangUp ends the connection without an answer.
+func hangUp() { panic(http.ErrAbortHandler) }
 
 func in(d time.Duration) *time.Time {
 	t := time.Now().Add(d).Truncate(time.Second)
@@ -106,19 +148,48 @@ func expiredGrant(id string) grant {
 	return g
 }
 
+// fakePerson gives one answer, and remembers what was on the screen when asked.
+type fakePerson struct {
+	away   bool
+	answer string
+	err    error
+	screen *bytes.Buffer
+	saw    []string
+	hidden bool
+	// meanwhile happens while the person thinks.
+	meanwhile func()
+}
+
+func (p *fakePerson) here() bool { return !p.away }
+
+func (p *fakePerson) ask(_ context.Context, question string, hidden bool) (string, error) {
+	p.saw = append(p.saw, p.screen.String()+question)
+	p.hidden = hidden
+	if p.meanwhile != nil {
+		p.meanwhile()
+	}
+	return p.answer, p.err
+}
+
 type result struct {
 	code        int
 	out, errOut string
 }
 
-func runGrants(t *testing.T, args ...string) result {
+func runWith(t *testing.T, ctx context.Context, who *fakePerson, args ...string) result {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := run(context.Background(), args, &out, &errOut)
+	who.screen = &errOut
+	code := run(ctx, args, who, &out, &errOut)
 	serving.Lock()
 	defer serving.Unlock()
 	require.NotContains(t, out.String()+errOut.String(), testToken) // whatever happens
 	return result{code, out.String(), errOut.String()}
+}
+
+func runGrants(t *testing.T, who *fakePerson, args ...string) result {
+	t.Helper()
+	return runWith(t, context.Background(), who, args...)
 }
 
 func TestList_ShowsEveryPageAndWhatIsActiveFirst(t *testing.T) {
@@ -126,7 +197,7 @@ func TestList_ShowsEveryPageAndWhatIsActiveFirst(t *testing.T) {
 	endless.ExpiresAt = nil
 	f := newFakeAPI(t, revokedGrant("g1"), expiredGrant("g2"), activeGrant("g3", "a.b", "c"), revokedGrant("g4"), endless)
 
-	got := runGrants(t, "list", "agent-a")
+	got := runGrants(t, &fakePerson{away: true}, "list", "agent-a")
 	require.Equal(t, 0, got.code, got.errOut)
 	require.Len(t, f.requests, 4, "two to a page, and the first page again")
 	require.Contains(t, got.out, ": 2 active, 1 expired, 2 revoked")
@@ -143,7 +214,7 @@ func TestList_TimeLeftIsByTheServersClock(t *testing.T) {
 		w.Header().Set("Date", in(-3*time.Hour).UTC().Format(http.TimeFormat))
 		return false
 	}
-	require.Regexp(t, `active +(5h 0m|4h 59m) left`, runGrants(t, "list", "agent-a").out)
+	require.Regexp(t, `active +(5h 0m|4h 59m) left`, runGrants(t, &fakePerson{}, "list", "agent-a").out)
 }
 
 func TestList_SaysThatItIsIncomplete(t *testing.T) {
@@ -155,7 +226,7 @@ func TestList_SaysThatItIsIncomplete(t *testing.T) {
 		answerError(w, 500, "could not list grants")
 		return true
 	}
-	got := runGrants(t, "list", "agent-a")
+	got := runGrants(t, &fakePerson{}, "list", "agent-a")
 	require.Equal(t, exitNotDone, got.code)
 	require.Contains(t, got.out, "g2")
 	require.NotContains(t, got.out, "2 active", "a total would look like the whole")
@@ -178,7 +249,7 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 			}
 			return false
 		}
-		got := runGrants(t, "list", "agent-a")
+		got := runGrants(t, &fakePerson{}, "list", "agent-a")
 		require.Equal(t, 0, got.code, got.errOut)
 		require.Contains(t, got.out, "8 active")
 		for _, id := range []string{"n1", "n2", "n3", "g1", "g5"} {
@@ -186,20 +257,37 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 		}
 	})
 
-	t.Run("without end", func(t *testing.T) {
+	t.Run("after everything was revoked", func(t *testing.T) {
 		f := newFakeAPI(t, five()...)
 		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
-			if r.Method == "GET" && r.URL.Query().Get("cursor") == "" {
-				// Revoked ones, so that only the changes can be what is wrong.
-				id := fmt.Sprint("n", len(f.requests))
-				f.grants = append([]grant{revokedGrant(id), revokedGrant(id + "b")}, f.grants...)
+			if f.posts() == 5 && onLastPage(r) {
+				f.grants = append([]grant{activeGrant("n1", "x")}, f.grants...)
 			}
 			return false
 		}
-		got := runGrants(t, "list", "agent-a")
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
 		require.Equal(t, exitUnclear, got.code)
-		require.Contains(t, got.errOut, "kept appearing")
-		require.Less(t, len(f.requests), 100)
+		require.Regexp(t, `still has 1 active grant:\n.*\nactive.* n1 `, got.out)
+		require.NotContains(t, got.out, "no active grant")
+	})
+
+	t.Run("without end", func(t *testing.T) {
+		for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "-all", "-yes"}} {
+			f := newFakeAPI(t, five()...)
+			f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+				if r.Method == "GET" && r.URL.Query().Get("cursor") == "" {
+					// Revoked ones, so that only the changes can be what is wrong.
+					id := fmt.Sprint("n", len(f.requests))
+					f.grants = append([]grant{revokedGrant(id), revokedGrant(id + "b")}, f.grants...)
+				}
+				return false
+			}
+			got := runGrants(t, &fakePerson{}, args...)
+			require.Equal(t, exitUnclear, got.code, args)
+			require.Contains(t, got.errOut, "kept appearing")
+			require.NotContains(t, got.out, "no active grant")
+			require.Less(t, len(f.requests), 100)
+		}
 	})
 }
 
@@ -226,7 +314,7 @@ func TestGrants_PagesWithoutEnd(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"items":[%s],"next_cursor":"%d"}`, item, n)
 				return true
 			}
-			got := runGrants(t, "list", "agent-a")
+			got := runGrants(t, &fakePerson{}, "list", "agent-a")
 			require.Equal(t, c.code, got.code)
 			require.Contains(t, got.errOut, c.says)
 		})
@@ -247,26 +335,39 @@ func TestGrants_ThatMayOrMayNotWork(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeAPI(t)
-			f.first = func(w http.ResponseWriter, _ *http.Request) bool {
-				_, _ = io.WriteString(w, `{"items":[{"id":"g1","subject":"agent-a","scopes":["a"],"depth":"facts","created_at":"2027-01-01T00:00:00Z",`+fields+`}]}`)
+			f.first = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == "POST" {
+					w.WriteHeader(204)
+				} else {
+					_, _ = io.WriteString(w, `{"items":[{"id":"g1","subject":"agent-a","scopes":["a"],"depth":"facts","created_at":"2027-01-01T00:00:00Z",`+fields+`}]}`)
+				}
 				return true
 			}
-			got := runGrants(t, "list", "agent-a")
+			got := runGrants(t, &fakePerson{}, "list", "agent-a")
 			require.Equal(t, exitUnclear, got.code)
 			require.Regexp(t, `(?m)^unclear .* g1 `, got.out)
 			require.Contains(t, got.errOut, "does not say")
+
+			for _, args := range [][]string{{"revoke", "agent-a", "-all", "-yes"}, {"revoke", "agent-a", "g1"}} {
+				before := f.posts()
+				got = runGrants(t, &fakePerson{}, args...)
+				require.Equal(t, exitUnclear, got.code, args)
+				require.Equal(t, 1, f.posts()-before, "it may work, so it has to go")
+				require.Contains(t, got.out, "UNCLEAR  g1")
+				require.NotContains(t, got.out, "no active grant")
+			}
 		})
 	}
 }
 
 func TestList_ASubjectWithoutGrants(t *testing.T) {
 	newFakeAPI(t)
-	got := runGrants(t, "list", "agent-x")
+	got := runGrants(t, &fakePerson{}, "list", "agent-x")
 	require.Equal(t, 0, got.code)
 	require.Contains(t, got.out, "never had one")
 }
 
-// What is accepted here is taken for the truth about who has access.
+// Whatever list accepts, revoke -all may act on.
 func TestGrants_RefusesAnswersThatCannotBeRight(t *testing.T) {
 	for name, body := range map[string]string{
 		"a web page":              "<html></html>",
@@ -286,9 +387,10 @@ func TestGrants_RefusesAnswersThatCannotBeRight(t *testing.T) {
 				_, _ = io.WriteString(w, body)
 				return true
 			}
-			got := runGrants(t, "list", "agent-a")
+			got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
 			require.Equal(t, exitNotDone, got.code)
 			require.Contains(t, got.errOut, "no usable answer")
+			require.Zero(t, f.posts())
 		})
 	}
 }
@@ -301,7 +403,7 @@ func TestGrants_ASubjectIsOneValueInTheAddress(t *testing.T) {
 		require.Empty(t, r.URL.Query().Get("cursor"))
 		return false
 	}
-	require.Equal(t, 0, runGrants(t, "list", odd).code)
+	require.Equal(t, 0, runGrants(t, &fakePerson{}, "list", odd).code)
 }
 
 func TestOutput_HasNoControlCharactersFromElsewhere(t *testing.T) {
@@ -314,12 +416,277 @@ func TestOutput_HasNoControlCharactersFromElsewhere(t *testing.T) {
 		require.NotRegexp(t, "[\x1b\u009b\u202e\r]", got.out+got.errOut)
 		require.NotContains(t, got.out+got.errOut, "\ny", "a line of its own could pass for one of ours")
 	}
-	check(runGrants(t, "list", evil))
-	f.first = func(w http.ResponseWriter, _ *http.Request) bool {
-		answerError(w, 500, evil)
-		return true
+	check(runGrants(t, &fakePerson{}, "list", evil))
+	who := &fakePerson{}
+	check(runGrants(t, who, "revoke", evil, "-all"))
+	require.NotRegexp(t, "[\x1b\u009b\u202e\r]", who.saw[0])
+	f.first = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" {
+			answerError(w, 500, evil)
+		}
+		return r.Method == "POST"
 	}
-	check(runGrants(t, "list", evil))
+	check(runGrants(t, &fakePerson{}, "revoke", evil, "g1"))
+	check(runGrants(t, &fakePerson{}, "revoke", evil, "-all", "-yes"))
+}
+
+func TestRevokeOne(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"), activeGrant("g2", "b"), activeGrant("g3", "c"))
+	who := &fakePerson{away: true}
+	got := runGrants(t, who, "revoke", "agent-a", "g3")
+	require.Equal(t, 0, got.code, got.errOut)
+	require.Equal(t, "revoked", f.state("g3"))
+	require.Equal(t, 1, f.posts())
+	require.Contains(t, got.out, "revoked  g3  c")
+	require.Contains(t, got.out, "still has 2 active grants", "another grant may cover the same")
+
+	got = runGrants(t, who, "revoke", "agent-a", "g3")
+	require.Equal(t, 0, got.code, "safe to repeat")
+	require.Contains(t, got.out, "Already revoked")
+	require.Equal(t, 1, f.posts())
+
+	got = runGrants(t, who, "revoke", "agent-a", "g9")
+	require.Equal(t, exitNotDone, got.code)
+	require.Equal(t, 1, f.posts())
+	require.Empty(t, who.saw)
+}
+
+func TestRevokeOne_StillActive(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"))
+	f.first = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" {
+			answerError(w, 409, "could not revoke grant")
+		}
+		return r.Method == "POST"
+	}
+	got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "g1")
+	require.Equal(t, exitUnclear, got.code)
+	require.Contains(t, got.out, "STILL ACTIVE  g1  a: apiserver says: could not revoke grant")
+}
+
+func TestRevokeAll(t *testing.T) {
+	f := newFakeAPI(t, activeGrant("g1", "a"), revokedGrant("g2"), activeGrant("g3", "c"), expiredGrant("g4"), activeGrant("g5", "e"))
+	who := &fakePerson{answer: "yes"}
+	got := runGrants(t, who, "revoke", "agent-a", "-all")
+	require.Equal(t, 0, got.code, got.errOut)
+	require.Len(t, who.saw, 1)
+	require.Contains(t, who.saw[0], "Revoke 3 active grants of agent-a?")
+	require.Regexp(t, `g1 +facts +a\n.*g3 +facts +c\n.*g5 +facts +e\n`, who.saw[0])
+	require.NotContains(t, who.saw[0], "g2")
+	require.Equal(t, 3, f.posts())
+	for _, id := range []string{"g1", "g3", "g5"} {
+		require.Equal(t, "revoked", f.state(id))
+	}
+	require.Regexp(t, `agent-a had no active grant at 20..-..-.. ..:..:.. \S+, when this last looked`, got.out)
+
+	got = runGrants(t, who, "revoke", "agent-a", "-all")
+	require.Equal(t, 0, got.code, "safe to repeat")
+	require.Len(t, who.saw, 1)
+	require.Equal(t, 3, f.posts())
+}
+
+func TestRevokeAll_Question(t *testing.T) {
+	for _, answer := range []string{"", "n", "yess"} {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		got := runGrants(t, &fakePerson{answer: answer}, "revoke", "agent-a", "-all")
+		require.Equal(t, exitNotDone, got.code)
+		require.Contains(t, got.errOut, "nothing was revoked")
+		require.Zero(t, f.posts())
+	}
+
+	f := newFakeAPI(t, activeGrant("g1", "a"))
+	got := runGrants(t, &fakePerson{away: true, answer: "yes"}, "revoke", "agent-a", "-all")
+	require.Equal(t, exitUsage, got.code)
+	require.Contains(t, got.errOut, "-yes")
+	require.Empty(t, f.requests)
+
+	who := &fakePerson{away: true}
+	got = runGrants(t, who, "revoke", "-yes", "agent-a", "-all")
+	require.Equal(t, 0, got.code, got.errOut)
+	require.Empty(t, who.saw)
+	require.Equal(t, "revoked", f.state("g1"))
+}
+
+// A wrong name must not look like an agent that has been dealt with.
+func TestRevokeAll_ASubjectWithoutGrants(t *testing.T) {
+	newFakeAPI(t)
+	got := runGrants(t, &fakePerson{}, "revoke", "agent-x", "-all", "-yes")
+	require.Equal(t, exitNotDone, got.code)
+	require.Contains(t, got.errOut, "Is the name right?")
+}
+
+func TestRevokeAll_SaysWhatIsStillActive(t *testing.T) {
+	four := func() []grant {
+		return []grant{activeGrant("g1", "a"), activeGrant("g2", "b"), activeGrant("g3", "c"), activeGrant("g4", "d")}
+	}
+	isRevoke := func(r *http.Request, ids ...string) bool {
+		return r.Method == "POST" && slices.ContainsFunc(ids, func(id string) bool { return strings.Contains(r.URL.Path, "/"+id+"/") })
+	}
+
+	t.Run("one fails", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if isRevoke(r, "g2") {
+				answerError(w, 409, "could not revoke grant")
+				return true
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "STILL ACTIVE  g2  b: apiserver says: could not revoke grant")
+		require.Contains(t, got.out, "agent-a still has 1 active grant:")
+		require.Equal(t, "revoked", f.state("g4"), "the others are not left out")
+		require.Contains(t, got.errOut, "may still have access")
+	})
+
+	// Postgres decides whether a grant still works, by its own clock.
+	t.Run("one that is over only just now", func(t *testing.T) {
+		now := expiredGrant("g2")
+		now.ExpiresAt = in(-time.Minute)
+		f := newFakeAPI(t, expiredGrant("g1"), now)
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, 0, got.code, got.errOut)
+		require.Equal(t, 1, f.posts())
+		require.Equal(t, "revoked", f.state("g2"))
+
+		f = newFakeAPI(t, expiredGrant("g1"), now)
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == "POST" {
+				answerError(w, 409, "could not revoke grant")
+			}
+			return r.Method == "POST"
+		}
+		got = runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "still has 1 grant that may work")
+	})
+
+	t.Run("apiserver claims what is not so", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if isRevoke(r, "g2") {
+				w.WriteHeader(204)
+				return true
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "STILL ACTIVE  g2")
+	})
+
+	t.Run("a new grant meanwhile", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		who := &fakePerson{answer: "yes", meanwhile: func() { f.grants = append([]grant{activeGrant("g0", "new")}, f.grants...) }}
+		got := runGrants(t, who, "revoke", "agent-a", "-all")
+		require.Equal(t, exitUnclear, got.code)
+		require.Regexp(t, `still has 1 active grant:\n.*\nactive.*g0 +facts +new`, got.out)
+		require.Equal(t, "active", f.state("g0"), "nobody agreed to this one")
+	})
+
+	t.Run("someone else was faster", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		got := runGrants(t, &fakePerson{answer: "y", meanwhile: func() { f.revoke(1) }}, "revoke", "agent-a", "-all")
+		require.Equal(t, 0, got.code, got.errOut)
+		require.Contains(t, got.out, "revoked  g2  b")
+	})
+
+	t.Run("no answer, but carried out", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if isRevoke(r, "g2") {
+				f.revoke(1)
+				hangUp()
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, 0, got.code, got.errOut)
+	})
+
+	t.Run("the server goes down", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		down := false
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if down = down || isRevoke(r, "g2"); down {
+				hangUp()
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "revoked  g1  a")
+		require.Contains(t, got.out, "NOT KNOWN  g2  b: no usable answer")
+		require.Contains(t, got.out, "NOT KNOWN  g4  d: not tried any more")
+		require.Contains(t, got.errOut, "may still have access")
+		require.Equal(t, 3, f.posts(), "two in a row without an answer are enough")
+	})
+
+	t.Run("the token stops working", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if f.posts() >= 2 {
+				answerError(w, 401, "unauthorized")
+				return true
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code, "some may be active, which matters more than why")
+		require.Equal(t, 2, f.posts())
+	})
+
+	t.Run("Ctrl-C", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if isRevoke(r, "g2") {
+				cancel()
+				<-r.Context().Done()
+				hangUp()
+			}
+			return false
+		}
+		got := runWith(t, ctx, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Equal(t, 2, f.posts())
+		require.Contains(t, got.out, "revoked  g1  a")
+		require.Contains(t, got.out, "STILL ACTIVE  g3  c: not tried any more")
+	})
+
+	t.Run("only part of the list can be read", func(t *testing.T) {
+		f := newFakeAPI(t, four()...)
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if f.posts() == 0 && r.URL.Query().Get("cursor") != "" {
+				answerError(w, 500, "could not list grants")
+				return true
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.errOut, "NOT ALL of agent-a's grants could be read")
+		require.Contains(t, got.errOut, "This goes on with 2 active grants.")
+		require.Equal(t, "revoked", f.state("g2"))
+		require.Contains(t, got.out, "still has 2 active grants")
+	})
+
+	t.Run("one is missing from the list afterwards", func(t *testing.T) {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		f.first = func(w http.ResponseWriter, r *http.Request) bool {
+			if isRevoke(r, "g1") {
+				f.grants = nil
+				w.WriteHeader(204)
+				return true
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Contains(t, got.out, "NOT KNOWN  g1")
+		require.NotContains(t, got.out, "no active grant")
+	})
 }
 
 func TestServer_DownOrSilent(t *testing.T) {
@@ -332,24 +699,26 @@ func TestServer_DownOrSilent(t *testing.T) {
 			<-r.Context().Done()
 			return true
 		}
-		got := runGrants(t, "list", "agent-a")
+		got := runGrants(t, &fakePerson{}, "list", "agent-a")
 		require.Equal(t, exitNotDone, got.code)
 		require.Contains(t, got.errOut, "no answer from "+f.url+" within 50ms")
 	})
 	t.Run("down", func(t *testing.T) {
 		t.Setenv("CHUVAR_API_BASE_URL", "http://127.0.0.1:1")
-		got := runGrants(t, "list", "agent-a")
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
 		require.Equal(t, exitNotDone, got.code)
-		require.Contains(t, got.errOut, "no usable answer from http://127.0.0.1:1")
+		require.Contains(t, got.errOut, "nothing was revoked: no usable answer from http://127.0.0.1:1")
 	})
 }
 
 func TestToken_Refused(t *testing.T) {
 	newFakeAPI(t, activeGrant("g1", "a"))
 	t.Setenv("CHUVAR_API_TOKEN", "another")
-	got := runGrants(t, "list", "agent-a")
-	require.Equal(t, exitRefused, got.code)
-	require.Contains(t, got.errOut, "unauthorized")
+	for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "g1"}, {"revoke", "agent-a", "-all"}} {
+		got := runGrants(t, &fakePerson{}, args...)
+		require.Equal(t, exitRefused, got.code, args)
+		require.Contains(t, got.errOut, "unauthorized")
+	}
 }
 
 // The token is for the address that the person configured.
@@ -359,12 +728,14 @@ func TestClient_FollowsNoRedirect(t *testing.T) {
 	t.Cleanup(elsewhere.Close)
 	f := newFakeAPI(t, activeGrant("g1", "a"))
 	f.first = func(w http.ResponseWriter, r *http.Request) bool {
-		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
-		return true
+		if r.Method == "POST" {
+			http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		}
+		return r.Method == "POST"
 	}
-	got := runGrants(t, "list", "agent-a")
-	require.Equal(t, exitNotDone, got.code)
-	require.Contains(t, got.errOut, "status 307")
+	got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "g1")
+	require.Equal(t, exitUnclear, got.code)
+	require.Contains(t, got.out, "status 307")
 	require.False(t, reached)
 }
 
@@ -433,7 +804,7 @@ func TestSettings(t *testing.T) {
 	newFakeAPI(t, activeGrant("g1", "a"))
 	t.Setenv("CHUVAR_API_TOKEN", "")
 	t.Setenv("CHUVAR_API_TOKEN_FILE", tokenFile)
-	require.Equal(t, 0, runGrants(t, "list", "agent-a").code)
+	require.Equal(t, 0, runGrants(t, &fakePerson{}, "list", "agent-a").code)
 
 	for name, c := range map[string]struct{ variable, value, says string }{
 		"no token":                      {"CHUVAR_API_TOKEN_FILE", "", "CHUVAR_API_TOKEN"},
@@ -445,7 +816,7 @@ func TestSettings(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(c.variable, c.value)
-			got := runGrants(t, "list", "agent-a")
+			got := runGrants(t, &fakePerson{}, "list", "agent-a")
 			require.Equal(t, exitUsage, got.code)
 			require.Contains(t, got.errOut, c.says)
 			require.NotContains(t, strings.ToUpper(got.out+got.errOut), marker)
@@ -454,7 +825,7 @@ func TestSettings(t *testing.T) {
 	t.Run("a line break in the token", func(t *testing.T) {
 		t.Setenv("CHUVAR_API_TOKEN_FILE", "")
 		t.Setenv("CHUVAR_API_TOKEN", marker+"\n"+marker)
-		got := runGrants(t, "list", "agent-a")
+		got := runGrants(t, &fakePerson{}, "list", "agent-a")
 		require.Equal(t, exitNotDone, got.code)
 		require.NotContains(t, got.out+got.errOut, marker)
 	})
@@ -462,8 +833,11 @@ func TestSettings(t *testing.T) {
 
 func TestParse(t *testing.T) {
 	for line, want := range map[string]command{
-		"list -- -name": {name: "list", subject: "-name"},
-		"list a":        {name: "list", subject: "a"},
+		"list a":               {name: "list", subject: "a"},
+		"revoke a g":           {name: "revoke", subject: "a", grant: "g"},
+		"revoke a -all":        {name: "revoke", subject: "a", all: true},
+		"revoke -all a -yes":   {name: "revoke", subject: "a", all: true, yes: true},
+		"revoke -all -- -name": {name: "revoke", subject: "-name", all: true},
 	} {
 		got, err := parse(strings.Fields(line))
 		require.NoError(t, err, line)
@@ -471,14 +845,27 @@ func TestParse(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{}, {"lst", "a"}, {"list"}, {"list", ""}, {"list", "a", "b"}, {"list", "a", "-all"},
+		{"revoke", "a"}, {"revoke", "a", ""}, {"revoke", "", "-all"}, {"revoke", "", "g"}, {"revoke", "-all"}, {"revoke", "a", "g", "-all"},
 	} {
 		f := newFakeAPI(t)
-		got := runGrants(t, args...)
+		got := runGrants(t, &fakePerson{}, args...)
 		require.Equal(t, exitUsage, got.code, fmt.Sprint(args))
 		require.Empty(t, f.requests)
 	}
-	require.Equal(t, 0, runGrants(t, "help").code)
-	require.Equal(t, 0, runGrants(t, "list", "-h").code)
+	require.Contains(t, runGrants(t, &fakePerson{}, "revoke", "a", "g", "-all").errOut, "leave out the grant's id, or -all")
+	require.Equal(t, 0, runGrants(t, &fakePerson{}, "help").code)
+	require.Equal(t, 0, runGrants(t, &fakePerson{}, "revoke", "-h").code)
+}
+
+func TestTerminal_IsNotAPipeOrAFile(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	old := os.Stdin
+	os.Stdin = null
+	t.Cleanup(func() { os.Stdin = old; _ = null.Close() })
+	require.False(t, terminal{}.here())
+	_, err = terminal{}.ask(context.Background(), "", true)
+	require.Error(t, err)
 }
 
 func TestLength(t *testing.T) {

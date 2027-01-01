@@ -1,5 +1,10 @@
-// Command grants lists an agent's grants in a terminal. Like cmd/approver it is a
-// client of apiserver's reviewer API and has no database access.
+// Command grants lists an agent's grants, and takes one or all of them away, from a
+// terminal. Like cmd/approver it is a client of apiserver's reviewer API and has no
+// database access.
+//
+// It decides nothing itself: apiserver asks for no second factor before it revokes
+// a grant, since that only takes authority away. The question here is for the person
+// who types. It stops nobody who holds the reviewer token.
 package main
 
 import (
@@ -21,7 +26,11 @@ import (
 
 const usage = `usage: grants <command>
 
-  list <subject>    show every grant that the subject has or had
+  list <subject>                   show every grant that the subject has or had
+  revoke <subject> <grant>         take one grant away, at once
+  revoke <subject> -all            take every active grant away, and those that
+                                   ended in the last 5 minutes, after a question
+                                   (-yes: without the question)
 
 CHUVAR_API_TOKEN_FILE names the file with the reviewer token, or CHUVAR_API_TOKEN
 holds it. CHUVAR_API_BASE_URL is apiserver's address (http://localhost:8080 if it
@@ -30,10 +39,11 @@ is not set). It is always reached directly, never through a proxy.
 It ends with
   0  what you asked for is done
   1  it is not done
-  2  the command or a setting is wrong
+  2  the command or a setting is wrong, or there is no terminal to ask at
   3  apiserver refused the token
-  4  nobody can tell: what is known is in the output
-A grant that somebody makes after the last look can't be in the answer.
+  4  it is not finished, or nobody can tell: what is known is in the output
+After revoke, anything but 0 means that the subject may still have access. A grant
+that somebody makes after the last look can't be in the answer.
 `
 
 const (
@@ -69,11 +79,12 @@ func exitCode(err error) int {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
-	context.AfterFunc(ctx, stop) // a second Ctrl-C ends the program at once
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+	// The first Ctrl-C still looks up what is true now. The second ends the program.
+	context.AfterFunc(ctx, stop)
+	os.Exit(run(ctx, os.Args[1:], terminal{}, os.Stdout, os.Stderr))
 }
 
-func run(ctx context.Context, args []string, out, errOut io.Writer) int {
+func run(ctx context.Context, args []string, who person, out, errOut io.Writer) int {
 	cmd, err := parse(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprint(out, usage)
@@ -83,7 +94,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "grants: %v\n\n%s", err, usage)
 		return exitUsage
 	}
-	err = cmd.run(ctx, out)
+	err = cmd.run(ctx, who, out, errOut)
 	if err != nil {
 		fmt.Fprintf(errOut, "grants: %v\n", err)
 	}
@@ -93,6 +104,9 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 type command struct {
 	name    string
 	subject string
+	grant   string
+	all     bool
+	yes     bool
 }
 
 // parse takes options before and after the other arguments: nobody should have to think about their order when it is urgent.
@@ -105,6 +119,9 @@ func parse(args []string) (command, error) {
 	flags.SetOutput(io.Discard)
 	switch cmd.name {
 	case "list":
+	case "revoke":
+		flags.BoolVar(&cmd.all, "all", false, "")
+		flags.BoolVar(&cmd.yes, "yes", false, "")
 	case "help", "-h", "-help", "--help":
 		return command{}, flag.ErrHelp
 	default:
@@ -121,17 +138,31 @@ func parse(args []string) (command, error) {
 		names, rest = append(names, flags.Arg(0)), flags.Args()[1:]
 	}
 
+	want := 2
+	if cmd.name == "list" || cmd.all {
+		want = 1
+	}
 	switch {
-	case len(names) > 1:
+	case len(names) > want && cmd.all:
+		return command{}, errors.New("-all takes every grant away: leave out the grant's id, or -all")
+	case len(names) > want:
 		return command{}, errors.New("too many arguments")
 	case len(names) == 0 || names[0] == "":
 		return command{}, errors.New("whose grants? Name the subject")
+	case len(names) < want || names[want-1] == "":
+		return command{}, errors.New("which grant? Give its id, as list shows it")
 	}
 	cmd.subject = names[0]
+	if want == 2 {
+		cmd.grant = names[1]
+	}
 	return cmd, nil
 }
 
-func (cmd command) run(ctx context.Context, out io.Writer) error {
+func (cmd command) run(ctx context.Context, who person, out, errOut io.Writer) error {
+	if cmd.all && !cmd.yes && !who.here() {
+		return fail(exitUsage, "nothing was revoked: there is no terminal to ask at. Use -yes to revoke without the question")
+	}
 	token, err := config.Secret("CHUVAR_API_TOKEN")
 	if err != nil {
 		return failure{exitUsage, err}
@@ -145,13 +176,23 @@ func (cmd command) run(ctx context.Context, out io.Writer) error {
 		return failure{exitUsage, err}
 	}
 
-	a := &app{api: api, out: out, subject: cmd.subject, name: safe(cmd.subject)}
-	return a.list(ctx)
+	a := &app{api: api, who: who, out: out, errOut: errOut, subject: cmd.subject, name: safe(cmd.subject)}
+	switch {
+	case cmd.name == "list":
+		return a.list(ctx)
+	case cmd.all:
+		return a.revokeAll(ctx, cmd.yes)
+	default:
+		return a.revokeOne(ctx, cmd.grant)
+	}
 }
 
 type app struct {
-	api     *client
-	out     io.Writer
+	api *client
+	who person
+	out io.Writer
+	// errOut is where questions go, with what they are about.
+	errOut  io.Writer
 	subject string
 	name    string // subject, safe to show
 }
@@ -177,9 +218,143 @@ func (a *app) list(ctx context.Context) error {
 	}
 	fmt.Fprintf(a.out, "\n%s at %s: %d active, %d expired, %d revoked\n", a.name, moment(now), n[active], n[expired], n[revoked])
 	if n[unclear] > 0 {
-		return fail(exitUnclear, "apiserver does not say clearly whether %s can be used", many(n[unclear], "grant"))
+		return fail(exitUnclear, "apiserver does not say clearly whether %s can be used. revoke -all would take it away as well", many(n[unclear], "grant"))
 	}
 	return nil
+}
+
+func (a *app) revokeOne(ctx context.Context, id string) error {
+	grants, now, err := a.api.grants(ctx, a.subject)
+	// The grant may be among those that could be read.
+	g, findErr := a.find(grants, id)
+	if findErr != nil && err != nil {
+		return fmt.Errorf("nothing was revoked: %w", err)
+	}
+	if findErr != nil {
+		return findErr
+	}
+	if g.state == revoked {
+		fmt.Fprintf(a.out, "Already revoked: %s of %s, %s\n", safe(g.ID), a.name, lasts(g, now))
+		return nil
+	}
+	return a.revoke(ctx, []grant{g}, false)
+}
+
+func (a *app) revokeAll(ctx context.Context, yes bool) error {
+	grants, now, listErr := a.api.grants(ctx, a.subject)
+	targets := thatMayWork(grants)
+	switch {
+	case listErr != nil && len(targets) == 0:
+		return fmt.Errorf("nothing was revoked: %w", listErr)
+	case listErr != nil:
+		// Some access less is better than none. What is left is looked up at the end.
+		fmt.Fprintf(a.errOut, "NOT ALL of %s's grants could be read: %v\nThis goes on with %s.\n", a.name, listErr, count(targets))
+	case len(grants) == 0:
+		return fail(exitNotDone, "nothing was revoked: %q has no grants and never had one. Is the name right?", a.name)
+	case len(targets) == 0:
+		a.sayNoneActive(now)
+		return nil
+	}
+	if !yes {
+		a.table(a.errOut, targets, now)
+		answer, err := a.who.ask(ctx, fmt.Sprintf("\nRevoke %s of %s? Type yes: ", count(targets), a.name), false)
+		if answer = strings.ToLower(answer); err != nil || (answer != "yes" && answer != "y") {
+			return notAnswered("revoked", err)
+		}
+	}
+	return a.revoke(ctx, targets, true)
+}
+
+// revoke takes the grants in targets away. Then it reads the subject's grants again and reports what is true then, because others
+// may have changed them in the meantime, and a request without an answer may have been carried out.
+func (a *app) revoke(ctx context.Context, targets []grant, all bool) error {
+	problems := map[string]error{}
+	for _, g := range targets {
+		problems[g.ID] = errors.New("not tried any more")
+	}
+	silent := 0 // requests in a row without an answer
+	for _, g := range targets {
+		err := a.api.revoke(ctx, g.ID)
+		problems[g.ID] = err
+		var r *refusal
+		if err == nil || errors.As(err, &r) {
+			silent = 0
+		} else {
+			silent++
+		}
+		// The others would fail as well, and each could take as long.
+		if credentialRefused(err) || silent == 2 || ctx.Err() != nil {
+			break
+		}
+	}
+
+	// Also after Ctrl-C: that is when it matters what was done.
+	grants, now, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
+	current := map[string]grant{}
+	for _, g := range grants {
+		current[g.ID] = g
+	}
+	done := true // for each target, as far as anybody knows
+	for _, g := range targets {
+		after, listed := current[g.ID]
+		problem := problems[g.ID]
+		switch {
+		case listed && !after.mayWork:
+			a.report(after.state, g, nil)
+		case listed:
+			done = false
+			if problem == nil {
+				problem = errors.New("apiserver said that it was revoked")
+			}
+			a.report(map[string]string{active: "STILL ACTIVE", unclear: "UNCLEAR", expired: "MAY STILL WORK"}[after.state], g, problem)
+		case problem == nil && listErr != nil:
+			a.report(revoked, g, nil)
+		default:
+			done = false
+			if problem == nil {
+				problem = errors.New("it is not in the list any more")
+			}
+			a.report("NOT KNOWN", g, problem)
+		}
+	}
+
+	left := thatMayWork(grants)
+	if len(left) > 0 {
+		fmt.Fprintf(a.out, "\n%s still has %s:\n", a.name, count(left))
+		a.table(a.out, left, now)
+	} else if listErr == nil && done {
+		a.sayNoneActive(now)
+	}
+	switch {
+	case listErr != nil && (all || !done):
+		return fail(exitUnclear, "%s may still have access: its grants could not all be read again (%w). Do this again", a.name, listErr)
+	case all && len(left) > 0, !done:
+		return fail(exitUnclear, "%s may still have access. Do this again", a.name)
+	case listErr != nil:
+		fmt.Fprintf(a.errOut, "What else %s has could not be looked up: %v\n", a.name, listErr)
+	}
+	return nil
+}
+
+func (a *app) report(state string, g grant, problem error) {
+	fmt.Fprintf(a.out, "%s  %s  %s", state, safe(g.ID), scopes(g))
+	if problem != nil {
+		fmt.Fprintf(a.out, ": %v", problem)
+	}
+	fmt.Fprintln(a.out)
+}
+
+func (a *app) sayNoneActive(now time.Time) {
+	fmt.Fprintf(a.out, "%s had no active grant at %s, when this last looked.\n", a.name, moment(now))
+}
+
+func (a *app) find(grants []grant, id string) (grant, error) {
+	for _, g := range grants {
+		if g.ID == id {
+			return g, nil
+		}
+	}
+	return grant{}, fail(exitNotDone, "%s has no grant with this id. \"grants list\" shows the ids", a.name)
 }
 
 // table shows the grants that may work first: they are what matters, and there can be many old ones.
@@ -200,6 +375,20 @@ func (a *app) table(w io.Writer, grants []grant, now time.Time) {
 
 func thatMayWork(grants []grant) []grant {
 	return slices.DeleteFunc(slices.Clone(grants), func(g grant) bool { return !g.mayWork })
+}
+
+func notAnswered(done string, err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, errStopped) {
+		return fail(exitNotDone, "nothing was %s", done)
+	}
+	return fail(exitNotDone, "nothing was %s: %w", done, err)
+}
+
+func count(grants []grant) string {
+	if slices.ContainsFunc(grants, func(g grant) bool { return g.state != active }) {
+		return many(len(grants), "grant") + " that may work"
+	}
+	return many(len(grants), "active grant")
 }
 
 func many(n int, what string) string {

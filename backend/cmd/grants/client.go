@@ -43,7 +43,7 @@ type grant struct {
 
 	// The rest is judge's.
 	state string
-	// mayWork is also true if that is only possible. Such a grant is never reported as gone.
+	// mayWork is also true if that is only possible. Such a grant is never reported as gone, and revoke -all takes it too.
 	mayWork bool
 }
 
@@ -99,7 +99,7 @@ func credentialRefused(err error) bool {
 }
 
 // client has its own few lines of HTTP instead of using sseclient.Client: that one drops the reason that apiserver gives, and
-// here the person has to know what is wrong.
+// here the person has to know why access is still there.
 type client struct {
 	base  string
 	token string
@@ -204,6 +204,7 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 			}
 			isNew := false
 			for _, g := range page.Items {
+				// Everything here may be revoked next.
 				if g.ID == "" || g.Subject != subject {
 					return found, now, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
 				}
@@ -231,4 +232,9 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 		}
 	}
 	return found, now, fail(exitUnclear, "new grants kept appearing while it was read")
+}
+
+func (c *client) revoke(ctx context.Context, id string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/grants/"+url.PathEscape(id)+"/revoke", nil, http.StatusNoContent)
+	return err
 }
