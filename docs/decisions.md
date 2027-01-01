@@ -101,6 +101,55 @@ The facts take 223 MB of memory. Most of the time of a search is the scope filte
 
 ---
 
+## 2027-01-02 — The embedding model is reached over a Unix socket, not over loopback HTTP
+
+**`llama-server` listens on a socket in a folder that only chuvar's user can open.**
+
+**Context.** `docs/curation-model-spike.md` recommended loopback HTTP. The model would be sent every fact and every search in the clear.
+
+**What was decided.**
+- *The folder must be this user's and closed to others*, and the kernel must say that this user's program opened the socket. chuvar checks both for each request, before it sends anything.
+- *chuvar doesn't start the model and doesn't delete its socket file.* The operator does.
+
+**Rejected alternative.** A port on 127.0.0.1. Any user's program could take the port while the model is down, and be sent facts.
+
+**Accepted costs.**
+- Another program of the same user can still take the socket's place.
+- `llama-server` leaves its socket file behind and doesn't start while it is there. After a crash somebody has to delete it.
+
+**Status:** standing. Nothing uses the model yet.
+
+---
+
+## 2027-01-02 — A text that the model can't read in full gets no vector
+
+**It is refused with an error of its own, not cut.**
+
+**Context.** all-MiniLM-L6-v2 is an English model, meant for 256 word pieces, about 1,100 characters. `llama-server` gives a vector for nearly everything, and doesn't say what it left out:
+- It reads up to 512 pieces, twice what the model is meant for.
+- A word with a character that the model doesn't know counts as "unknown", the same for all such words. "Allergic to 💊" and "allergic to 🥜" are the same to it.
+- It takes each character apart and keeps the first part only. In Latin script that drops the accent. In Korean it leaves the first consonant of each syllable, so that "allergic to apples" and "allergic to towels" are the same. Japanese, Hindi and others lose a part of the word too, and `≠` becomes `=`.
+
+**What was decided.**
+- *Too long, or with an unknown word:* chuvar asks first how the model takes the text apart, and refuses it.
+- *With a letter outside Latin script, or a sign such as `≠`:* refused before anything is sent, because the word pieces don't show the loss. One such word or name in an English text is enough.
+- *Accents of Latin letters, and upper and lower case,* make no difference to the model. That loss is accepted, and stated where the code is.
+
+**Rejected alternatives.**
+- *Cutting it.* What is missing could be neither found nor recognised as a duplicate, and nobody would know.
+- *Several vectors for one fact.* Possible later; it changes how facts are stored and ranked.
+- *Refusing only the characters that lose something.* Korean would be refused and Chinese not, for a reason that nobody could guess from the outside, and nobody has looked at what an English model makes of either.
+- *A model for many languages.* Not looked into. It would be another model, and every vector would have to be made again.
+
+**Accepted costs.**
+- Such a fact can be found by its words only, and has no duplicate check by meaning. What chuvar does with it is decided when the model is connected.
+- That includes English facts with a name in its own script, and doses and formulas with Greek letters (`μg`, if it isn't typed with the sign `µ`).
+- One more request for each text.
+
+**Status:** standing. Nothing uses the model yet.
+
+---
+
 ## 2027-01-01 — A one-time code works once
 
 **The database keeps the half-minute step of the last code that each device used. That code, and any earlier one, is refused from then on.**
