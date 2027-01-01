@@ -3,6 +3,7 @@
 // standard"); everything UI-shaped lives in GrantsView.
 import { useEffect, useState } from "react";
 import { api, ApiError, type Grant, type GrantRequest } from "../../api/client";
+import { tick, usePagedList } from "../paging/usePagedList";
 import { promptSecondFactor } from "../secondFactor";
 
 // Re-exported so the view can type its props without importing from api/.
@@ -17,50 +18,60 @@ export interface NewGrant {
 
 export function useGrants() {
   const [subject, setSubject] = useState("agent-a");
-  const [grants, setGrants] = useState<Grant[]>([]);
   const [requests, setRequests] = useState<GrantRequest[]>([]);
-  // Load errors and form/mutation errors are separate state on purpose: the list
-  // effect re-runs on subject changes and refreshKey bumps, and a successful load
-  // clearing a shared error would also erase an unrelated validation or
-  // create/revoke error the operator is still reading (flagged by review on #13).
-  // Each banner is cleared only by its own path. requestsLoadError is further
-  // split out from loadError for the same reason, one level down: the grants
-  // effect and the grant-requests effect both bump on refreshKey and run
-  // independently, so a shared error here had the identical bug reintroduced —
-  // a grant-requests fetch failing, then a grants fetch succeeding a moment
-  // later, would silently clear the request-list failure the operator hadn't
-  // even seen yet. Found in review (reported independently by two reviewers).
-  const [loadError, setLoadError] = useState<string | null>(null);
+  // Load errors and form/mutation errors are separate state on purpose: the
+  // lists load again after each change, and a successful load clearing a shared
+  // error would also erase an unrelated validation or create/revoke error the
+  // operator is still reading (flagged by review on #13). Each banner is cleared
+  // only by its own path. For the same reason, one level down, the grants and the
+  // requests each have a load error of their own (the grants' is usePagedList's
+  // loadError): they load independently, and with a shared one a grant-requests
+  // fetch failing, then a grants fetch succeeding a moment later, would silently
+  // clear the request-list failure the operator hadn't even seen yet. Found in
+  // review (reported independently by two reviewers).
   const [requestsLoadError, setRequestsLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // The grants and requests that are being changed. Each is locked by itself: a
+  // dialog that nobody answers must not keep another grant from being revoked.
+  const [busyIds, setBusyIds] = useState<string[]>([]);
+  const lock = (id: string) => setBusyIds((ids) => [...ids, id]);
+  const unlock = (id: string) => setBusyIds((ids) => ids.filter((other) => other !== id));
   const [creating, setCreating] = useState(false);
 
-  // refreshKey exists so create/revoke can trigger a reload through the exact
-  // same cancellable effect the subject field uses, instead of firing a separate,
-  // uncancelled fetch. The old separate reload() captured `subject` from the
-  // render that started the mutation — if the operator changed subjects while a
-  // revoke/create was in flight, that stale closure could resolve after the
-  // subject-change effect and overwrite the new subject's list with the old
-  // one's. Bumping refreshKey re-runs this effect with the *current* subject,
-  // and its own AbortController still supersedes any request that's now stale.
+  // A change must not load a list by itself: it would do so for the subject of
+  // the render that started it, and if the operator changed subjects in the
+  // meantime, its answer could overwrite the new subject's list with the old
+  // one's. So `refresh`, below, only asks for a reload. The effects that load the
+  // lists do the rest, with the *current* subject, and supersede any request
+  // that's now stale: usePagedList's for the grants, and for the requests the one
+  // below, which runs again when refreshKey changes.
   const [refreshKey, setRefreshKey] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    api
-      .listGrants(subject.trim(), controller.signal)
-      .then((g) => {
-        setGrants(g);
-        // A successful load clears any stale banner from an earlier failed load —
-        // and only that banner; form/mutation errors live in `error` and survive.
-        setLoadError(null);
-      })
-      .catch((e: unknown) => {
-        if (e instanceof DOMException && e.name === "AbortError") return;
-        setLoadError(e instanceof ApiError ? e.message : String(e));
-      });
-    return () => controller.abort();
-  }, [subject, refreshKey]);
+  const { items: grants, reload, ...list } = usePagedList(
+    (cursor, signal) => api.listGrants(subject.trim(), cursor, signal),
+    subject.trim(),
+  );
+  const refresh = (...confirmed: Parameters<typeof reload>) => {
+    reload(...confirmed);
+    setRefreshKey((k) => k + 1);
+  };
+
+  // The newest grant goes on top, but only of the list of its own subject, and not
+  // if that was answered late enough to have it already.
+  const withNew = (grant: Grant) => (shown: Grant[], shownSubject: string) =>
+    grant.subject !== shownSubject || shown.some((g) => g.id === grant.id) ? shown : [grant, ...shown];
+
+  // Waits for a change that has been sent. If it fails, everything is loaded
+  // again when the change may have been made all the same (no answer, a server
+  // error), or when the API says that things aren't as shown here (409). After
+  // any other refusal nothing has changed.
+  const sent = async <R>(change: Promise<R>): Promise<R> => {
+    try {
+      return await change;
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status === 409 || e.status >= 500) refresh();
+      throw e;
+    }
+  };
 
   // Pending grant requests are shown across all subjects, not just the one typed
   // into the Subject field above — a request is exactly the thing that tells the
@@ -87,37 +98,42 @@ export function useGrants() {
     // authority, not the self-escalation vector the gate exists for.
     // promptSecondFactor is the shared TOTP-or-passkey ceremony; still a
     // deliberately minimal stopgap UI.
-    setBusyId(id);
+    lock(id);
     setError(null);
     try {
       if (action === "approve") {
         const factor = await promptSecondFactor("approve");
         if (factor === null) return;
-        await api.approveGrantRequest(id, factor);
+        // An approval creates a real grant, which may belong to the subject
+        // currently shown below — refresh that list too.
+        const sentAt = tick();
+        refresh(withNew(await sent(api.approveGrantRequest(id, factor))), sentAt);
       } else {
-        await api.denyGrantRequest(id);
+        await sent(api.denyGrantRequest(id));
+        refresh();
       }
       setRequests((prev) => prev.filter((r) => r.id !== id));
-      // An approval creates a real grant, which may belong to the subject
-      // currently shown below — refresh that list too.
-      setRefreshKey((k) => k + 1);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
     } finally {
-      setBusyId(null);
+      unlock(id);
     }
   };
 
   const revoke = async (id: string) => {
-    setBusyId(id);
+    lock(id);
     setError(null);
     try {
-      await api.revokeGrant(id);
-      setRefreshKey((k) => k + 1);
+      await sent(api.revokeGrant(id));
+      // The API answers without the grant, so the time is this browser's until the list is there.
+      const revoked_at = new Date().toISOString();
+      // No sentAt: nothing makes a revoked grant active again, so this holds for a newer list too.
+      refresh((shown) => shown.map((g) => (g.id === id ? { ...g, active: false, revoked_at } : g)));
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : String(e));
+      // With the subject of the grant, which may no longer be the one shown.
+      setError(`${subject.trim()}: ${e instanceof ApiError ? e.message : String(e)}`);
     } finally {
-      setBusyId(null);
+      unlock(id);
     }
   };
 
@@ -136,17 +152,18 @@ export function useGrants() {
       return;
     }
 
-    setBusyId(id);
+    lock(id);
     setError(null);
     try {
       const factor = await promptSecondFactor("renew");
       if (factor === null) return;
-      await api.renewGrant(id, minutes * 60, factor);
-      setRefreshKey((k) => k + 1);
+      const sentAt = tick();
+      const renewed = await sent(api.renewGrant(id, minutes * 60, factor));
+      refresh((shown) => shown.map((g) => (g.id === id ? renewed : g)), sentAt);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
     } finally {
-      setBusyId(null);
+      unlock(id);
     }
   };
 
@@ -200,8 +217,8 @@ export function useGrants() {
     try {
       const factor = await promptSecondFactor("create this grant");
       if (factor === null) return false;
-      await api.createGrant(subject.trim(), scopes, depth, factor, ttlSeconds);
-      setRefreshKey((k) => k + 1);
+      const sentAt = tick();
+      refresh(withNew(await sent(api.createGrant(subject.trim(), scopes, depth, factor, ttlSeconds))), sentAt);
       return true;
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
@@ -215,16 +232,19 @@ export function useGrants() {
     subject,
     setSubject,
     grants,
+    list,
     requests,
-    loadError,
     requestsLoadError,
     error,
-    busyId,
+    busyIds,
+    // A grant that is being loaded again may not be as shown.
+    grantsLocked: list.status === "loading",
     creating,
     isExpiringSoon,
     decideRequest,
     revoke,
     renew,
     create,
+    reload: () => refresh(),
   };
 }

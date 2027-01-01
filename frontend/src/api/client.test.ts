@@ -18,11 +18,26 @@ afterEach(() => {
 
 describe("api client", () => {
   it("parses a successful JSON response", async () => {
-    // listGrants unwraps the backend's { items, next_cursor } pagination
-    // envelope back into a plain array — see client.ts's own comment on why.
     mockFetchOnce({ ok: true, status: 200, json: async () => ({ items: [{ id: "g1" }] }) });
     const result = await api.listGrants("agent-a");
-    expect(result).toEqual([{ id: "g1" }]);
+    expect(result).toEqual({ items: [{ id: "g1" }] });
+  });
+
+  it("passes on the cursor of the next page, and asks for that page with it", async () => {
+    const fetchMock = mockFetchOnce({ json: async () => ({ items: [], next_cursor: "a_b-c" }) });
+    expect((await api.listGrants("agent a&b")).next_cursor).toBe("a_b-c");
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/api\/grants\?subject=agent\+a%26b$/);
+
+    await api.listGrants("agent-a", "a_b-c");
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/api\/grants\?subject=agent-a&cursor=a_b-c$/);
+
+    await api.listStagedDiffsPage("pending", "a_b-c");
+    expect(fetchMock.mock.calls[2][0]).toMatch(/\/api\/staged-diffs\?status=pending&cursor=a_b-c$/);
+  });
+
+  it("still gives listStagedDiffs as a plain list", async () => {
+    mockFetchOnce({ json: async () => ({ items: [{ id: "d1" }], next_cursor: "a_b-c" }) });
+    expect(await api.listStagedDiffs()).toEqual([{ id: "d1" }]);
   });
 
   it("throws ApiError with the server's error message on a non-ok response", async () => {

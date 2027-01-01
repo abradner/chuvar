@@ -9,11 +9,20 @@ import { GrantsView, type GrantsViewProps } from "./GrantsView";
 const noProps: GrantsViewProps = {
   subject: "agent-a",
   grants: [],
+  list: {
+    status: "loaded",
+    loadError: null,
+    hasMore: false,
+    offer: null,
+    loadingMore: false,
+    loadMoreError: null,
+    loadMore: vi.fn(),
+  },
   requests: [],
-  loadError: null,
   requestsLoadError: null,
   error: null,
-  busyId: null,
+  busyIds: [],
+  grantsLocked: false,
   creating: false,
   isExpiringSoon: () => false,
   onSubjectChange: vi.fn(),
@@ -22,6 +31,7 @@ const noProps: GrantsViewProps = {
   onRenew: vi.fn(),
   onRevoke: vi.fn(),
   onCreate: vi.fn().mockResolvedValue(true),
+  onReload: vi.fn(),
 };
 
 const grant = {
@@ -46,13 +56,49 @@ const request = {
 
 describe("GrantsView", () => {
   it("shows each of the three errors on its own", () => {
-    render(<GrantsView {...noProps} loadError="grants" requestsLoadError="requests" error="change" />);
+    render(<GrantsView {...noProps} list={{ ...noProps.list, loadError: "grants" }} requestsLoadError="requests" error="change" />);
     for (const message of ["grants", "requests", "change"]) expect(screen.getByText(message)).toBeInTheDocument();
   });
 
   it("puts only list items in the list, the empty state included", () => {
     render(<GrantsView {...noProps} />);
     expect(screen.getByText("No grants for this subject.").tagName).toBe("LI");
+  });
+
+  it("says of the list only what is known", () => {
+    const { rerender } = render(<GrantsView {...noProps} />);
+    const show = (list: Partial<GrantsViewProps["list"]>, grants = [grant]) =>
+      rerender(<GrantsView {...noProps} grants={grants} list={{ ...noProps.list, ...list }} />);
+    const status = screen.getByRole("status");
+
+    show({});
+    expect(status).toHaveTextContent("1 grant loaded. There are no older ones.");
+    show({ hasMore: true }, [grant, { ...grant, id: "grant-2" }]);
+    expect(status).toHaveTextContent("2 grants loaded. There are older ones.");
+    show({ status: "loading" });
+    expect(status).toHaveTextContent("Loading grants…");
+    show({ status: "failed" });
+    expect(status).toHaveTextContent("These grants were loaded earlier. Some may have changed since, or be missing.");
+  });
+
+  it("calls the list empty only when it has loaded and nothing more is to come", () => {
+    const { rerender } = render(<GrantsView {...noProps} />);
+    expect(screen.getByText("No grants for this subject.")).toBeInTheDocument();
+    for (const list of [{ status: "loading" }, { status: "failed" }, { hasMore: true }] as const) {
+      rerender(<GrantsView {...noProps} list={{ ...noProps.list, ...list }} />);
+      expect(screen.queryByText("No grants for this subject.")).not.toBeInTheDocument();
+    }
+  });
+
+  it("locks what is being changed, or every grant", () => {
+    const shown = { grants: [grant, { ...grant, id: "grant-2" }], requests: [request] };
+    const { rerender } = render(<GrantsView {...noProps} {...shown} busyIds={["grant-1"]} />);
+    const enabled = () => screen.getAllByRole("button").filter((b) => !b.hasAttribute("disabled")).map((b) => b.textContent);
+    expect(enabled()).toEqual(["Approve", "Deny", "Renew", "Revoke", "Create grant"]);
+    rerender(<GrantsView {...noProps} {...shown} busyIds={["req-1"]} />);
+    expect(enabled()).toEqual(["Renew", "Revoke", "Renew", "Revoke", "Create grant"]);
+    rerender(<GrantsView {...noProps} {...shown} grantsLocked />);
+    expect(enabled()).toEqual(["Approve", "Deny", "Create grant"]);
   });
 
   it("offers no actions on a grant that is no longer active", () => {

@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GrantsPage } from "./Grants";
 import { api, ApiError } from "../../api/client";
-import type { Grant, GrantRequest } from "../../api/client";
+import type { Grant, GrantRequest, Page } from "../../api/client";
 
 vi.mock("../../api/client", async () => {
   const actual = await vi.importActual<typeof import("../../api/client")>("../../api/client");
@@ -29,6 +29,8 @@ const sampleGrant: Grant = {
   active: true,
   created_at: "2026-07-23T00:00:00Z",
 };
+
+const page = (items: Grant[], next_cursor?: string): Page<Grant> => ({ items, next_cursor });
 
 const sampleGrantRequest: GrantRequest = {
   id: "req-1",
@@ -60,7 +62,7 @@ describe("GrantsPage", () => {
   });
 
   it("renders grants for the default subject", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([sampleGrant]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([sampleGrant]));
 
     render(<GrantsPage />);
 
@@ -68,7 +70,7 @@ describe("GrantsPage", () => {
   });
 
   it("rejects a non-numeric TTL instead of silently creating a permanent grant", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
 
     render(<GrantsPage />);
     await waitFor(() => expect(api.listGrants).toHaveBeenCalled());
@@ -85,7 +87,7 @@ describe("GrantsPage", () => {
   });
 
   it("rejects a decimal TTL that wouldn't convert to a whole number of seconds", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     render(<GrantsPage />);
     await waitFor(() => expect(api.listGrants).toHaveBeenCalled());
 
@@ -98,7 +100,7 @@ describe("GrantsPage", () => {
   });
 
   it("rejects a zero or negative TTL", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     render(<GrantsPage />);
     await waitFor(() => expect(api.listGrants).toHaveBeenCalled());
 
@@ -111,7 +113,7 @@ describe("GrantsPage", () => {
   });
 
   it("submits a valid grant with scopes trimmed and TTL converted to seconds", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     vi.mocked(api.createGrant).mockResolvedValue(sampleGrant);
 
     render(<GrantsPage />);
@@ -138,7 +140,7 @@ describe("GrantsPage", () => {
   });
 
   it("does not create a grant when the TOTP prompt is cancelled", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     // window.prompt is already spied in beforeEach — re-spying here (rather
     // than adjusting the existing spy's return value) would stack a second
     // spy on top of it. Found in review.
@@ -154,7 +156,7 @@ describe("GrantsPage", () => {
   });
 
   it("disables the submit button while a create request is in flight", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     let resolveCreate: (g: Grant) => void = () => {};
     vi.mocked(api.createGrant).mockReturnValue(
       new Promise((resolve) => {
@@ -176,7 +178,7 @@ describe("GrantsPage", () => {
   });
 
   it("removes a grant from the list after revoking it", async () => {
-    vi.mocked(api.listGrants).mockResolvedValueOnce([sampleGrant]).mockResolvedValueOnce([]);
+    vi.mocked(api.listGrants).mockResolvedValueOnce(page([sampleGrant])).mockResolvedValueOnce(page([]));
     vi.mocked(api.revokeGrant).mockResolvedValue(undefined);
 
     render(<GrantsPage />);
@@ -192,7 +194,7 @@ describe("GrantsPage", () => {
   });
 
   it("renews a grant with the entered TTL and TOTP code", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([sampleGrant]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([sampleGrant]));
     vi.mocked(api.renewGrant).mockResolvedValue(sampleGrant);
     vi.mocked(window.prompt).mockReturnValueOnce("30").mockReturnValueOnce("654321");
 
@@ -205,7 +207,7 @@ describe("GrantsPage", () => {
   });
 
   it("does not renew when the TTL prompt is cancelled", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([sampleGrant]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([sampleGrant]));
     vi.mocked(window.prompt).mockReturnValueOnce(null);
 
     render(<GrantsPage />);
@@ -217,7 +219,7 @@ describe("GrantsPage", () => {
   });
 
   it("rejects a non-numeric renewal TTL without calling renewGrant", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([sampleGrant]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([sampleGrant]));
     vi.mocked(window.prompt).mockReturnValueOnce("not-a-number");
 
     render(<GrantsPage />);
@@ -231,7 +233,7 @@ describe("GrantsPage", () => {
 
   it("flags a grant expiring within the warning window", async () => {
     const soon = new Date(Date.now() + 60 * 60 * 1000).toISOString(); // 1h out
-    vi.mocked(api.listGrants).mockResolvedValue([{ ...sampleGrant, expires_at: soon }]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([{ ...sampleGrant, expires_at: soon }]));
 
     render(<GrantsPage />);
 
@@ -240,7 +242,7 @@ describe("GrantsPage", () => {
 
   it("does not flag a grant expiring well outside the warning window", async () => {
     const later = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(); // 7d out
-    vi.mocked(api.listGrants).mockResolvedValue([{ ...sampleGrant, expires_at: later }]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([{ ...sampleGrant, expires_at: later }]));
 
     render(<GrantsPage />);
     await screen.findByText("identity.basic");
@@ -249,7 +251,7 @@ describe("GrantsPage", () => {
   });
 
   it("shows pending grant requests from any subject and removes one after approving it", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     // Once for the initial render, then empty for the refetch decideRequest
     // triggers after a successful decision (a real backend would no longer
     // return an approved request from ?status=pending).
@@ -270,7 +272,7 @@ describe("GrantsPage", () => {
   });
 
   it("removes a grant request from the list after denying it", async () => {
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue(page([]));
     vi.mocked(api.listGrantRequests).mockResolvedValueOnce([sampleGrantRequest]).mockResolvedValue([]);
     vi.mocked(api.denyGrantRequest).mockResolvedValue(undefined);
 
@@ -300,7 +302,7 @@ describe("GrantsPage", () => {
     // after the grant-requests error is already on screen, then resolved —
     // if the two effects still shared error state, that resolution would
     // clear the banner we just asserted is there.
-    let resolveGrants: (g: Grant[]) => void = () => {};
+    let resolveGrants: (p: Page<Grant>) => void = () => {};
     vi.mocked(api.listGrants).mockReturnValue(
       new Promise((resolve) => {
         resolveGrants = resolve;
@@ -312,7 +314,7 @@ describe("GrantsPage", () => {
 
     expect(await screen.findByText("could not list grant requests")).toBeInTheDocument();
 
-    resolveGrants([]);
+    resolveGrants(page([]));
 
     // Wait for the grants promise to actually flow through its effect and
     // update the DOM (the empty-grants message only appears once that

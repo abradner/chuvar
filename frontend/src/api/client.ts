@@ -135,7 +135,7 @@ export interface CreatedReviewerToken extends ReviewerToken {
 // (GET /api/staged-diffs, GET /api/grants — see backend/internal/api/
 // pagination.go) respond with. next_cursor is absent once no further page
 // exists, not the empty string.
-interface Page<T> {
+export interface Page<T> {
   items: T[];
   next_cursor?: string;
 }
@@ -212,6 +212,10 @@ async function request<T>(
   return res.json() as Promise<T>;
 }
 
+function pageQuery(filter: Record<string, string>, cursor?: string): URLSearchParams {
+  return new URLSearchParams(cursor ? { ...filter, cursor } : filter);
+}
+
 export const api = {
   // The backend now paginates this listing (cursor-based, default page size
   // set server-side — see backend/internal/api/pagination.go) rather than
@@ -228,6 +232,10 @@ export const api = {
       (p) => p.items,
     ),
 
+  // The same listing one page at a time, for pages/paging/usePagedList.ts.
+  listStagedDiffsPage: (status: string, cursor?: string, signal?: AbortSignal) =>
+    request<Page<StagedDiff>>(`/api/staged-diffs?${pageQuery({ status }, cursor)}`, { signal }),
+
   // approveStagedDiff/createGrant/approveGrantRequest/renewGrant require a
   // SecondFactor — the backend's requireStrongFactor gate rejects these
   // without a valid device-local second factor (see
@@ -241,10 +249,9 @@ export const api = {
 
   rejectStagedDiff: (id: string) => request<void>(`/api/staged-diffs/${id}/reject`, { method: "POST" }),
 
-  // Same envelope-unwrapping as listStagedDiffs above, for the same reason —
-  // see that wrapper's comment.
-  listGrants: (subject: string, signal?: AbortSignal) =>
-    request<Page<Grant>>(`/api/grants?subject=${encodeURIComponent(subject)}`, { signal }).then((p) => p.items),
+  // One page: next_cursor, if there is one, is the cursor for the page after it.
+  listGrants: (subject: string, cursor?: string, signal?: AbortSignal) =>
+    request<Page<Grant>>(`/api/grants?${pageQuery({ subject }, cursor)}`, { signal }),
 
   createGrant: (subject: string, scopes: string[], depth: string, factor: SecondFactor, ttlSeconds?: number) =>
     request<Grant>("/api/grants", {
