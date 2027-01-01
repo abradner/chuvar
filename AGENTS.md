@@ -479,8 +479,8 @@ the deletion test above), but politeness that shouldn't silently vanish in a red
 Split further (separate layout component, shared `components/` primitives) only when a second
 consumer actually exists — same "second caller is decided, not speculative" bar as §3.3.
 Behavioral tests exercise the page (hook+view integrated); view tests cover rendering given
-props. `Grants.tsx`/`StagedDiffs.tsx` predate this standard and are tracked for retrofit in
-issue #90 — don't copy their single-blob shape into new work.
+props. `StagedDiffs.tsx` predates this standard and is tracked for retrofit in issue #90 — don't
+copy its single-blob shape into new work.
 
 - UI-affecting PRs include a screenshot (or before/after pair) in the description — reviewers
   shouldn't have to run the branch to see what changed.
