@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Fetch the local embedding model and the engine that runs it (llama-server,
+# from llama.cpp), and check both against the SHA-256 sums below. Nothing in
+# chuvar uses them yet.
+#
+# Usage:  bin/fetch-embedding-model <folder>
+#
+# Leaves these in <folder>, which is created if it isn't there. The folder must
+# be yours, and nobody else may be able to write to it.
+#   all-MiniLM-L6-v2.Q8_0.gguf   the model
+#   llama-b10360-bin-*.tar.gz    the engine as it was published
+#   llama-b10360/                the same, unpacked; llama-server is in it
+#
+# A download whose sum differs is deleted, and the script stops. So is one that
+# was cut short. It downloads over HTTPS only, redirects included, and never
+# runs anything that it fetched. What is already there is checked again: the two
+# files against their sums, and the unpacked engine against the archive. If
+# something doesn't match, the script stops and leaves it for you to look at.
+#
+# What the sums are worth: they make sure that you get the file that was looked
+# at when the sum was written down. They say nothing about whether that file is
+# good. The model was converted to this format by a third party, not by its
+# authors.
+#
+# Licences: the model is under Apache-2.0, as its authors published it
+# (sentence-transformers/all-MiniLM-L6-v2) and as it was converted. llama.cpp is
+# under MIT; its LICENSE is in the archive. chuvar contains neither of them.
+set -euo pipefail
+
+# A commit, not a branch: what `main` points to can change.
+MODEL_FILE=all-MiniLM-L6-v2.Q8_0.gguf
+MODEL_URL=https://huggingface.co/leliuga/all-MiniLM-L6-v2-GGUF/resolve/ddf2e25d5b8530422e7b14aa39f33a657ff9aec0/$MODEL_FILE
+# Also in backend/internal/embed/minilm.go; a test there compares the two.
+MODEL_SHA256=e5ec722e8c82dc4ffaf965175ca472f5da3f97b695590b5b0780bdbfa29bcaf3
+MODEL_BYTES=25008064
+
+ENGINE=llama-b10360
+ENGINE_URL=https://github.com/ggml-org/llama.cpp/releases/download/b10360
+
+usage="Usage: bin/fetch-embedding-model <folder>"
+case "${1:-}" in
+  -h|--help) echo "$usage"; exit 0 ;;
+  ''|-*) echo "$usage" >&2; exit 2 ;;
+esac
+if [ $# -ne 1 ]; then echo "$usage" >&2; exit 2; fi
+
+platform="$(uname -s)-$(uname -m)"
+case "$platform" in
+  Darwin-arm64)
+    ENGINE_FILE=$ENGINE-bin-macos-arm64.tar.gz
+    ENGINE_SHA256=5ce375f59194be1482a89be97bdbd2cedb1a91f8d434ef29502787fbd0fede7e
+    ENGINE_BYTES=11041489
+    ;;
+  Linux-aarch64)
+    ENGINE_FILE=$ENGINE-bin-ubuntu-arm64.tar.gz
+    # NOT CHECKED AGAINST A FILE: this is the sum that GitHub publishes for the
+    # release. The other two sums were also compared with files that were
+    # downloaded and tried out.
+    ENGINE_SHA256=f71958f004a5d6fe04d8b2367660265d2268bf9ae71c3590df4b8d6961e78a89
+    ENGINE_BYTES=13419467
+    ;;
+  *)
+    echo "No engine is pinned for $platform, only for macOS and Linux on arm64." >&2
+    exit 1
+    ;;
+esac
+
+if command -v sha256sum >/dev/null 2>&1; then
+  sum() { sha256sum < "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+  sum() { shasum -a 256 < "$1" | cut -d' ' -f1; }
+else
+  echo "Neither sha256sum nor shasum is here, so nothing could be checked." >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p -- "$1"
+folder=$(cd -- "$1" && pwd -P)
+
+# Whoever can write to these could change them after they were checked.
+check_private() { # <path> [-prune]: with all that is in it, unless -prune
+  local found=$1
+  # A link's own rights say nothing, and the ones in the archive stay inside it.
+  if [ ! -L "$1" ]; then
+    found=$(find "$@" ! -type l \( ! -user "$(id -u)" -o -perm -020 -o -perm -002 \))
+  fi
+  if [ -n "$found" ]; then
+    echo "These belong to someone else, or others can write to them, or they are links:" >&2
+    printf '%s\n' "$found" | head -n 5 | sed 's/^/  /' >&2
+    exit 1
+  fi
+}
+check_private "$folder" -prune
+
+# Downloads and unpacking happen in here, on the same disk, and a file gets its
+# real name only once it has been checked. This goes away when the script ends,
+# also after an error or Ctrl-C. After a kill -9 or a power cut a folder
+# .fetch.* is left; nothing uses it, and you can delete it.
+work=$(mktemp -d "$folder/.fetch.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fetch() { # <url> <file> <sha256> <bytes>
+  local url=$1 file=$2 want=$3 bytes=$4 got
+
+  if [ -e "$folder/$file" ] || [ -L "$folder/$file" ]; then
+    check_private "$folder/$file"
+    got=$(sum "$folder/$file")
+    if [ "$got" != "$want" ]; then
+      echo "$folder/$file is already there, but it isn't the pinned file:" >&2
+      echo "  expected $want" >&2
+      echo "  found    $got" >&2
+      echo "Move it away and run this again." >&2
+      exit 1
+    fi
+    echo "$file: already there, and the sum matches"
+    return
+  fi
+
+  echo "$file: downloading $bytes bytes"
+  # -q has to come first: it keeps a ~/.curlrc from loosening what follows.
+  # --proto holds for redirects too.
+  curl -q --proto '=https' --tlsv1.2 \
+    --fail --location --max-redirs 5 --max-filesize "$bytes" \
+    --connect-timeout 20 --max-time 1800 \
+    --silent --show-error --output "$work/$file" "$url"
+
+  got=$(sum "$work/$file")
+  if [ "$got" != "$want" ]; then
+    rm -f -- "$work/$file"
+    echo "$file is not the pinned file, and was deleted:" >&2
+    echo "  expected $want" >&2
+    echo "  found    $got" >&2
+    exit 1
+  fi
+  mv -- "$work/$file" "$folder/$file"
+  echo "$file: downloaded, and the sum matches"
+}
+
+fetch "$MODEL_URL" "$MODEL_FILE" "$MODEL_SHA256" "$MODEL_BYTES"
+fetch "$ENGINE_URL/$ENGINE_FILE" "$ENGINE_FILE" "$ENGINE_SHA256" "$ENGINE_BYTES"
+
+mkdir -- "$work/unpacked"
+tar -xzf "$folder/$ENGINE_FILE" -C "$work/unpacked" --no-same-owner --no-same-permissions
+if [ ! -x "$work/unpacked/$ENGINE/llama-server" ]; then
+  echo "$ENGINE_FILE has no program $ENGINE/llama-server in it." >&2
+  exit 1
+fi
+if [ -e "$folder/$ENGINE" ] || [ -L "$folder/$ENGINE" ]; then
+  check_private "$folder/$ENGINE"
+  if [ ! -x "$folder/$ENGINE/llama-server" ] ||
+    ! diff -r "$work/unpacked/$ENGINE" "$folder/$ENGINE" >/dev/null 2>&1; then
+    echo "$folder/$ENGINE is already there, but it isn't what is in the archive." >&2
+    echo "Move it away and run this again." >&2
+    exit 1
+  fi
+  echo "$ENGINE: already unpacked, and the same as in the archive"
+else
+  mv -- "$work/unpacked/$ENGINE" "$folder/$ENGINE"
+  echo "$ENGINE: unpacked"
+fi
+
+echo "Model:  $folder/$MODEL_FILE"
+echo "Engine: $folder/$ENGINE/llama-server"
+echo
+echo "llama-server leaves its socket file behind when it ends, and doesn't start"
+echo "while that is there. If it isn't running, delete the file, then start it."

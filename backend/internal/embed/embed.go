@@ -1,8 +1,7 @@
 // Package embed provides the Embedder interface used by the bouncer's dedupe step,
-// plus a deterministic stub implementation for v0. This is an interface rather than
-// a bare function because we already know there's a second, real implementation
-// coming (a locally served model, per docs/curation-model-spike.md) — not
-// speculative abstraction for a hypothetical future need.
+// and two implementations: Stub, a deterministic stand-in, which is what chuvar
+// runs on, and LocalModel, a client for a locally served model (per
+// docs/curation-model-spike.md), which nothing uses yet.
 package embed
 
 import (
@@ -13,10 +12,8 @@ import (
 )
 
 // Dim is the embedding dimensionality, matching the `vector(384)` column in the
-// facts table. 384 matches all-MiniLM-L6-v2's output size — a common, small, fast
-// open embedding model — chosen as a plausible placeholder, not a commitment to
-// that specific model. Placeholder pending the Research track's model choice — see
-// the migration comment in internal/db/migrations.
+// facts table. 384 is the output size of all-MiniLM-L6-v2, the model that
+// LocalModel expects.
 const Dim = 384
 
 // Embedder turns text into a fixed-length vector for semantic similarity search.
@@ -33,7 +30,7 @@ type Embedder interface {
 // `emb := embed.Stub{}`), not just used from _test.go files. cmd/mcpserver holds
 // no Embedder: it is an HTTP client of apiserver. The stub exists so the
 // dedupe/retrieval pipeline has something to run against before a real model
-// lands. Swap it out behind the Embedder interface when that happens.
+// is connected. Swap it out behind the Embedder interface when that happens.
 //
 // Its vectors are not safe to treat as opaque. They come from an unkeyed hash of
 // the text, so anyone holding one can confirm a guess at the content by embedding
