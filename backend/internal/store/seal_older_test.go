@@ -1,15 +1,19 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+
+	"github.com/abradner/chuvar/backend/internal/custody"
 )
 
 const allSealedColumns = `'{content_enc,summary_enc,embedding_enc,justification_enc}'::text[]`
@@ -125,6 +129,58 @@ func TestSealOlderRows_CarriesOnAfterAnInterruption(t *testing.T) {
 
 	drop()
 	report, err = s.sealOlderRows(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, SealReport{Sealed: 17, Checked: 21}, report)
+	require.Equal(t, kept, rowsAsText(t, pool, true)[:4], "finished rows were sealed again")
+	require.Equal(t, before, rowsAsText(t, pool, false))
+}
+
+// A tripwire destroys the keys whatever is going on.
+func TestSealOlderRows_KeysDestroyedHalfway(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	raw, err := custody.GenerateKey()
+	require.NoError(t, err)
+	again, err := custody.NewKey(bytes.Clone(raw))
+	require.NoError(t, err)
+	t.Cleanup(again.Destroy)
+	first, err := custody.NewKey(raw)
+	require.NoError(t, err)
+	keys := Keys{Secrets: s.keys.Secrets, Vault: DataKey{ID: s.keys.Vault.ID, Key: first}}
+	next := Keys{Secrets: s.keys.Secrets, Vault: DataKey{ID: s.keys.Vault.ID, Key: again}}
+	addRows(t, s, 7)
+	unseal(t, pool)
+	before := rowsAsText(t, pool, false)
+
+	// The fifth fact is the first of the third page. The keys go while Postgres holds that page up.
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck // it writes nothing
+	_, err = tx.Exec(ctx, `SELECT FROM facts WHERE id = (SELECT id FROM facts ORDER BY id OFFSET 4 LIMIT 1) FOR UPDATE`)
+	require.NoError(t, err)
+	type result struct {
+		report SealReport
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		report, err := NewSealed(pool, keys).sealOlderRows(ctx, 2)
+		done <- result{report, err}
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+		return err == nil && waiting
+	}, 10*time.Second, 10*time.Millisecond)
+	first.Destroy()
+	require.NoError(t, tx.Rollback(ctx))
+	stopped := <-done
+	require.ErrorIs(t, stopped.err, custody.ErrKeyDestroyed)
+	require.Equal(t, SealReport{Sealed: 4}, stopped.report)
+	require.Equal(t, 17, unsealedRows(t, pool), "the page that failed was half kept")
+	kept := rowsAsText(t, pool, true)[:4]
+
+	report, err := NewSealed(pool, next).sealOlderRows(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, SealReport{Sealed: 17, Checked: 21}, report)
 	require.Equal(t, kept, rowsAsText(t, pool, true)[:4], "finished rows were sealed again")

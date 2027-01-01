@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -77,6 +78,44 @@ func TestApiserverRights(t *testing.T) {
 		}
 		require.Equal(t, apiserverRights, file.String())
 	})
+}
+
+// It would start, and stop at the first query that needs the right.
+func TestCheckRights_Missing(t *testing.T) {
+	ctx := context.Background()
+	admin := tripwireDB(t)
+	app := connectAs(t, admin, "chuvar_app")
+	require.NoError(t, CheckRights(ctx, app))
+	for takeAway, want := range map[string]string{
+		`REVOKE INSERT ON audit_log FROM chuvar_app`: "INSERT on table public.audit_log",
+		`ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM chuvar_app; REVOKE UPDATE ON facts FROM chuvar_app`: "SELECT on all tables still to be made in schema public; UPDATE on table public.facts",
+	} {
+		execAll(t, admin, takeAway)
+		for _, pool := range []*pgxpool.Pool{app, admin} {
+			err := CheckRights(ctx, pool)
+			require.ErrorIs(t, err, ErrMissingRights)
+			require.ErrorContains(t, err, want)
+		}
+		// What is too much weighs more.
+		execAll(t, admin, `GRANT DELETE ON audit_log TO chuvar_app`)
+		require.ErrorIs(t, CheckRights(ctx, app), ErrTooManyRights)
+		_, _, err := ResetRights(ctx, testDatabaseURL(t))
+		require.NoError(t, err)
+		require.NoError(t, CheckRights(ctx, app))
+	}
+	// Neither -reset-rights nor this binary can help an apiserver that is older than the database.
+	latest, err := latestEmbeddedVersion()
+	require.NoError(t, err)
+	execAll(t, admin, `REVOKE INSERT ON audit_log FROM chuvar_app`, `UPDATE schema_migrations SET version = version + 1`)
+	err = CheckRights(ctx, app)
+	execAll(t, admin, fmt.Sprintf(`UPDATE schema_migrations SET version = %d`, latest), `GRANT INSERT ON audit_log TO chuvar_app`)
+	require.ErrorIs(t, err, ErrMissingRights)
+	require.ErrorContains(t, err, "older than the database")
+
+	// The way out is another one if the record itself is broken.
+	execAll(t, admin, `DROP TABLE tripwire_events`)
+	require.NoError(t, CheckRights(ctx, app))
+	require.ErrorIs(t, CheckTripwire(ctx, app), ErrTripwireRecord)
 }
 
 // Every way that Postgres has of giving a role a right, and those that are none.

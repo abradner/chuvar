@@ -30,13 +30,12 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		slog.Error("apiserver: fatal", "error", err)
-		os.Exit(1)
-	}
+	t := newTripwire(os.Exit)
+	t.end(run(t))
 }
 
-func run() error {
+// run returns when apiserver cannot start or a listener has ended. The process ends only through t.
+func run(t *tripwire) error {
 	// Before anything reads configuration or a key: it protects only what comes
 	// after it.
 	if err := hardenProcess(); err != nil {
@@ -48,8 +47,12 @@ func run() error {
 		return err
 	}
 
-	ctx := context.Background()
-	pool, err := db.Open(ctx, cfg.DatabaseURL)
+	// Cancelled when a tripwire stops chuvar, so that nothing waits with a key in its hands.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.onStop(cancel)
+	// chuvar's queries never need a right that its role lacks.
+	pool, err := db.OpenWatched(ctx, cfg.DatabaseURL, func(message string) { t.trip("refused_query", message) })
 	if err != nil {
 		return err
 	}
@@ -76,8 +79,13 @@ func run() error {
 	if err := db.CheckTripwire(ctx, pool); err != nil {
 		return fmt.Errorf("apiserver: %w", err)
 	}
+	recorder, err := db.NewTripRecorder(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
+	t.arm(recorder.Record)
 
-	st, err := openSealedStore(ctx, pool)
+	st, err := openSealedStore(ctx, pool, t)
 	if err != nil {
 		return err
 	}
@@ -151,6 +159,13 @@ func run() error {
 		ReadHeaderTimeout: cfg.RequestTimeout,
 	}
 
+	// Close and not Shutdown, which would let answers finish. A server that is closed before it listens never does.
+	t.onStop(func() { server.Close(); agentServer.Close() }) //nolint:errcheck // the process is about to end
+
+	// Unlocking can take a person a while, and another apiserver may have recorded an event since.
+	if err := db.CheckTripwire(ctx, pool); err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
 	return runServers(cfg.RequestTimeout, allowedOrigin, server, agentServer)
 }
 
@@ -268,7 +283,9 @@ func newWebAuthn(allowedOrigin string) (*webauthn.WebAuthn, error) {
 // It never creates a custody key. A key made here would open nothing, and the
 // file it left behind would look like the right one; `vault init` makes the
 // first key and `vault add-key` the later ones.
-func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, error) {
+//
+// Every key is t's to destroy from the moment that it is open.
+func openSealedStore(ctx context.Context, pool *pgxpool.Pool, t *tripwire) (*store.Store, error) {
 	if os.Getenv(custody.MasterKeyPrefix+"_CREATE") != "" {
 		return nil, errors.New("apiserver: unset " + custody.MasterKeyPrefix + "_CREATE; only the vault command " +
 			"creates keys (docs/operations.md, \"The master key\")")
@@ -281,10 +298,9 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	if err != nil {
 		return nil, fmt.Errorf("apiserver: unsealing the custody key: %w", err)
 	}
-	// Only the data keys are needed from here on.
-	defer custodyKey.Destroy()
-
+	t.onStop(custodyKey.Destroy)
 	keys, err := store.New(pool).Unlock(ctx, custodyKey)
+	custodyKey.Destroy() // only the data keys are needed from here on
 	switch {
 	case errors.Is(err, store.ErrVaultNotInitialised):
 		return nil, fmt.Errorf("apiserver: %w; run `vault init` (docs/operations.md, \"The master key\")", err)
@@ -294,6 +310,7 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool) (*store.Store, err
 	case err != nil:
 		return nil, fmt.Errorf("apiserver: %w", err)
 	}
+	t.onStop(keys.Destroy)
 
 	slog.Info("apiserver: vault unlocked", "custody_backend", backend.Name(), "sealed_at_rest", backend.Sealed())
 	st := store.NewSealed(pool, keys)

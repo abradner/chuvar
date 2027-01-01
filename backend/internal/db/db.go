@@ -31,9 +31,12 @@ var migrationsFS embed.FS
 const searchPath = "public"
 
 // setOptions leaves out the options that are for the migrations' library (x-...), which Postgres would refuse.
+// local_preload_libraries is one that a role can set for itself, and with a library that isn't allowed every new connection
+// fails. What is asked for here comes before that.
 func setOptions(cfg *pgx.ConnConfig) {
 	maps.DeleteFunc(cfg.RuntimeParams, func(name, _ string) bool { return strings.HasPrefix(name, "x-") })
 	cfg.RuntimeParams["search_path"] = searchPath
+	cfg.RuntimeParams["local_preload_libraries"] = ""
 }
 
 // Open connects to Postgres and returns a ready-to-use pool. It does not run
@@ -43,7 +46,11 @@ func setOptions(cfg *pgx.ConnConfig) {
 // It returns ErrPlanted if someone but the owner has or can make things in public, and ErrElsewhere if chuvar's
 // tables are in another schema. Every program of chuvar's connects here, so none runs anything on such a database.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := open(ctx, databaseURL)
+	return openChecked(ctx, databaseURL)
+}
+
+func openChecked(ctx context.Context, databaseURL string, options ...func(*pgx.ConnConfig)) (*pgxpool.Pool, error) {
+	pool, err := open(ctx, databaseURL, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +66,7 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 }
 
 // open connects without that check.
-func open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+func open(ctx context.Context, databaseURL string, options ...func(*pgx.ConnConfig)) (*pgxpool.Pool, error) {
 	if err := checkAddress(databaseURL); err != nil {
 		return nil, err
 	}
@@ -68,6 +75,9 @@ func open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, ErrAddress
 	}
 	setOptions(cfg.ConnConfig)
+	for _, option := range options {
+		option(cfg.ConnConfig)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("db: creating connection pool: %w", redactPassword(err, databaseURL))

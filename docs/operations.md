@@ -1126,13 +1126,44 @@ copy. If your data is in the others, stop chuvar at once and go back to the vers
 
 ## When a tripwire stopped chuvar
 
-A tripwire is meant to stop chuvar when something looks like an attack on it. **Nothing
-trips yet** (issue #84), so today only someone with a database password can cause this. After
-a trip `apiserver` does not start again until a person has acknowledged the event. It says
+A tripwire stops chuvar when something looks like an attack on it. `apiserver` then destroys its keys, closes its
+addresses, records why, and ends. It does not start again until a person has acknowledged the event. It says
 which events there are:
 
     a tripwire stopped chuvar, and it stays down until a person has looked into it …
     Unacknowledged events: 1: <id> at <time>, "<what tripped>": "<detail>"
+
+| What tripped | What it means |
+|---|---|
+| `refused_query` | Postgres refused one of `apiserver`'s own queries for lack of rights. Its queries never need a right that the migrations don't give it. |
+
+**After `refused_query`**, look at these in step 1 below, in this order. All of it works while chuvar is down.
+
+1. *Did `apiserver` record it?* Then its log has a line with `SECURITY`, this signal and the same detail, from the minutes before the event. If the log is complete and has no such line, someone with a database password added the
+   event, whatever it says. Follow "Shut everyone else out", as step 1 below says.
+2. *Which right is it?* The detail names the table, as in `permission denied for table grants`. `\dp public.grants`, in `psql` as the owner, shows who has which rights on it now. What `chuvar_app` should have is in
+   `backend/internal/db/apiserver_rights.txt`.
+3. *Is a right missing there?* Only the owner of the tables or a superuser can take it away. If you or a script changed rights, restored something or migrated at the time of the event, then that was it: acknowledge the event, run
+   `cmd/migrate -reset-rights`, under "When apiserver has too many rights" below, and start `apiserver`. If not, assume that someone has the owner's password, and follow "After someone had the owner's password", above, instead
+   of the steps here.
+4. *Is every right there, and had you just started another version of chuvar?* Then a query of the new version may need a right that no migration gives. Acknowledge the event, and go back to the version before.
+   `-reset-rights` doesn't help with that. If the older one doesn't start either, leave chuvar stopped.
+5. *Is every right there, and it is no new version?* If you or a script changed rights or restored something at the time of the event, then that was it: a restore gives the rights back last. Acknowledge the event. If not, follow
+   "After someone had the owner's password": with it one can take a right away for a moment, or make a query fail in other ways.
+
+An event with another name was added by someone with a database password. Connections that aren't chuvar's don't trip it yet (issue #84).
+
+**The exit code** tells the program that runs `apiserver` what to do. Have it restart `apiserver` after neither 3 nor 4. `go run` always ends with 1, so build `apiserver` for this:
+
+| Code | Meaning |
+|---|---|
+| 1 | It could not start, or stopped after an ordinary error. The log says why. |
+| 3 | There is an event that nobody has acknowledged. |
+| 4 | It looks like an attack, but the event may be missing from the record. The log has it: look for `SECURITY`. **`apiserver` may start again without a question**, so do step 1 here before you start it. If there is no event, leave out step 2. |
+
+**Let `apiserver` end by itself.** Recording the event can take minutes, for example if something has the table locked or keeps ending its connections. Until then `apiserver` is still there, but it has no
+keys and answers nobody. Ctrl-C and `kill` don't end it then. `kill -9` does, and the event may then be missing. Many programs that run others,
+such as Docker and systemd, do that by themselves some time after they were told to stop one.
 
 1. **Find out what it was before you do anything else.** `apiserver`'s log shows what happened
    just before. Did you, or a script, connect to the database at that time? If you can't
@@ -1218,7 +1249,7 @@ If a new `psql` still says `on`, this shows where that comes from: `SELECT sourc
    ```
 
    It does this also for a table that is damaged, missing or not the one chuvar made. It shows
-   what is unacknowledged, if it can read that, and asks. Then the table is called
+   what is unacknowledged, if it can read that, and asks. It waits two minutes for your answer, because nothing can be recorded meanwhile. Then the table is called
    `tripwire_events_<date>_<time>`, and an empty one takes its place. Nothing is deleted. The command takes the rights on the old table from everyone but
    the owner. If others had some that chuvar had not given, it says who. It also cuts the table's link to a parent table and names that. If it says that the table is still linked,
    whoever may change the parent may be able to change the old events there. Step 4 shows how to cut the link by hand: use the new name of the table there, and `psql` says what is in the way.
@@ -1263,6 +1294,10 @@ A table that was damaged on the disk is a reason to check the disk and the rest 
 database, and `pg_dump` may fail on it. Once you have looked at an old table, you can drop it.
 
 ## When apiserver has too many rights
+
+**If it says that `apiserver`'s role lacks rights,** do step 3 here: it gives them back. But if it adds that `apiserver` is older than the database, use the newer version instead. It doesn't start without them, because the first query that needs one would trip a tripwire.
+The usual cause is a dump that was restored without its rights, or only in part. If you can't explain it, look at the lines: `chuvar_app` can give up those with `still to be made` itself, so if there are no others, someone may have its password. Follow "Shut everyone else out", above: step 3 here is then the work that its step 5 speaks of. Any
+other line takes the owner's password: follow "After someone had the owner's password", above. If `brokerd` is in use, its role may lack rights too, and that command doesn't see to those: go by step 2.
 
 At each start `apiserver` compares what its database role can do with what the migrations let it
 do (`backend/internal/db/apiserver_rights.txt`), and does not start if it can do more. It names each
