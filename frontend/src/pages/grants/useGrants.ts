@@ -46,19 +46,22 @@ export function useGrants() {
   // that's now stale: usePagedList's for the grants, and for the requests the one
   // below, which runs again when refreshKey changes.
   const [refreshKey, setRefreshKey] = useState(0);
-  const { items, reload, ...list } = usePagedList(
-    (cursor, signal) => api.listGrants(subject.trim(), cursor, signal),
-    subject.trim(),
-  );
+  // When each grant was revoked that has been seen revoked, by a change made here
+  // or in any list. Nothing makes a revoked grant active again, so this holds over
+  // whatever a later answer says of it.
+  const [revokedAt, setRevokedAt] = useState<Record<string, string>>({});
+  const { items, reload, ...list } = usePagedList(async (cursor, signal) => {
+    const page = await api.listGrants(subject.trim(), cursor, signal);
+    const revoked: Record<string, string> = {};
+    for (const g of page.items) if (g.revoked_at) revoked[g.id] = g.revoked_at;
+    setRevokedAt((prev) => ({ ...prev, ...revoked }));
+    return page;
+  }, subject.trim());
+  const grants = items.map((g) => (revokedAt[g.id] ? { ...g, active: false, revoked_at: revokedAt[g.id] } : g));
   const refresh = (...confirmed: Parameters<typeof reload>) => {
     reload(...confirmed);
     setRefreshKey((k) => k + 1);
   };
-
-  // When each grant was revoked here. Nothing makes a revoked grant active again,
-  // so this holds over whatever a list or a late answer says of it.
-  const [revokedHere, setRevokedHere] = useState<Record<string, string>>({});
-  const grants = items.map((g) => (revokedHere[g.id] ? { ...g, active: false, revoked_at: revokedHere[g.id] } : g));
 
   // Puts in a grant that the API has confirmed, if the list of its subject is
   // shown and hasn't got it: above the first one that isn't newer. Only for
@@ -138,7 +141,7 @@ export function useGrants() {
       await sent(api.revokeGrant(id));
       // The API answers without the grant, so the time is this browser's, and the
       // rest is as it was shown. No sentAt: a revocation shows in a newer list too.
-      setRevokedHere((prev) => ({ ...prev, [id]: new Date().toISOString() }));
+      setRevokedAt((prev) => ({ ...prev, [id]: new Date().toISOString() }));
       refresh(grant && including(grant));
     } catch (e) {
       // With the subject of the grant, which may no longer be the one shown.

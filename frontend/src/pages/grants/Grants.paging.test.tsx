@@ -592,6 +592,52 @@ describe("GrantsPage with a list that is long, changing or failing", () => {
       for (const n of [2, 1]) expect(row(n).getByText(/revoked/)).toBeInTheDocument();
     });
 
+    it("keeps showing a grant as revoked that a list said was, when the list is gone", async () => {
+      db = [grant(1)];
+      answerAtOnce();
+      let renewed: (g: Grant) => void = () => {};
+      vi.mocked(api.renewGrant).mockReturnValue(new Promise((resolve) => (renewed = resolve)));
+      vi.mocked(window.prompt).mockReturnValueOnce("30");
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s1");
+      await click(button("Renew"));
+      const thereAndBack = () => userEvent.type(screen.getByLabelText("Subject"), "x{Backspace}");
+      // Elsewhere.
+      revokeInDb("agent-a-1");
+      await thereAndBack();
+      expect(await screen.findByText(/revoked/)).toBeInTheDocument();
+      failToList();
+      await thereAndBack();
+      await waitFor(() => expect(status()).toBe(""));
+      expect(rows()).toEqual([]);
+
+      await act(async () => renewed(grant(1)));
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      expect(row(1).getByText(/revoked/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+    });
+
+    it("doesn't put an older renewal over what a newer list says", async () => {
+      db = [grant(1)];
+      answerAtOnce();
+      let renewed: (g: Grant) => void = () => {};
+      vi.mocked(api.renewGrant).mockReturnValue(new Promise((resolve) => (renewed = resolve)));
+      vi.mocked(window.prompt).mockReturnValueOnce("30");
+      render(<GrantsPage />);
+      await screen.findByText("agent-a.s1");
+      await click(button("Renew"));
+      // Renewed once more elsewhere, after this one.
+      const [older, newer] = ["2098-01-01T00:00:00Z", "2099-01-01T00:00:00Z"];
+      db = [{ ...grant(1), expires_at: newer }];
+      await userEvent.type(screen.getByLabelText("Subject"), "x{Backspace}");
+      await screen.findByText(/expires/);
+      failToList();
+      await act(async () => renewed({ ...grant(1), expires_at: older }));
+      await waitFor(() => expect(status()).toMatch(/loaded earlier/));
+      expect(rows()).toHaveLength(1);
+      expect(rows()[0]).toContain(`expires ${new Date(newer).toLocaleString()}`);
+    });
+
     it("keeps a grant revoked that is still being created when the list is gone", async () => {
       db = [];
       answerAtOnce();
