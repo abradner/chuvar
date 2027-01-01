@@ -38,7 +38,8 @@ const usage = `usage: grants <command>
 
 CHUVAR_API_TOKEN_FILE names the file with the reviewer token, or CHUVAR_API_TOKEN
 holds it. CHUVAR_API_BASE_URL is apiserver's address (http://localhost:8080 if it
-is not set). It is always reached directly, never through a proxy.
+is not set). It has to be https, unless apiserver runs on this machine. It is
+always reached directly, never through a proxy.
 
 It ends with
   0  what you asked for is done
@@ -47,7 +48,7 @@ It ends with
   3  apiserver refused the token or the one-time code
   4  it is not finished, or nobody can tell: what is known is in the output
 After revoke, anything but 0 means that the subject may still have access. A grant
-that somebody makes after the last look can't be in the answer.
+that somebody makes after the last look began may not be in the answer.
 `
 
 const (
@@ -429,7 +430,7 @@ func (a *app) report(state string, g grant, problem error) {
 }
 
 func (a *app) sayNoneActive(now time.Time) {
-	fmt.Fprintf(a.out, "%s had no active grant at %s, when this last looked.\n", a.name, moment(now))
+	fmt.Fprintf(a.out, "%s had no active grant at %s, when the last look began.\n", a.name, moment(now))
 }
 
 func (a *app) find(grants []grant, id string) (grant, error) {
@@ -441,14 +442,20 @@ func (a *app) find(grants []grant, id string) (grant, error) {
 	return grant{}, fail(exitNotDone, "%s has no grant with this id. \"grants list\" shows the ids", a.name)
 }
 
-// table shows the grants that may work first: they are what matters, and there can be many old ones.
+// table shows the active grants first, and then the others that may work: they are what matters, and there can be many old ones.
 func (a *app) table(w io.Writer, grants []grant, now time.Time) {
-	sorted := thatMayWork(grants)
-	for _, g := range grants {
-		if !g.mayWork {
-			sorted = append(sorted, g)
+	rank := func(g grant) int {
+		switch {
+		case g.state == active:
+			return 0
+		case g.mayWork:
+			return 1
+		default:
+			return 2
 		}
 	}
+	sorted := slices.Clone(grants)
+	slices.SortStableFunc(sorted, func(x, y grant) int { return rank(x) - rank(y) })
 	columns := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(columns, "STATE\tTIME\tGRANT\tDEPTH\tSCOPES")
 	for _, g := range sorted {

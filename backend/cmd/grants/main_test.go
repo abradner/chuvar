@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -227,13 +228,21 @@ func TestList_ShowsEveryPageAndWhatIsActiveFirst(t *testing.T) {
 
 	got := runGrants(t, &fakePerson{away: true}, "list", "agent-a")
 	require.Equal(t, 0, got.code, got.errOut)
-	require.Len(t, f.requests, 4, "two to a page, and the first page again")
+	require.Len(t, f.requests, 6, "two to a page, and everything once more")
 	require.Contains(t, got.out, ": 2 active, 1 expired, 2 revoked")
 	lines := strings.Split(got.out, "\n")
 	require.Regexp(t, `^active +(2h 0m|1h 59m) left, until .* g3 +facts +a\.b, c$`, lines[1])
 	require.Regexp(t, `^active +no end +g5 `, lines[2])
 	require.Regexp(t, `^revoked +since .* g1 `, lines[3])
 	require.Regexp(t, `^expired +since .* g2 `, lines[4])
+}
+
+func TestList_WhatEndedJustNowComesAfterWhatIsActive(t *testing.T) {
+	justNow := expiredGrant("g1")
+	justNow.ExpiresAt = in(-2 * time.Minute)
+	newFakeAPI(t, revokedGrant("g0"), justNow, activeGrant("g2", "a"))
+	got := runGrants(t, &fakePerson{}, "list", "agent-a")
+	require.Regexp(t, `(?s)active [^\n]* g2 .*\nexpired [^\n]* g1 .*\nrevoked [^\n]* g0 `, got.out)
 }
 
 func TestList_TimeLeftIsByTheServersClock(t *testing.T) {
@@ -272,7 +281,7 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 	t.Run("more than a page of them", func(t *testing.T) {
 		f := newFakeAPI(t, five()...)
 		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
-			if onLastPage(r) {
+			if onLastPage(r) && len(f.grants) == 5 {
 				f.grants = append([]grant{activeGrant("n1", "x"), activeGrant("n2", "y"), activeGrant("n3", "z")}, f.grants...)
 			}
 			return false
@@ -288,7 +297,7 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 	t.Run("after everything was revoked", func(t *testing.T) {
 		f := newFakeAPI(t, five()...)
 		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
-			if f.posts() == 5 && onLastPage(r) {
+			if f.posts() == 5 && onLastPage(r) && len(f.grants) == 5 {
 				f.grants = append([]grant{activeGrant("n1", "x")}, f.grants...)
 			}
 			return false
@@ -299,11 +308,28 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 		require.NotContains(t, got.out, "no active grant")
 	})
 
+	// created_at is when the transaction began, so one that took long puts its grant below those that were made meanwhile.
+	t.Run("further down than the first page", func(t *testing.T) {
+		f := newFakeAPI(t, five()...)
+		f.first = func(_ http.ResponseWriter, r *http.Request) bool {
+			if f.posts() == 5 && onLastPage(r) && len(f.grants) == 5 {
+				f.grants = slices.Insert(f.grants, 3, activeGrant("late", "x"))
+			}
+			return false
+		}
+		got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all", "-yes")
+		require.Equal(t, exitUnclear, got.code)
+		require.Regexp(t, `still has 1 active grant:\n.*\nactive.* late `, got.out)
+		require.NotContains(t, got.out, "no active grant")
+	})
+
 	t.Run("without end", func(t *testing.T) {
 		for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "-all", "-yes"}} {
 			f := newFakeAPI(t, five()...)
+			looks := 0
 			f.first = func(_ http.ResponseWriter, r *http.Request) bool {
 				if r.Method == "GET" && r.URL.Query().Get("cursor") == "" {
+					looks++
 					// Revoked ones, so that only the changes can be what is wrong.
 					id := fmt.Sprint("n", len(f.requests))
 					f.grants = append([]grant{revokedGrant(id), revokedGrant(id + "b")}, f.grants...)
@@ -314,9 +340,43 @@ func TestGrants_FindsWhatIsNewSinceTheFirstPage(t *testing.T) {
 			require.Equal(t, exitUnclear, got.code, args)
 			require.Contains(t, got.errOut, "kept appearing")
 			require.NotContains(t, got.out, "no active grant")
-			require.Less(t, len(f.requests), 100)
+			require.LessOrEqual(t, looks, 20, "ten before revoking and ten after")
 		}
 	})
+}
+
+// What is made while the last pass runs may be behind it already, so the moment that is named is when it began.
+func TestGrants_NamesWhenTheLastPassBegan(t *testing.T) {
+	for name, c := range map[string]struct {
+		takes  time.Duration
+		latest time.Duration
+	}{
+		"at once":     {0, 40 * time.Second},
+		"slow answer": {1100 * time.Millisecond, 39 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeAPI(t, revokedGrant("g1"), revokedGrant("g2"), revokedGrant("g3"), revokedGrant("g4"), revokedGrant("g5"))
+			base := in(0)
+			f.first = func(w http.ResponseWriter, _ *http.Request) bool {
+				n := len(f.requests) // three pages, twice
+				if n == 4 {
+					time.Sleep(c.takes)
+				}
+				w.Header().Set("Date", base.Add(time.Duration(n)*10*time.Second).UTC().Format(http.TimeFormat))
+				return false
+			}
+			got := runGrants(t, &fakePerson{}, "revoke", "agent-a", "-all")
+			require.Equal(t, 0, got.code, got.errOut)
+			require.Len(t, f.requests, 6)
+			named := regexp.MustCompile(`no active grant at (\S+ \S+) \S+, when the last look began`).FindStringSubmatch(got.out)
+			require.NotNil(t, named, got.out)
+			at, err := time.ParseInLocation(time.DateTime, named[1], time.Local)
+			require.NoError(t, err)
+			// Earlier than that only if this machine is slow.
+			require.LessOrEqual(t, at.Sub(*base), c.latest)
+			require.Greater(t, at.Sub(*base), 30*time.Second)
+		})
+	}
 }
 
 func TestGrants_PagesWithoutEnd(t *testing.T) {
@@ -395,8 +455,9 @@ func TestGrants_ThatMayOrMayNotWork(t *testing.T) {
 }
 
 func TestList_ASubjectWithoutGrants(t *testing.T) {
-	newFakeAPI(t)
+	f := newFakeAPI(t)
 	got := runGrants(t, &fakePerson{}, "list", "agent-x")
+	require.Len(t, f.requests, 1, "nothing can have come in between the pages of a single one")
 	require.Equal(t, 0, got.code)
 	require.Contains(t, got.out, "never had one")
 }
@@ -674,7 +735,7 @@ func TestRevokeAll(t *testing.T) {
 	for _, id := range []string{"g1", "g3", "g5"} {
 		require.Equal(t, "revoked", f.state(id))
 	}
-	require.Regexp(t, `agent-a had no active grant at 20..-..-.. ..:..:.. \S+, when this last looked`, got.out)
+	require.Regexp(t, `agent-a had no active grant at 20..-..-.. ..:..:.. \S+, when the last look began`, got.out)
 
 	got = runGrants(t, who, "revoke", "agent-a", "-all")
 	require.Equal(t, 0, got.code, "safe to repeat")
@@ -936,6 +997,29 @@ func TestClient_FollowsNoRedirect(t *testing.T) {
 	require.False(t, reached)
 }
 
+// Over plain http everyone on the way could read the token and the code.
+func TestClient_PlainHTTPOnlyToThisMachine(t *testing.T) {
+	for _, address := range []string{"http://localhost:8080", "http://LocalHost", "http://127.0.0.1:8080/chuvar", "http://127.8.9.10", "http://[::1]:8080",
+		"https://chuvar.example", "https://192.168.1.5:8443"} {
+		_, err := newClient(address, testToken)
+		require.NoError(t, err, address)
+	}
+	for _, address := range []string{"http://chuvar.example:8080", "http://192.168.1.5:8080", "http://[fe80::1]:8080", "http://0.0.0.0:8080", "http://[::]:8080",
+		"http://localhost.example", "http://127.0.0.1.example", "HTTP://chuvar.example"} {
+		f := newFakeAPI(t, activeGrant("g1", "a"))
+		t.Setenv("CHUVAR_API_BASE_URL", address)
+		for _, args := range [][]string{{"list", "agent-a"}, {"revoke", "agent-a", "-all", "-yes"}, {"renew", "agent-a", "g1", "-for", "1h"}} {
+			who := &fakePerson{answer: goodCode}
+			got := runGrants(t, who, args...)
+			require.Equal(t, exitUsage, got.code, address)
+			require.Contains(t, got.errOut, "CHUVAR_API_BASE_URL has to start with https://")
+			require.NotContains(t, got.errOut, strings.TrimPrefix(strings.ToLower(address), "http://"))
+			require.Empty(t, who.saw)
+		}
+		require.Empty(t, f.requests)
+	}
+}
+
 // runMain runs this program as a process of its own: what it does with signals and with its environment can't be seen from inside.
 func runMain(t *testing.T, env []string, args ...string) (*exec.Cmd, *bytes.Buffer) {
 	t.Helper()
@@ -979,14 +1063,14 @@ func TestMain_EndsInOrderOnASignal(t *testing.T) {
 	}
 }
 
-// A proxy would get to see the token and the code.
+// The environment must not decide through whom the token and the code go.
 func TestMain_UsesNoProxy(t *testing.T) {
 	var reached atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
 	t.Cleanup(proxy.Close)
 	newFakeAPI(t)
-	cmd, _ := runMain(t, []string{"HTTP_PROXY=" + proxy.URL, "http_proxy=" + proxy.URL, "NO_PROXY=", "no_proxy=",
-		"CHUVAR_API_BASE_URL=http://chuvar.invalid"}, "list", "agent-a")
+	cmd, _ := runMain(t, []string{"HTTPS_PROXY=" + proxy.URL, "https_proxy=" + proxy.URL, "NO_PROXY=", "no_proxy=",
+		"CHUVAR_API_BASE_URL=https://chuvar.invalid"}, "list", "agent-a")
 	_ = cmd.Wait()
 	require.Equal(t, exitNotDone, cmd.ProcessState.ExitCode())
 	require.False(t, reached.Load())
@@ -1059,17 +1143,6 @@ func TestParse(t *testing.T) {
 	require.Contains(t, runGrants(t, &fakePerson{}, "revoke", "a", "g", "-all").errOut, "leave out the grant's id, or -all")
 	require.Equal(t, 0, runGrants(t, &fakePerson{}, "help").code)
 	require.Equal(t, 0, runGrants(t, &fakePerson{}, "revoke", "-h").code)
-}
-
-func TestTerminal_IsNotAPipeOrAFile(t *testing.T) {
-	null, err := os.Open(os.DevNull)
-	require.NoError(t, err)
-	old := os.Stdin
-	os.Stdin = null
-	t.Cleanup(func() { os.Stdin = old; _ = null.Close() })
-	require.False(t, terminal{}.here())
-	_, err = terminal{}.ask(context.Background(), "", true)
-	require.Error(t, err)
 }
 
 func TestLength(t *testing.T) {

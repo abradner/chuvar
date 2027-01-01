@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -30,23 +31,25 @@ func (terminal) ask(ctx context.Context, question string, hidden bool) (string, 
 	if err != nil {
 		return "", fmt.Errorf("reading from the terminal: %w", err)
 	}
-	// Ctrl-C can come while the terminal hides what is typed. Without this it would go on doing so.
+	// Ctrl-C can come while the terminal hides what is typed. Without this it would go on doing so. It has to be the last change,
+	// so the reader below makes none, as term.ReadPassword would: after Ctrl-C it is still there.
 	defer func() { _ = term.Restore(fd, before) }()
+	if hidden {
+		if err := hideTyping(fd); err != nil {
+			return "", fmt.Errorf("the terminal would show the answer: %w", err)
+		}
+	}
 
 	fmt.Fprint(os.Stderr, question)
+	in := bufio.NewReader(os.Stdin)
 	type answer struct {
 		line []byte
 		err  error
 	}
 	answered := make(chan answer, 1)
 	go func() {
-		var a answer
-		if hidden {
-			a.line, a.err = term.ReadPassword(fd)
-		} else {
-			a.line, a.err = bufio.NewReader(os.Stdin).ReadBytes('\n')
-		}
-		answered <- a
+		line, err := in.ReadBytes('\n')
+		answered <- answer{line, err}
 	}()
 	select {
 	case <-ctx.Done():
@@ -58,6 +61,18 @@ func (terminal) ask(ctx context.Context, question string, hidden bool) (string, 
 		}
 		return strings.TrimSpace(string(a.line)), a.err
 	}
+}
+
+// hideTyping turns off the echo. Lines and Ctrl-C go on working.
+func hideTyping(fd int) error {
+	settings, err := unix.IoctlGetTermios(fd, readTermios)
+	if err != nil {
+		return err
+	}
+	settings.Lflag &^= unix.ECHO
+	settings.Lflag |= unix.ICANON | unix.ISIG
+	settings.Iflag |= unix.ICRNL
+	return unix.IoctlSetTermios(fd, writeTermios, settings)
 }
 
 // safe, isBidiControl and truncate are copies of cmd/approver's. Scopes and subjects can come from an agent, and a control character

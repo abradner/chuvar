@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -122,6 +123,10 @@ func newClient(address, token string) (*client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("CHUVAR_API_BASE_URL has to look like http://127.0.0.1:8080 (the value is not shown, in case it is a secret)")
 	}
+	if u.Scheme == "http" && !thisMachine(u.Hostname()) {
+		return nil, errors.New("CHUVAR_API_BASE_URL has to start with https:// unless apiserver runs on this machine, because plain http would show " +
+			"the token and the code to everyone on the way. Use https, or an ssh tunnel and http://localhost (the value is not shown, in case it is a secret)")
+	}
 	// The token and the code go to this address only: not to one that it redirects to, and not to a proxy from the environment.
 	direct := http.DefaultTransport.(*http.Transport).Clone()
 	direct.Proxy = nil
@@ -133,6 +138,10 @@ func newClient(address, token string) (*client, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+func thisMachine(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 // do sends one request and reads the answer into answer, unless that is nil. Any status but want is a refusal.
@@ -197,41 +206,48 @@ func (c *client) do(ctx context.Context, method, path, code string, body, answer
 	return resp.Header, nil
 }
 
-// grants returns every grant that subject has or had, newest first, and the time by apiserver's clock when it last looked. A grant
-// that is made later than that can't be in it. With an error it returns what it could read.
+// grants returns every grant that subject has or had, newest first, and when the last look at them began, by apiserver's clock.
+// Whatever was there at that moment is in it. What was made later may not be. With an error it returns what it could read.
 //
-// Pages come newest first, so a grant made in the meantime is on none of the pages that are still to come. So it looks at the
-// first page again, and at as many more as have something new, until one look takes a single page.
+// Pages come newest first, so a grant made in the meantime is on none of the pages that are still to come. It need not be on the
+// first page either: they are ordered by when the transaction that made a grant began, and one that took long puts it further down.
+// So this reads all pages again until nothing on them is new.
 func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time, error) {
 	var found []grant
 	at := map[string]int{} // where in found each id is
-	now := time.Now()
+	began := time.Now()
 	for look := range maxLooks {
 		query := url.Values{"subject": {subject}}
 		seen := map[string]bool{}
+		isNew := false
 		for {
 			if len(seen) == maxPages {
-				return found, now, fail(exitUnclear, "it has more than %d pages", maxPages)
+				return found, began, fail(exitUnclear, "it has more than %d pages", maxPages)
 			}
 			var page grantPage
+			asked := time.Now()
 			header, err := c.do(ctx, http.MethodGet, "/api/grants?"+query.Encode(), "", nil, &page, http.StatusOK)
 			if err != nil {
-				return found, now, err
+				return found, began, err
 			}
-			if t, err := http.ParseTime(header.Get("Date")); err == nil {
-				now = t
+			now, err := http.ParseTime(header.Get("Date"))
+			if err != nil {
+				now = time.Now()
+			}
+			if len(seen) == 0 {
+				// The date is from the end of the answer. It has no fractions, so neither has this.
+				began = now.Add(-time.Since(asked).Truncate(time.Second))
 			}
 			if page.Items == nil {
-				return found, now, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)
+				return found, began, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)
 			}
 			if len(page.Items) == 0 && page.NextCursor != nil {
-				return found, now, fmt.Errorf("no usable answer from %s: it has an empty page that is not the last one", c.base)
+				return found, began, fmt.Errorf("no usable answer from %s: it has an empty page that is not the last one", c.base)
 			}
-			isNew := false
 			for _, g := range page.Items {
 				// Everything here may be revoked next.
 				if g.ID == "" || g.Subject != subject {
-					return found, now, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
+					return found, began, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
 				}
 				g.judge(now)
 				if i, known := at[g.ID]; known {
@@ -242,21 +258,22 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 				at[g.ID] = len(found)
 				found = append(found, g)
 			}
-			if page.NextCursor == nil || look > 0 && !isNew {
+			if page.NextCursor == nil {
 				break
 			}
 			if seen[*page.NextCursor] {
-				return found, now, fmt.Errorf("no usable answer from %s: its pages go round in a circle", c.base)
+				return found, began, fmt.Errorf("no usable answer from %s: its pages go round in a circle", c.base)
 			}
 			seen[*page.NextCursor] = true
 			query.Set("cursor", *page.NextCursor)
 		}
-		if query.Get("cursor") == "" {
+		// A single page is one answer, and nothing can have come in between.
+		if len(seen) == 0 || look > 0 && !isNew {
 			slices.SortStableFunc(found, func(x, y grant) int { return y.CreatedAt.Compare(x.CreatedAt) })
-			return found, now, nil
+			return found, began, nil
 		}
 	}
-	return found, now, fail(exitUnclear, "new grants kept appearing while it was read")
+	return found, began, fail(exitUnclear, "new grants kept appearing while it was read")
 }
 
 func (c *client) revoke(ctx context.Context, id string) error {
