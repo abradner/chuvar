@@ -29,8 +29,8 @@ func tripwireDB(t *testing.T) *pgxpool.Pool {
 	admin := adminPool(t)
 	reset := func() {
 		ctx := context.Background()
-		rows, err := admin.Query(ctx, `SELECT format('DROP %s public.%I CASCADE', CASE relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, relname)
-			FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'v') AND relname LIKE 'tripwire\_events%' ORDER BY relkind DESC`)
+		rows, err := admin.Query(ctx, `SELECT format('DROP %s IF EXISTS public.%I CASCADE', CASE relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, relname)
+			FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v') AND relname LIKE 'tripwire\_events%' ORDER BY relkind DESC`)
 		require.NoError(t, err)
 		drops, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		require.NoError(t, err)
@@ -158,6 +158,29 @@ func TestCheckTripwire_OpenEventsDoNotHideWrongRights(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, CheckTripwire(ctx, app))
+}
+
+// An event that is open must not hide that others may already be gone.
+func TestCheckTripwire_NamesATableThatKeepsNothing(t *testing.T) {
+	ctx := context.Background()
+	for breakIt, says := range map[string]string{
+		`ALTER TABLE tripwire_events SET UNLOGGED`: "is unlogged",
+		`CREATE TABLE tripwire_events_parent (LIKE tripwire_events); ALTER TABLE tripwire_events INHERIT tripwire_events_parent`: "has a parent or a child",
+		`CREATE TABLE tripwire_events_child () INHERITS (tripwire_events)`:                                                       "has a parent or a child",
+	} {
+		admin := tripwireDB(t)
+		app := connectAs(t, admin, "chuvar_app")
+		require.NoError(t, CheckTripwire(ctx, app))
+		execAll(t, admin, breakIt)
+		err := CheckTripwire(ctx, app)
+		require.ErrorIs(t, err, ErrTripwireRecord)
+		require.ErrorContains(t, err, says)
+		id := trip(t, admin, "foreign_connection")
+		err = CheckTripwire(ctx, app)
+		requireOpen(t, err, id)
+		require.ErrorIs(t, err, ErrTripwireRecord)
+		require.ErrorContains(t, err, says)
+	}
 }
 
 // Belonging to a role is enough: SET ROLE gives what the role may do, and whoever administers one can let itself do that.
@@ -520,7 +543,17 @@ func TestSetTripwireRecordAside(t *testing.T) {
 		"apiserver can delete":              {`UPDATE tripwire_events SET acknowledged_at = now(); GRANT DELETE ON tripwire_events TO chuvar_app`, "acknowledged"},
 		"apiserver can empty it":            {`UPDATE tripwire_events SET acknowledged_at = now(); GRANT TRUNCATE ON tripwire_events TO chuvar_app`, "acknowledged"},
 		"rows are hidden":                   {`UPDATE tripwire_events SET acknowledged_at = now(); ALTER TABLE tripwire_events ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON tripwire_events FOR INSERT WITH CHECK (true)`, "row security"},
-		"a view in its place":               {`ALTER TABLE tripwire_events RENAME TO tripwire_events_base; CREATE VIEW tripwire_events AS SELECT * FROM tripwire_events_base`, "is a view"},
+		"emptied after a crash":             {`UPDATE tripwire_events SET acknowledged_at = now(); ALTER TABLE tripwire_events SET UNLOGGED`, "unlogged"},
+		"emptied, with an open event":       {`ALTER TABLE tripwire_events SET UNLOGGED`, "foreign_connection"},
+		"a parent": {`UPDATE tripwire_events SET acknowledged_at = now(); CREATE TABLE tripwire_events_parent (LIKE tripwire_events); ALTER TABLE tripwire_events INHERIT tripwire_events_parent;
+			CREATE TABLE tripwire_events_other (LIKE tripwire_events); ALTER TABLE tripwire_events INHERIT tripwire_events_other`, "was linked to tripwire_events_other and tripwire_events_parent"},
+		"a parent with partitions": {`UPDATE tripwire_events SET acknowledged_at = now(); CREATE TABLE tripwire_events_parent (LIKE tripwire_events) PARTITION BY LIST (signal);
+			ALTER TABLE tripwire_events_parent ATTACH PARTITION tripwire_events DEFAULT`, "was linked to tripwire_events_parent"},
+		"a parent that keeps it": {`UPDATE tripwire_events SET acknowledged_at = now(); CREATE TABLE tripwire_events_parent (LIKE tripwire_events) PARTITION BY LIST (signal);
+			ALTER TABLE tripwire_events_parent ATTACH PARTITION tripwire_events FOR VALUES IN ('foreign_connection');
+			UPDATE pg_inherits SET inhdetachpending = true WHERE inhrelid = 'tripwire_events'::regclass`, "is still linked to tripwire_events_parent"}, // as an interrupted DETACH CONCURRENTLY leaves it
+		"a child":             {`UPDATE tripwire_events SET acknowledged_at = now(); CREATE TABLE tripwire_events_child () INHERITS (tripwire_events)`, "a child"},
+		"a view in its place": {`ALTER TABLE tripwire_events RENAME TO tripwire_events_base; CREATE VIEW tripwire_events AS SELECT * FROM tripwire_events_base`, "is a view"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			admin := tripwireDB(t)
@@ -542,7 +575,8 @@ func TestSetTripwireRecordAside(t *testing.T) {
 			require.Contains(t, shown, c.shown)
 			tooOpen := strings.HasPrefix(name, "apiserver can ") || name == "a view in its place"
 			require.Equal(t, tooOpen, strings.Contains(shown, "more than it should be"), shown)
-			mayMiss := strings.HasPrefix(name, "apiserver can ") || name == "a column gone" || name == "a view in its place"
+			mayMiss := strings.HasPrefix(name, "apiserver can ") || strings.HasPrefix(name, "emptied") || name == "a column gone" || name == "a view in its place" ||
+				strings.HasPrefix(name, "a parent") || name == "a child"
 			require.Equal(t, mayMiss, strings.Contains(shown, "Events may be missing from it"), shown)
 			require.NoError(t, CheckTripwire(ctx, app), "chuvar still cannot start")
 			require.Equal(t, before, describe(t, admin, "tripwire_events"),
@@ -562,6 +596,11 @@ func TestSetTripwireRecordAside(t *testing.T) {
 				require.ErrorContains(t, err, "permission denied")
 				_, err = app.Exec(ctx, `DELETE FROM `+kept)
 				require.ErrorContains(t, err, "permission denied")
+				if strings.HasPrefix(name, "a parent") {
+					done, err := app.Exec(ctx, `DELETE FROM tripwire_events_parent`)
+					require.NoError(t, err)
+					require.Zero(t, done.RowsAffected(), "it can still delete old events")
+				}
 			}
 			next := trip(t, app, "refused_query")
 			requireOpen(t, CheckTripwire(ctx, app), next)

@@ -21,7 +21,8 @@ import (
 
 var (
 	// ErrTripwireRecord means that events could be missed: the record cannot be read or
-	// written, or apiserver's role could acknowledge its own.
+	// written, apiserver's role could acknowledge its own, or the table is one that loses rows
+	// after a crash or shares them with another.
 	ErrTripwireRecord = errors.New("the record of tripwire events cannot be used (" + tripwireGuide + ")")
 	// ErrNoSuchEvent means the id is not that of an event still to be acknowledged.
 	ErrNoSuchEvent = errors.New("no unacknowledged event has that id")
@@ -106,8 +107,9 @@ func (e *TrippedError) list() string {
 	return fmt.Sprintf("Unacknowledged events: %s: %s", total, strings.Join(shown, "; "))
 }
 
-// CheckTripwire returns nil only if every event is acknowledged and a new one is seen to
-// be recorded and to count. Otherwise the error is a *TrippedError or ErrTripwireRecord, or
+// CheckTripwire returns nil only if every event that it sees is acknowledged and a new one is seen to
+// be recorded and to count. It looks once: an event that is committed after its last read, while
+// apiserver is still starting or later, only keeps the next start down. Otherwise the error is a *TrippedError or ErrTripwireRecord, or
 // both: events that are open must not hide that others could have been taken away.
 func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
 	ctx, cancel := context.WithTimeout(ctx, tripwireTimeout)
@@ -121,7 +123,7 @@ func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 		if open != nil {
-			return requireRights(ctx, tx)
+			return requireKept(ctx, tx)
 		}
 		if err := checkRecord(ctx, tx); err != nil {
 			return err
@@ -143,7 +145,7 @@ func CheckTripwire(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 }
 
-// checkRecord writes an event, looks for it and takes it back, and then requireRights.
+// checkRecord writes an event, looks for it and takes it back, and then requireKept.
 func checkRecord(ctx context.Context, tx pgx.Tx) error {
 	sub, err := tx.Begin(ctx)
 	if err != nil {
@@ -160,7 +162,7 @@ func checkRecord(ctx context.Context, tx pgx.Tx) error {
 	if err := sub.Rollback(ctx); err != nil {
 		return err
 	}
-	return requireRights(ctx, tx)
+	return requireKept(ctx, tx)
 }
 
 // requireRole is for a database that was restored on a server without chuvar's roles. The
@@ -173,6 +175,26 @@ func requireRole(ctx context.Context, tx pgx.Tx) error {
 	if !exists {
 		return errors.New(`the role chuvar_app does not exist on this server, so chuvar's tables have lost their rights too ` +
 			`(docs/operations.md, "Restoring a dump on another server")`)
+	}
+	return nil
+}
+
+// requireKept reports an error if an event could be changed or lost after it was recorded.
+func requireKept(ctx context.Context, tx pgx.Tx) error {
+	if err := requireRights(ctx, tx); err != nil {
+		return err
+	}
+	// Rights on a parent reach the rows of its children, and rows of a child show up in the parent.
+	var logged, linked bool
+	if err := tx.QueryRow(ctx, `SELECT relpersistence = 'p', EXISTS (SELECT FROM pg_inherits WHERE oid IN (inhrelid, inhparent))
+		FROM pg_class WHERE oid = 'public.tripwire_events'::regclass`).Scan(&logged, &linked); err != nil {
+		return err
+	}
+	if !logged {
+		return errors.New("the table tripwire_events is unlogged, so Postgres empties it after a crash")
+	}
+	if linked {
+		return errors.New("the table tripwire_events has a parent or a child, and events could be changed there")
 	}
 	return nil
 }
@@ -299,11 +321,15 @@ func SetTripwireRecordAside(ctx context.Context, databaseURL string, confirm fun
 			if _, err := tx.Exec(ctx, `ALTER TABLE public.tripwire_events RENAME TO `+to); err != nil {
 				return err
 			}
+			parents, err := leaveParents(ctx, tx, name)
+			if err != nil {
+				return err
+			}
 			others, err := leaveToOwner(ctx, tx, name)
 			if err != nil {
 				return err
 			}
-			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s%s", name, doubt, others, whatIsOpen(ctx, tx, name))
+			what = fmt.Sprintf("The whole record is set aside as the table %s. %s%s%s%s", name, doubt, parents, others, whatIsOpen(ctx, tx, name))
 		}
 		if err := confirm(what + "\nA new, empty record takes its place, and these events no longer keep chuvar from starting."); err != nil {
 			return err
@@ -330,12 +356,45 @@ func missingEvents(ctx context.Context, tx pgx.Tx) string {
 	sub, err := tx.Begin(ctx)
 	if err == nil {
 		defer sub.Rollback(ctx) //nolint:errcheck // if it fails, so does the next statement
-		err = requireRights(ctx, sub)
+		err = requireKept(ctx, sub)
 	}
 	if err != nil {
 		return fmt.Sprintf("Events may be missing from it: %v. ", err)
 	}
 	return ""
+}
+
+// leaveParents takes a table away from those that it inherits from or is a partition of: whoever may change
+// one of them could change its rows there. Its own children stay, because chuvar never writes to one. It returns a
+// sentence about those links, because nothing else shows them afterwards, or nothing. One that cannot be cut stays: that
+// must not keep the operator from a new record.
+func leaveParents(ctx context.Context, tx pgx.Tx, table string) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT inhparent::regclass::text, format(CASE WHEN relispartition THEN 'ALTER TABLE %1$s DETACH PARTITION %2$s' ELSE 'ALTER TABLE %2$s NO INHERIT %1$s' END,
+		inhparent::regclass, inhrelid::regclass) FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid WHERE inhrelid = $1::regclass ORDER BY 1`, "public."+table)
+	if err != nil {
+		return "", err
+	}
+	type link struct{ Parent, Cut string }
+	links, err := pgx.CollectRows(rows, pgx.RowToStructByPos[link])
+	if err != nil {
+		return "", err
+	}
+	var were []string
+	var cut, still string
+	for _, l := range links {
+		if err := pgx.BeginFunc(ctx, tx, func(sub pgx.Tx) error {
+			_, err := sub.Exec(ctx, l.Cut)
+			return err
+		}); err != nil {
+			still += fmt.Sprintf("It is still linked to %s, and whoever may change that table may be able to change old events there: %v. ", printable([]string{l.Parent}), err)
+			continue
+		}
+		were = append(were, printable([]string{l.Parent}))
+	}
+	if were != nil {
+		cut = fmt.Sprintf("It was linked to %s, and whoever may change that could have changed events there. It no longer is. ", strings.Join(were, " and "))
+	}
+	return cut + still, nil
 }
 
 // leaveToOwner takes every right on a table from everyone but its owner. Roles that may use every table, such as
