@@ -35,6 +35,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+
+	"github.com/abradner/chuvar/backend/internal/noredirect"
 )
 
 // maxResponseBodyBytes bounds every response body this client reads,
@@ -184,7 +187,8 @@ type Client struct {
 // than imported because the two packages otherwise share nothing (see the
 // package doc comment on why this isn't one package).
 func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	// apiserver redirects a doubled slash, and doJSON refuses that.
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +205,11 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 // exported methods below, not here, because which statuses are even
 // possible (e.g. 429 only from proposals) and how each maps differs per
 // endpoint.
+//
+// It refuses redirects, for every endpoint: the agent's token is for the server
+// at BaseURL, and not for another one that it names. That error is for the
+// operator, and mcptools keeps it from the agent as it does any other that is
+// not about the agent's input.
 func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody any) (int, []byte, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -216,7 +225,7 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody an
 		return 0, nil, fmt.Errorf("agentclient: %s: building request: %w", op, err)
 	}
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := noredirect.Client(c.HTTP).Do(req)
 	if err != nil {
 		// If ctx itself is done, that's why Do failed — surface ctx.Err()
 		// (wrapped, so errors.Is(err, context.Canceled) /
@@ -241,6 +250,10 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody an
 		return 0, nil, &serverError{Op: op}
 	}
 	defer resp.Body.Close()
+	if noredirect.Refused(resp) {
+		return 0, nil, fmt.Errorf("agentclient: %s: status %d: this is a redirect, which is not followed. "+
+			"Set CHUVAR_AGENT_API_URL to the address that apiserver's agent listener itself answers on", op, resp.StatusCode)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {

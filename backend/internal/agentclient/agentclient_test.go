@@ -375,6 +375,94 @@ func TestToken_NeverLoggedOrInErrorMessage(t *testing.T) {
 	}
 }
 
+// --- redirects --------------------------------------------------------------
+
+// calls is every method that sends a request.
+var calls = map[string]func(context.Context, *Client) error{
+	"Search":     func(ctx context.Context, c *Client) error { _, err := c.Search(ctx, SearchRequest{}); return err },
+	"Propose":    func(ctx context.Context, c *Client) error { _, err := c.Propose(ctx, ProposeRequest{}); return err },
+	"ListGrants": func(ctx context.Context, c *Client) error { _, err := c.ListGrants(ctx); return err },
+	"RequestGrant": func(ctx context.Context, c *Client) error {
+		_, err := c.RequestGrant(ctx, GrantRequestRequest{})
+		return err
+	},
+	"Whoami": func(ctx context.Context, c *Client) error { _, err := c.Whoami(ctx); return err },
+}
+
+// The agent's token is for the configured server. Nothing is sent to where that
+// one points, and what is there can't answer in its place.
+func TestClient_RefusesRedirects(t *testing.T) {
+	const token = "agent-token-marker"
+	var reached atomic.Int32
+	answer := func(w http.ResponseWriter) {
+		reached.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { answer(w) }))
+	defer elsewhere.Close()
+
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		for target, location := range map[string]string{
+			"another server":  elsewhere.URL + "/there",
+			"the same server": "/there",
+			// As from a server that puts what it was sent into the header.
+			"nowhere": "http://bad:port/" + token,
+		} {
+			for name, call := range calls {
+				t.Run(fmt.Sprintf("%s %d to %s", name, code, target), func(t *testing.T) {
+					reached.Store(0)
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/there" {
+							answer(w)
+							return
+						}
+						w.Header().Set("Location", location)
+						w.WriteHeader(code)
+					}))
+					defer srv.Close()
+
+					err := call(t.Context(), newTestClient(srv, token))
+					if n := reached.Load(); n != 0 {
+						t.Errorf("sent %d requests to where the redirect points", n)
+					}
+					if err == nil {
+						t.Fatal("want an error")
+					}
+					for _, want := range []string{fmt.Sprintf("status %d", code), "redirect", "CHUVAR_AGENT_API_URL"} {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("error = %q, want it to have %q", err, want)
+						}
+					}
+					if strings.Contains(err.Error(), "marker") {
+						t.Errorf("error = %q, which shows the token", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// apiserver answers a doubled slash with a redirect, so an address that ends in
+// a slash must not make one.
+func TestClient_AddressMayEndInASlash(t *testing.T) {
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			var path string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path = r.URL.Path
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+			if err := call(t.Context(), &Client{BaseURL: srv.URL + "/", Token: "tok", HTTP: srv.Client()}); err != nil {
+				t.Error(err)
+			}
+			if !strings.HasPrefix(path, "/api/agent/") {
+				t.Errorf("asked for %q", path)
+			}
+		})
+	}
+}
+
 // --- bounded reads -----------------------------------------------------
 
 // roundTripperFunc adapts a function to http.RoundTripper, letting the

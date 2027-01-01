@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/abradner/chuvar/backend/internal/noredirect"
 )
 
 // ntfyNotifier posts to an ntfy (https://ntfy.sh, or a self-hosted instance —
@@ -23,7 +25,8 @@ type ntfyNotifier struct {
 // header); ntfy handles a missing Title by falling back to the topic name and a
 // missing Click by just not making the notification tappable.
 func (n *ntfyNotifier) notify(ctx context.Context, title, message, link string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.baseURL+"/"+n.topic, strings.NewReader(message))
+	// Without a doubled slash, which a server may answer with a redirect.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(n.baseURL, "/")+"/"+n.topic, strings.NewReader(message))
 	if err != nil {
 		return errors.New("pushbridge: NTFY_URL and NTFY_TOPIC do not make a valid address (not shown: whoever knows the topic can read it)")
 	}
@@ -42,19 +45,25 @@ func (n *ntfyNotifier) notify(ctx context.Context, title, message, link string) 
 		req.Header.Set("Click", sanitizeHeader(link))
 	}
 
-	resp, err := n.http.Do(req)
+	// The text and the topic are for the server in NTFY_URL, and not for another
+	// one that it names.
+	resp, err := noredirect.Client(n.http).Do(req)
 	if err != nil {
 		// Without the address, which ends in the topic.
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
 		}
-		if strings.Contains(err.Error(), n.topic) { // from a broken redirect
+		if strings.Contains(err.Error(), n.topic) { // from an answer that isn't HTTP
 			return errors.New("pushbridge: posting to the server in NTFY_URL failed (not shown why: that names the topic)")
 		}
 		return fmt.Errorf("pushbridge: posting to the server in NTFY_URL: %w", err)
 	}
 	defer resp.Body.Close()
+	if noredirect.Refused(resp) {
+		return fmt.Errorf("pushbridge: ntfy responded with status %d: this is a redirect, which is not followed. "+
+			"Set NTFY_URL to the address that ntfy itself answers on", resp.StatusCode)
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("pushbridge: ntfy responded with status %d", resp.StatusCode)
 	}
