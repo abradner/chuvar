@@ -394,6 +394,58 @@ func TestGrants_NamesNoMomentThatIsTooLate(t *testing.T) {
 	require.Less(t, asked.Sub(at), 10*time.Second)
 }
 
+// A long read has two times: the list covers what was made before its last pass began, but "left" counts from the last answer.
+func TestGrants_TimeLeftIsFromTheEndOfALongRead(t *testing.T) {
+	for name, c := range map[string]struct {
+		args   []string
+		screen string // what is there when the person is asked
+		out    string
+		covers bool
+	}{
+		"list": {[]string{"list", "agent-a"}, "", `active +1h 0m left`, true},
+		"renew": {[]string{"renew", "agent-a", "g3", "-for", "30m"}, `now +1h 0m left(?s:.*)EARLIER(?s:.*)until about UNTIL`,
+			`this grant was active: 1h 0m left`, false},
+		"revoke -all":      {[]string{"revoke", "agent-a", "-all"}, `active +1h 0m left`, "", false},
+		"revoke -all -yes": {[]string{"revoke", "agent-a", "-all", "-yes"}, "", `no active grant when this last looked`, true},
+		"revoke":           {[]string{"revoke", "agent-a", "g5"}, "", `still has 1 active grant:\n.*\nactive +1h 0m left`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := in(0)
+			g := activeGrant("g3", "a")
+			g.ExpiresAt = new(base.Add(2 * time.Hour))
+			f := newFakeAPI(t, revokedGrant("g1"), revokedGrant("g2"), g, revokedGrant("g4"), expiredGrant("g5"))
+			gets := 0
+			f.first = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/renew") {
+					hangUp()
+				}
+				if r.Method == "GET" {
+					// Three pages, twice, ten minutes each. The last answer is from an hour after base.
+					w.Header().Set("Date", base.Add(time.Duration(gets%6+1)*10*time.Minute).UTC().Format(http.TimeFormat))
+					gets++
+				}
+				return false
+			}
+			who := &fakePerson{}
+			if name == "renew" {
+				who.answer = goodCode
+			}
+			got := runGrants(t, who, c.args...)
+			require.Zero(t, gets%6)
+			if c.screen != "" {
+				require.Len(t, who.saw, 1)
+				require.Regexp(t, strings.ReplaceAll(c.screen, "UNTIL", regexp.QuoteMeta(clock(base.Add(90*time.Minute)))), who.saw[0])
+			}
+			require.Regexp(t, c.out, got.out)
+			if c.covers {
+				at := namedMoment(t, got.out).Sub(*base)
+				require.Less(t, at, 40*time.Minute, "the last pass began there")
+				require.Greater(t, at, 39*time.Minute)
+			}
+		})
+	}
+}
+
 // namedMoment returns the last time of day in the output that has seconds.
 func namedMoment(t *testing.T, out string) time.Time {
 	t.Helper()
@@ -584,6 +636,36 @@ func TestRenew_SaysWhenItTakesTimeAway(t *testing.T) {
 	who = &fakePerson{}
 	runGrants(t, who, "renew", "agent-a", "g2", "-for", "1h")
 	require.Contains(t, who.saw[0], "no end")
+}
+
+// The warning goes by apiserver's clock. Its date has no fractions, so a second proves nothing.
+func TestRenew_WarnsOnlyOfAnEarlierEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		left  time.Duration
+		warns bool
+	}{
+		"ends before":             {30 * time.Minute, false},
+		"ends at the same moment": {time.Hour, false},
+		"ends in the next second": {time.Hour + time.Second, false},
+		"ends two seconds later":  {time.Hour + 2*time.Second, true},
+		"ends clearly later":      {2 * time.Hour, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := in(0)
+			g := activeGrant("g1", "a")
+			g.ExpiresAt = new(now.Add(c.left))
+			f := newFakeAPI(t, g)
+			f.first = func(w http.ResponseWriter, _ *http.Request) bool {
+				w.Header().Set("Date", now.UTC().Format(http.TimeFormat))
+				return false
+			}
+			who := &fakePerson{}
+			runGrants(t, who, "renew", "agent-a", "g1", "-for", "1h")
+			require.Len(t, who.saw, 1)
+			require.Equal(t, c.warns, strings.Contains(who.saw[0], "EARLIER"), who.saw[0])
+			require.Contains(t, who.saw[0], "until about "+clock(now.Add(time.Hour)))
+		})
+	}
 }
 
 func TestRenew_WithoutAPersonNothingIsSent(t *testing.T) {

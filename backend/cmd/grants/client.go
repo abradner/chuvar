@@ -206,52 +206,58 @@ func (c *client) do(ctx context.Context, method, path, code string, body, answer
 	return resp.Header, nil
 }
 
-// grants returns every grant that subject has or had, newest first, and a moment right before the last look at them began, by
-// apiserver's clock. Whatever was there at that moment is in it. What was made later may not be. With an error it returns what it
-// could read.
+// times are the two that belong to a list of grants, both by apiserver's clock. A long read puts them far apart.
+type times struct {
+	// covered is right before the last look at the list began. Every grant made until then is in it. One made later may not be.
+	covered time.Time
+	// now is from the last answer. The date of an answer has no fractions, so this can be up to a second behind, besides the time
+	// that the answer took to arrive. Whoever compares it with the end of a grant has to allow for that.
+	now time.Time
+}
+
+// grants returns every grant that subject has or had, newest first. With an error it returns what it could read.
 //
 // Pages come newest first, so a grant made in the meantime is on none of the pages that are still to come. It need not be on the
 // first page either: they are ordered by when the transaction that made a grant began, and one that took long puts it further down.
 // So this reads all pages again until nothing on them is new.
-func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time, error) {
+func (c *client) grants(ctx context.Context, subject string) ([]grant, times, error) {
 	var found []grant
 	at := map[string]int{} // where in found each id is
-	began := time.Now()
+	when := times{covered: time.Now(), now: time.Now()}
 	for look := range maxLooks {
 		query := url.Values{"subject": {subject}}
 		seen := map[string]bool{}
 		isNew := false
 		for {
 			if len(seen) == maxPages {
-				return found, began, fail(exitUnclear, "it has more than %d pages", maxPages)
+				return found, when, fail(exitUnclear, "it has more than %d pages", maxPages)
 			}
 			var page grantPage
 			asked := time.Now()
 			header, err := c.do(ctx, http.MethodGet, "/api/grants?"+query.Encode(), "", nil, &page, http.StatusOK)
 			if err != nil {
-				return found, began, err
+				return found, when, err
 			}
-			now, err := http.ParseTime(header.Get("Date"))
-			if err != nil {
-				now = time.Now()
+			if when.now, err = http.ParseTime(header.Get("Date")); err != nil {
+				when.now = time.Now()
 			}
 			if len(seen) == 0 {
-				// The date is from the end of the answer and has no fractions. With a second less for the fraction that is cut off here,
-				// this is never later than the real beginning, and less than two seconds earlier. Later would promise too much.
-				began = now.Add(-time.Since(asked).Truncate(time.Second) - time.Second)
+				// The date is from the end of the answer. With a second less for the fraction that is cut off here, this is never later
+				// than the real beginning, and less than two seconds earlier. Later would promise too much.
+				when.covered = when.now.Add(-time.Since(asked).Truncate(time.Second) - time.Second)
 			}
 			if page.Items == nil {
-				return found, began, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)
+				return found, when, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)
 			}
 			if len(page.Items) == 0 && page.NextCursor != nil {
-				return found, began, fmt.Errorf("no usable answer from %s: it has an empty page that is not the last one", c.base)
+				return found, when, fmt.Errorf("no usable answer from %s: it has an empty page that is not the last one", c.base)
 			}
 			for _, g := range page.Items {
 				// Everything here may be revoked next.
 				if g.ID == "" || g.Subject != subject {
-					return found, began, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
+					return found, when, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
 				}
-				g.judge(now)
+				g.judge(when.now)
 				if i, known := at[g.ID]; known {
 					found[i] = g
 					continue
@@ -264,7 +270,7 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 				break
 			}
 			if seen[*page.NextCursor] {
-				return found, began, fmt.Errorf("no usable answer from %s: its pages go round in a circle", c.base)
+				return found, when, fmt.Errorf("no usable answer from %s: its pages go round in a circle", c.base)
 			}
 			seen[*page.NextCursor] = true
 			query.Set("cursor", *page.NextCursor)
@@ -272,10 +278,10 @@ func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time
 		// A single page is one answer, and nothing can have come in between.
 		if len(seen) == 0 || look > 0 && !isNew {
 			slices.SortStableFunc(found, func(x, y grant) int { return y.CreatedAt.Compare(x.CreatedAt) })
-			return found, began, nil
+			return found, when, nil
 		}
 	}
-	return found, began, fail(exitUnclear, "new grants kept appearing while it was read")
+	return found, when, fail(exitUnclear, "new grants kept appearing while it was read")
 }
 
 func (c *client) revoke(ctx context.Context, id string) error {

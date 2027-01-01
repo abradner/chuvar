@@ -220,9 +220,9 @@ type app struct {
 }
 
 func (a *app) list(ctx context.Context) error {
-	grants, now, err := a.api.grants(ctx, a.subject)
+	grants, when, err := a.api.grants(ctx, a.subject)
 	if len(grants) > 0 {
-		a.table(a.out, grants, now)
+		a.table(a.out, grants, when.now)
 	}
 	if err != nil {
 		if len(grants) > 0 {
@@ -238,7 +238,7 @@ func (a *app) list(ctx context.Context) error {
 	for _, g := range grants {
 		n[g.state]++
 	}
-	fmt.Fprintf(a.out, "\n%s: %d active, %d expired, %d revoked. That covers every grant made until %s.\n", a.name, n[active], n[expired], n[revoked], moment(now))
+	fmt.Fprintf(a.out, "\n%s: %d active, %d expired, %d revoked. That covers every grant made until %s.\n", a.name, n[active], n[expired], n[revoked], moment(when.covered))
 	if n[unclear] > 0 {
 		return fail(exitUnclear, "apiserver does not say clearly whether %s can be used. revoke -all would take it away as well", many(n[unclear], "grant"))
 	}
@@ -246,7 +246,7 @@ func (a *app) list(ctx context.Context) error {
 }
 
 func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
-	grants, now, err := a.api.grants(ctx, a.subject)
+	grants, when, err := a.api.grants(ctx, a.subject)
 	if credentialRefused(err) {
 		return fmt.Errorf("nothing was renewed: %w", err)
 	}
@@ -267,12 +267,12 @@ func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
 	}
 
 	fmt.Fprintf(a.errOut, "Renew this grant?\n\n  subject  %s\n  grant    %s\n  depth    %s\n  now      %s\n  scopes   %d: %s\n\n",
-		a.name, safe(g.ID), depth(g), lasts(g, now), len(g.Scopes), scopes(g))
-	end := now.Add(ttl)
+		a.name, safe(g.ID), depth(g), lasts(g, when.now), len(g.Scopes), scopes(g))
+	end := when.now.Add(ttl)
 	switch {
 	case g.ExpiresAt == nil:
 		fmt.Fprint(a.errOut, "It has no end now. This gives it one.\n")
-	case end.Before(*g.ExpiresAt):
+	case end.Add(time.Second).Before(*g.ExpiresAt): // a second proves nothing: see times.now
 		fmt.Fprint(a.errOut, "That is EARLIER than it ends now.\n")
 	}
 	// This comes last, because many scopes can push what is above them off the screen.
@@ -296,9 +296,9 @@ func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
 		return fmt.Errorf("nothing was renewed: %w", err)
 	}
 	// What is true now says more than the error does.
-	current, now, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
+	current, when, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
 	if g, findErr := a.find(current, id); findErr == nil {
-		fmt.Fprintf(a.out, "Looked up again, this grant was %s: %s\n", g.state, lasts(g, now))
+		fmt.Fprintf(a.out, "Looked up again, this grant was %s: %s\n", g.state, lasts(g, when.now))
 	} else if listErr != nil {
 		fmt.Fprintf(a.errOut, "What is true now could not be looked up: %v\n", listErr)
 	}
@@ -309,7 +309,7 @@ func (a *app) renew(ctx context.Context, id string, ttl time.Duration) error {
 }
 
 func (a *app) revokeOne(ctx context.Context, id string) error {
-	grants, now, err := a.api.grants(ctx, a.subject)
+	grants, when, err := a.api.grants(ctx, a.subject)
 	// The grant may be among those that could be read.
 	g, findErr := a.find(grants, id)
 	if findErr != nil && err != nil {
@@ -319,14 +319,14 @@ func (a *app) revokeOne(ctx context.Context, id string) error {
 		return findErr
 	}
 	if g.state == revoked {
-		fmt.Fprintf(a.out, "Already revoked: %s of %s, %s\n", safe(g.ID), a.name, lasts(g, now))
+		fmt.Fprintf(a.out, "Already revoked: %s of %s, %s\n", safe(g.ID), a.name, lasts(g, when.now))
 		return nil
 	}
 	return a.revoke(ctx, []grant{g}, false)
 }
 
 func (a *app) revokeAll(ctx context.Context, yes bool) error {
-	grants, now, listErr := a.api.grants(ctx, a.subject)
+	grants, when, listErr := a.api.grants(ctx, a.subject)
 	targets := thatMayWork(grants)
 	switch {
 	case listErr != nil && len(targets) == 0:
@@ -337,11 +337,11 @@ func (a *app) revokeAll(ctx context.Context, yes bool) error {
 	case len(grants) == 0:
 		return fail(exitNotDone, "nothing was revoked: %q has no grants and never had one. Is the name right?", a.name)
 	case len(targets) == 0:
-		a.sayNoneActive(now)
+		a.sayNoneActive(when.covered)
 		return nil
 	}
 	if !yes {
-		a.table(a.errOut, targets, now)
+		a.table(a.errOut, targets, when.now)
 		answer, err := a.who.ask(ctx, fmt.Sprintf("\nRevoke %s of %s? Type yes: ", count(targets), a.name), false)
 		if answer = strings.ToLower(answer); err != nil || (answer != "yes" && answer != "y") {
 			return notAnswered("revoked", err)
@@ -374,7 +374,7 @@ func (a *app) revoke(ctx context.Context, targets []grant, all bool) error {
 	}
 
 	// Also after Ctrl-C: that is when it matters what was done.
-	grants, now, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
+	grants, when, listErr := a.api.grants(context.WithoutCancel(ctx), a.subject)
 	current := map[string]grant{}
 	for _, g := range grants {
 		current[g.ID] = g
@@ -406,9 +406,9 @@ func (a *app) revoke(ctx context.Context, targets []grant, all bool) error {
 	left := thatMayWork(grants)
 	if len(left) > 0 {
 		fmt.Fprintf(a.out, "\n%s still has %s:\n", a.name, count(left))
-		a.table(a.out, left, now)
+		a.table(a.out, left, when.now)
 	} else if listErr == nil && done {
-		a.sayNoneActive(now)
+		a.sayNoneActive(when.covered)
 	}
 	switch {
 	case listErr != nil && (all || !done):
@@ -429,10 +429,10 @@ func (a *app) report(state string, g grant, problem error) {
 	fmt.Fprintln(a.out)
 }
 
-// sayNoneActive does not say that there was none at that moment: it is right before the last look, and the last one may have been
-// revoked only after it.
-func (a *app) sayNoneActive(now time.Time) {
-	fmt.Fprintf(a.out, "%s had no active grant when this last looked. That covers every grant made until %s.\n", a.name, moment(now))
+// sayNoneActive does not say that there was none at the moment that it names: that is right before the last look, and the last one
+// may have been revoked only after it.
+func (a *app) sayNoneActive(covered time.Time) {
+	fmt.Fprintf(a.out, "%s had no active grant when this last looked. That covers every grant made until %s.\n", a.name, moment(covered))
 }
 
 func (a *app) find(grants []grant, id string) (grant, error) {
