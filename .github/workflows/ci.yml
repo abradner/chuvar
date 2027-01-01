@@ -67,6 +67,33 @@ jobs:
               - 'mise.toml'
               - '.github/workflows/ci.yml'
 
+  # Always runs, without `needs: changes`: it takes seconds, and a skipped job
+  # is not a passing job. It is no step of `changes` either, because a failure
+  # there would skip the backend and frontend jobs.
+  migrations:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      # The script fetches main itself, as it is now: the checkout has it as it
+      # was when the run was triggered, which a re-run does not change. On a
+      # push main already has the migration, so there it compares with main
+      # before the push.
+      - name: New migrations sort after the ones on main
+        env:
+          BASE: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            bin/migration-order --since "$BEFORE"
+          else
+            bin/migration-order "$BASE"
+          fi
+
+      - name: Test the check itself
+        run: bin/test-migration-order
+
   backend:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15

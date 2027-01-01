@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Tests bin/migration-order against throwaway git repositories. Needs no database.
+# Run: bin/test-migration-order
+#
+# The repositories stay in the temporary directory, about 11 MB a run.
+set -euo pipefail
+
+script=$(cd "$(dirname "$0")" && pwd)/migration-order
+dir=backend/internal/db/migrations
+
+# The machine's git settings, and a hook that runs this, stay out of it.
+unset "${!GIT_@}" GITHUB_ACTIONS
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/migration-order.XXXXXX")
+
+failed=0
+count=0
+cases=0
+
+# Migration numbers in the tests are days of January 2026.
+number() { printf '202601%02d000000' "$1"; }
+
+# add_up, add_down, add <repository> <day> <name>: write one file, or both.
+add_up() { echo "up $3" >"$1/$dir/$(number "$2")_$3.up.sql"; }
+add_down() { echo "down $3" >"$1/$dir/$(number "$2")_$3.down.sql"; }
+add() {
+  add_up "$@"
+  add_down "$@"
+}
+# renumber <repository> <day> <new day> <name>
+renumber() {
+  local direction
+  for direction in up down; do
+    mv "$1/$dir/$(number "$2")_$4.$direction.sql" "$1/$dir/$(number "$3")_$4.$direction.sql"
+  done
+}
+commit() { git -C "$1" add -A && git -C "$1" commit -q --allow-empty -m test; }
+new_repository() {
+  mkdir -p "$1"
+  git -C "$1" init -q -b main --template=
+}
+
+# main has the migrations of day 1 and day 10, and the clone is level with it.
+new_repository "$tmp/template/origin"
+mkdir -p "$tmp/template/origin/$dir"
+add "$tmp/template/origin" 1 init
+add "$tmp/template/origin" 10 newest
+commit "$tmp/template/origin"
+git clone -q --template= "$tmp/template/origin" "$tmp/template/work"
+
+# Each case gets its own pair: $origin has main checked out, $work a branch.
+begin() {
+  name=$1
+  cases=$((cases + 1))
+  pair=$tmp/$cases
+  cp -R "$tmp/template" "$pair"
+  origin=$pair/origin
+  work=$pair/work
+  git -C "$work" remote set-url origin "$origin"
+  git -C "$work" checkout -q -b feature
+}
+
+run() {
+  code=0
+  output=$(cd "$work" && "$script" "$@" 2>&1) || code=$?
+  count=$((count + 1))
+}
+report() {
+  echo "FAIL: $name: $1" >&2
+  printf '%s\n' "$output" | sed 's/^/    /' >&2
+  failed=1
+}
+passes() {
+  run "$@"
+  [ "$code" -eq 0 ] || report "should pass, but exited with $code"
+}
+# refused <text the message must have> [<argument>...]
+refused() {
+  local text=$1
+  shift
+  run "$@"
+  if [ "$code" -ne 1 ]; then
+    report "should be refused, but exited with $code"
+  elif [[ $output != *"$text"* ]]; then
+    report "should say: $text"
+  fi
+}
+
+after_10="doesn't sort after $(number 10), the newest migration on main."
+
+begin "nothing new"
+passes
+
+begin "a later migration, before and after the commit"
+add "$work" 11 later
+passes
+[[ $output == *"$(number 11)_later.up.sql"* ]] || report "should name the new migration"
+commit "$work"
+passes
+
+begin "an earlier migration, before and after the commit"
+add "$work" 9 earlier
+refused "$(number 9)_earlier.up.sql $after_10"
+commit "$work"
+refused "$(number 9)_earlier.up.sql $after_10"
+
+begin "in CI, a refusal is an annotation"
+add "$work" 9 earlier
+export GITHUB_ACTIONS=true
+refused "::error::$(number 9)_earlier.up.sql $after_10"
+unset GITHUB_ACTIONS
+
+begin "main moves on after the branch was cut"
+add "$work" 11 mine
+commit "$work"
+passes
+add "$origin" 12 theirs
+commit "$origin"
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 12)"
+
+begin "main moves on, but the branch is still later"
+add "$work" 13 mine
+commit "$work"
+add "$origin" 12 theirs
+commit "$origin"
+passes
+
+begin "a tag called main isn't main"
+git -C "$origin" tag main
+add "$origin" 12 theirs
+commit "$origin"
+add "$work" 11 mine
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 12)"
+
+begin "main got the same number after the branch was cut"
+add "$work" 11 mine
+add "$origin" 11 theirs
+commit "$origin"
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 11)"
+
+begin "the same number twice in one tree"
+add "$work" 11 one
+add "$work" 11 two
+refused "Two up files have the number $(number 11)"
+
+begin "two new migrations, both later"
+add "$work" 11 one
+add "$work" 12 two
+passes
+
+begin "two new migrations, one of them earlier"
+add "$work" 9 one
+add "$work" 12 two
+refused "$(number 9)_one.up.sql $after_10"
+[[ $output != *_two* ]] || report "should not complain about the later one"
+
+begin "a stacked branch, after its base"
+git -C "$origin" checkout -q -b base
+add "$origin" 12 base
+commit "$origin"
+add "$work" 12 base
+add "$work" 13 mine
+passes base
+
+begin "a stacked branch, before its base but after main"
+git -C "$origin" checkout -q -b base
+add "$origin" 12 base
+commit "$origin"
+add "$work" 12 base
+add "$work" 11 mine
+passes
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 12), the newest migration on base." base
+
+begin "a stacked branch whose base main has overtaken"
+git -C "$origin" checkout -q -b base
+add "$origin" 11 base
+commit "$origin"
+git -C "$origin" checkout -q main
+add "$origin" 12 theirs
+commit "$origin"
+add "$work" 11 base
+add "$work" 13 mine
+refused "$(number 11)_base.up.sql doesn't sort after $(number 12), the newest migration on main." base
+
+begin "a stacked branch that has merged a newer main than its base"
+git -C "$origin" checkout -q -b base
+add "$origin" 12 base
+commit "$origin"
+git -C "$origin" checkout -q main
+add "$origin" 11 theirs
+commit "$origin"
+add "$work" 11 theirs
+add "$work" 12 base
+add "$work" 13 mine
+passes base
+
+begin "a base branch that is gone"
+refused "Can't fetch base from origin" base
+
+begin "up without down, and the down file later"
+add_up "$work" 11 alone
+passes
+add_up "$origin" 11 alone
+commit "$origin"
+add_down "$work" 11 alone
+passes
+
+begin "down without up"
+add_down "$work" 11 alone
+refused "$(number 11)_alone.down.sql has no up file"
+
+begin "the up file for a number that main has only the down file of"
+add_down "$origin" 11 alone
+commit "$origin"
+add "$work" 11 alone
+refused "$(number 11)_alone.up.sql doesn't sort after $(number 11)"
+
+begin "editing a merged migration, or not having it, is left to review"
+echo edited >"$work/$dir/$(number 1)_init.up.sql"
+add "$origin" 11 theirs
+commit "$origin"
+passes
+
+begin "a tree with an old copy of main, as in a re-run"
+renumber "$origin" 10 11 newest
+commit "$origin"
+refused "in CI push again"
+
+begin "a merged migration renamed to a later number"
+renumber "$work" 10 11 newest
+passes
+
+begin "a merged migration renamed to an earlier number"
+renumber "$work" 10 9 newest
+refused "$(number 9)_newest.up.sql $after_10"
+
+begin "files that aren't migrations"
+echo text >"$work/$dir/README.md"
+echo text >"$work/$dir/$(number 9)_notes.up.txt"
+echo text >"$work/$(number 9)_elsewhere.up.sql"
+passes
+
+for file in "$(number 11)_x.sql" "$(number 11)-x.up.sql" x.up.sql 20260111_x.up.sql "$(number 11)0_x.up.sql" ".$(number 11)_x.up.sql"; do
+  begin "a name that isn't a migration's: $file"
+  echo text >"$work/$dir/$file"
+  refused "$file isn't named"
+done
+
+for bad in 20260230000000 20261301000000 20260111240000 20260111006000 20260111000060 99999999999999; do
+  begin "a number that isn't a date and time: $bad"
+  echo up >"$work/$dir/${bad}_x.up.sql"
+  refused "${bad}_x.up.sql needs a real date and time"
+done
+
+# hours_from_now <hours>, with BSD's date or GNU's.
+hours_from_now() { date -u -v+"$1"H +%Y%m%d%H%M%S 2>/dev/null || date -u -d "+$1 hours" +%Y%m%d%H%M%S; }
+
+begin "a number less than a day ahead"
+echo up >"$work/$dir/$(hours_from_now 23)_x.up.sql"
+passes
+
+begin "a number more than a day ahead"
+ahead=$(hours_from_now 25)
+echo up >"$work/$dir/${ahead}_x.up.sql"
+refused "${ahead}_x.up.sql needs a real date and time"
+before=$(git -C "$origin" rev-parse main)
+refused "${ahead}_x.up.sql needs a real date and time" --since "$before"
+
+begin "a number on main that is too far ahead is main's to repair"
+echo up >"$origin/$dir/${ahead}_x.up.sql"
+commit "$origin"
+echo up >"$work/$dir/${ahead}_x.up.sql"
+passes
+
+begin "numbers are compared as numbers, not as text"
+echo up >"$origin/$dir/9_old.up.sql"
+commit "$origin"
+add "$work" 11 mine
+passes
+echo up >"$origin/$dir/$(number 1)0_long.up.sql"
+commit "$origin"
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 1)0"
+
+begin "a name with a letter outside ASCII, on both sides"
+add "$origin" 9 größe
+commit "$origin"
+add "$work" 9 größe
+passes
+
+begin "a shallow clone, like the one in CI"
+work=$pair/shallow
+git clone -q --depth=1 --template= "file://$origin" "$work"
+add "$work" 11 mine
+passes
+add "$origin" 12 theirs
+commit "$origin"
+refused "$(number 11)_mine.up.sql doesn't sort after $(number 12)"
+[ "$(git -C "$work" rev-list --count FETCH_HEAD)" = 1 ] || report "should fetch only the tip"
+
+begin "a full clone stays full"
+git -C "$work" remote set-url origin "file://$origin"
+commit "$origin"
+passes
+[ "$(git -C "$work" rev-parse --is-shallow-repository)" = false ] || report "has cut off the clone's history"
+
+begin "a push to main, compared with main before it"
+before=$(git -C "$origin" rev-parse main)
+add "$origin" 11 later
+commit "$origin"
+git -C "$work" pull -q origin main
+passes --since "$before"
+before=$(git -C "$origin" rev-parse main)
+add "$origin" 9 earlier
+commit "$origin"
+git -C "$work" pull -q origin main
+passes
+refused "$(number 9)_earlier.up.sql doesn't sort after $(number 11), the newest migration on main before this push." --since "$before"
+refused "Can't fetch main before this push" --since 0000000000000000000000000000000000000000
+
+begin "origin can't be reached"
+git -C "$work" remote set-url origin "$tmp/nowhere"
+refused "Can't fetch main from origin"
+
+begin "no migrations in the working tree"
+work=$pair/empty
+new_repository "$work"
+git -C "$work" remote add origin "$origin"
+refused "No migrations in $dir."
+mkdir -p "$work/$dir"
+refused "No migrations in $dir."
+
+begin "no migrations on main"
+new_repository "$pair/empty"
+commit "$pair/empty"
+git -C "$work" remote set-url origin "$pair/empty"
+refused "There is no $dir on main"
+mkdir -p "$pair/empty/$dir"
+echo text >"$pair/empty/$dir/README.md"
+commit "$pair/empty"
+refused "No migrations in $dir on main"
+
+begin "from a subdirectory"
+add "$work" 9 earlier
+work=$work/backend
+refused "$(number 9)_earlier.up.sql $after_10"
+
+begin "arguments it doesn't know"
+for arguments in --since "--since a b" --sinse "main base"; do
+  # shellcheck disable=SC2086 # split on purpose
+  run $arguments
+  [ "$code" -eq 2 ] || report "'$arguments' should be a usage error, but exited with $code"
+done
+run --since ""
+[ "$code" -eq 2 ] || report "--since with an empty commit should be a usage error, but exited with $code"
+
+begin "an empty base branch means main"
+add "$work" 9 earlier
+refused "$(number 9)_earlier.up.sql $after_10" ""
+
+if [ "$failed" -ne 0 ]; then exit 1; fi
+echo "bin/migration-order: $cases cases, $count runs, all as expected."
