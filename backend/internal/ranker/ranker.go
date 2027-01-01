@@ -362,9 +362,10 @@ type Match struct {
 // Nearest compares a new fact with the given ones by embedding, whatever the caller
 // may see of them: what it may learn of the result is for the store to decide. ok is
 // false if none of them has an embedding. Of several at the same distance, one with
-// the same content wins, then the highest id.
-func (r *Ranker) Nearest(ctx context.Context, content string, embedding []float32, ids []string, fetch Fetch) (match Match, ok bool, err error) {
-	facts, err := r.get(ctx, len(ids), func(i int) string { return ids[i] }, fetch)
+// the same content wins if the caller may see its content, and otherwise the highest
+// id. So which one wins never depends on content that the caller may not see.
+func (r *Ranker) Nearest(ctx context.Context, content string, embedding []float32, given []Given, fetch Fetch) (match Match, ok bool, err error) {
+	facts, err := r.get(ctx, len(given), func(i int) string { return given[i].ID }, fetch)
 	if err != nil {
 		return Match{}, false, err
 	}
@@ -377,21 +378,22 @@ func (r *Ranker) Nearest(ctx context.Context, content string, embedding []float3
 			continue
 		}
 		m := Match{At: i, SameContent: f.content == content, Distance: 1 - float64(product(f.direction, direction))}
-		if !ok || nearer(m, match, ids) {
+		if !ok || nearer(m, match, given) {
 			match, ok = m, true
 		}
 	}
 	return match, ok, nil
 }
 
-func nearer(a, b Match, ids []string) bool {
+func nearer(a, b Match, given []Given) bool {
 	if a.Distance != b.Distance {
 		return a.Distance < b.Distance
 	}
-	if a.SameContent != b.SameContent {
-		return a.SameContent
+	seen := func(m Match) bool { return m.SameContent && !given[m.At].SummaryOnly }
+	if seen(a) != seen(b) {
+		return seen(a)
 	}
-	return ids[a.At] > ids[b.At]
+	return given[a.At].ID > given[b.At].ID
 }
 
 // AnyWithContent reports whether one of the given facts has exactly this content.

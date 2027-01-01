@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/abradner/chuvar/backend/internal/ranker"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
@@ -21,6 +22,10 @@ type Store struct {
 	// than falling back to plaintext; see VerifyReviewerTOTP and seal.
 	keys Keys
 
+	// facts are the decrypted facts that search and the duplicate checks compare.
+	// Only what has been committed goes in.
+	facts *ranker.Ranker
+
 	// codes limits wrong one-time codes, assertions only how many failed ones are recorded.
 	codes, assertions *attempts
 }
@@ -29,7 +34,7 @@ type Store struct {
 // columns will refuse to run — deliberately, since the alternative to sealing
 // is storing the secret in the clear.
 func New(pool *pgxpool.Pool) *Store {
-	s := &Store{pool: pool, q: sqlcgen.New(pool)}
+	s := &Store{pool: pool, q: sqlcgen.New(pool), facts: ranker.New(embeddingDim)}
 	s.codes, s.assertions = s.newAttempts("code"), s.newAttempts("passkey")
 	return s
 }
@@ -49,18 +54,21 @@ func NewSealed(pool *pgxpool.Pool, keys Keys) *Store {
 // know how embeddings are produced.
 const embeddingDim = 384
 
-// toVectorParam converts an embedding into a query parameter: nil (SQL NULL) for
-// an empty embedding — the degraded no-embedder mode already handled elsewhere in
-// this package (see findDedupeCandidate) — or a pgvector.Vector for a correctly-
-// sized one. A non-empty embedding of the wrong dimension is a caller bug and gets
-// a clear error here rather than reaching Postgres as a confusing dimension-
-// mismatch failure from the vector column/operator.
-func toVectorParam(embedding []float32) (*pgvector.Vector, error) {
-	if len(embedding) == 0 {
-		return nil, nil
+// checkEmbedding refuses an embedding of the wrong size. An empty one is allowed: that
+// is the degraded mode without an embedder.
+func checkEmbedding(embedding []float32) error {
+	if len(embedding) != 0 && len(embedding) != embeddingDim {
+		return fmt.Errorf("store: embedding has %d dimensions, want %d", len(embedding), embeddingDim)
 	}
-	if len(embedding) != embeddingDim {
-		return nil, fmt.Errorf("store: embedding has %d dimensions, want %d", len(embedding), embeddingDim)
+	return nil
+}
+
+// toVectorParam converts an embedding into a query parameter: nil (SQL NULL) for
+// an empty embedding or a pgvector.Vector for a correctly-sized one. Only writing
+// the readable column of a new fact needs it.
+func toVectorParam(embedding []float32) (*pgvector.Vector, error) {
+	if err := checkEmbedding(embedding); err != nil || len(embedding) == 0 {
+		return nil, err
 	}
 	v := pgvector.NewVector(embedding)
 	return &v, nil

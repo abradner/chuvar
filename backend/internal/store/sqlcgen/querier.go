@@ -51,18 +51,6 @@ type Querier interface {
 	// For attempts: how long ago each wrong second factor of this token was, the newest first. apiserver's role can add an entry with any
 	// date. One from the future would keep the token waiting until then, or not at all.
 	FailedFactorAges(ctx context.Context, arg FailedFactorAgesParams) ([]float64, error)
-	// embedding_1/embedding_2 are the same repeated-named-param workaround used
-	// elsewhere in this migration (see facts.sql's SearchFacts) — bound to the
-	// identical value at the call site.
-	//
-	// scopes is the candidate's own fact_scopes tags, same array_agg subquery
-	// shape as GetFact/SearchFacts (facts.sql) — the caller (store.
-	// findDedupeCandidate) needs them to run effectiveDepth over the match, the
-	// same disclosure-projection rule facts.go's SearchFacts already applies on
-	// the read path. Without this, ProposeDiff's dedupe response can only be
-	// scope-filtered, not depth-filtered, against a candidate it isn't allowed to
-	// fully read — see store.disclosureForProposer's doc comment (issue #83).
-	FindDedupeCandidate(ctx context.Context, arg FindDedupeCandidateParams) (FindDedupeCandidateRow, error)
 	// A regressed sign counter is treated as a clone signal and fails closed by
 	// revoking the credential in the same statement that flags it — a warning
 	// left live would mean the same possibly-cloned key keeps passing this gate
@@ -71,8 +59,19 @@ type Querier interface {
 	FlagWebAuthnCredentialCloneWarning(ctx context.Context, id string) error
 	GetDataKey(ctx context.Context, purpose string) (DataKey, error)
 	GetFact(ctx context.Context, id string) (GetFactRow, error)
+	// What search returns about a fact besides its text and scopes. The ids come from
+	// PermittedFacts, on the same snapshot (store.SearchFacts). Without that, a fact that
+	// was replaced since then is left out here: the one that replaced it can be outside
+	// the caller's grants, and superseded_by would name it.
+	// LEFT JOIN, not JOIN: source_staged_diff_id is NOT NULL and FK-enforced today,
+	// so this always matches, but a provenance projection shouldn't be able to drop
+	// an otherwise-visible fact from the result set if that ever changes.
+	GetFactDetails(ctx context.Context, ids []string) ([]GetFactDetailsRow, error)
 	GetGrantRequest(ctx context.Context, id string) (GrantRequest, error)
 	GetReviewerTOTPSecret(ctx context.Context, id string) (GetReviewerTOTPSecretRow, error)
+	// has_summary and has_embedding tell a sealed copy that is gone from one that never was.
+	// They go when the readable columns do, and need something in their place then.
+	GetSealedFacts(ctx context.Context, ids []string) ([]GetSealedFactsRow, error)
 	GetSigningPolicy(ctx context.Context, repo string) (SigningPolicy, error)
 	GetStagedDiff(ctx context.Context, id string) (StagedDiff, error)
 	// depth IS NOT NULL is implied by kind = 'memory' (the grants_kind_depth_pairing
@@ -84,11 +83,6 @@ type Querier interface {
 	// authorizing memory reads/writes over the same scope string — see
 	// store.GrantedScopes' doc comment.
 	GrantedScopes(ctx context.Context, subject string) ([]string, error)
-	// Two distinct named params bound to the identical exclude-fact-ID value at the
-	// call site (see staged_diffs.go) — sqlc's parser doesn't handle referencing the
-	// same named param twice cleanly in this position (same issue worked around in
-	// facts.sql's SearchFacts).
-	HasActiveDuplicateContent(ctx context.Context, arg HasActiveDuplicateContentParams) (bool, error)
 	// Whether id is still the data key for purpose. It stays so until the caller's
 	// transaction ends: FOR SHARE makes ReplaceDataKey wait, and the reverse.
 	HoldDataKey(ctx context.Context, arg HoldDataKeyParams) (string, error)
@@ -134,9 +128,11 @@ type Querier interface {
 	// For Store.KeysReplacedWith.
 	KeysReplacedWith(ctx context.Context, custodyKey string) (bool, error)
 	ListAgentTokens(ctx context.Context) ([]ListAgentTokensRow, error)
+	ListCurrentFactIDs(ctx context.Context, besides *string) ([]string, error)
 	ListDataKeys(ctx context.Context) ([]DataKey, error)
 	ListDiffsToCheck(ctx context.Context, arg ListDiffsToCheckParams) ([]ListDiffsToCheckRow, error)
 	ListFactsToCheck(ctx context.Context, arg ListFactsToCheckParams) ([]ListFactsToCheckRow, error)
+	ListFactsToLoad(ctx context.Context, arg ListFactsToLoadParams) ([]ListFactsToLoadRow, error)
 	ListGrantRequests(ctx context.Context, status string) ([]GrantRequest, error)
 	// Explicit-bound variant of ListGrantRequests for the /api/events SSE poll
 	// loop, same rationale as staged_diffs.sql's ListStagedDiffsBounded. The REST
@@ -236,6 +232,19 @@ type Querier interface {
 	LookupActiveAgentToken(ctx context.Context, tokenHash []byte) (LookupActiveAgentTokenRow, error)
 	LookupActiveReviewerToken(ctx context.Context, tokenHash []byte) (LookupActiveReviewerTokenRow, error)
 	MarkDiffCommitted(ctx context.Context, arg MarkDiffCommittedParams) error
+	// Which facts a caller may see something of. Search and the duplicate check of a
+	// proposal both start here, and rank nothing else (internal/ranker). It is the only
+	// thing that decides it, apart from FactVisibleToScopes (staged_diffs.sql), which
+	// asks the same about one fact.
+	//
+	// A fact qualifies only if EVERY one of its scope tags is covered by some granted
+	// scope (intersection semantics, matches internal/scope.Satisfied): no fact_scopes
+	// row may exist that isn't covered by an exact match or a dotted-ancestor prefix
+	// match.
+	//
+	// The tags come in a fixed order. Without one it depends on how Postgres runs the
+	// query, and that can change with facts that the caller must not notice.
+	PermittedFacts(ctx context.Context, arg PermittedFactsParams) ([]PermittedFactsRow, error)
 	RejectDiff(ctx context.Context, arg RejectDiffParams) (int64, error)
 	// Only a currently-active grant (not revoked, not already past its expiry) can
 	// be renewed — zero rows affected (surfaced by sqlc as pgx.ErrNoRows for a
@@ -278,10 +287,6 @@ type Querier interface {
 	SealDiffRow(ctx context.Context, arg SealDiffRowParams) (int64, error)
 	SealFactRow(ctx context.Context, arg SealFactRowParams) (int64, error)
 	SealGrantRequestRow(ctx context.Context, arg SealGrantRequestRowParams) (int64, error)
-	// LEFT JOIN, not JOIN: source_staged_diff_id is NOT NULL and FK-enforced today,
-	// so this always matches, but a provenance projection shouldn't be able to drop
-	// an otherwise-visible fact from the result set if that ever changes.
-	SearchFacts(ctx context.Context, arg SearchFactsParams) ([]SearchFactsRow, error)
 	// Idempotent set-once: the first enrollment inserts the singleton row, every
 	// later one conflicts on the pinned primary key and does nothing — latched_at
 	// is never re-stamped, and no second row is ever created. Deliberately never

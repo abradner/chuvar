@@ -10,6 +10,7 @@ vi.mock("./api/client", async () => {
     ...actual,
     api: {
       listStagedDiffs: vi.fn(),
+      getSummaries: vi.fn().mockResolvedValue({ written: true, facts_without: 0 }),
       listGrants: vi.fn(),
       listGrantRequests: vi.fn(),
       listTokens: vi.fn(),

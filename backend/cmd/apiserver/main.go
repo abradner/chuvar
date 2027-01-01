@@ -271,7 +271,8 @@ func newWebAuthn(allowedOrigin string) (*webauthn.WebAuthn, error) {
 
 // openSealedStore opens the vault with the custody key and returns a Store that
 // can read and write sealed columns. Before that it seals the rows it finds
-// without a sealed copy, and checks every copy it finds.
+// without a sealed copy, checks every copy it finds, and loads the facts for search.
+// If any of that fails, apiserver does not start.
 //
 // Note which binary this lives in. apiserver is the only long-running process
 // that verifies TOTP codes and writes facts, so it is the only one that needs the
@@ -318,7 +319,23 @@ func openSealedStore(ctx context.Context, pool *pgxpool.Pool, t *tripwire) (*sto
 		keys.Destroy()
 		return nil, err
 	}
+	if err := loadFacts(ctx, st); err != nil {
+		keys.Destroy()
+		return nil, err
+	}
 	return st, nil
+}
+
+// loadFacts fills the memory that search runs in. Like sealOlderRows it logs counts only.
+func loadFacts(ctx context.Context, st *store.Store) error {
+	start := time.Now()
+	report, err := st.LoadFacts(ctx)
+	if err != nil {
+		return fmt.Errorf("apiserver: %w", err)
+	}
+	slog.Info("apiserver: facts loaded for search", "opened", report.Opened, "held", report.Held,
+		"took", time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 // sealOlderRows runs before anything is served. The counts are all it logs.

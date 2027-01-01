@@ -43,7 +43,7 @@ need driving it.
 | Language (backend) | Go 1.26 | Managed via `mise` |
 | Language (frontend) | TypeScript + React | Vite, no meta-framework needed at this scale. Bun as runtime + package manager. |
 | Database | PostgreSQL + pgvector | Sole canonical store — facts, scopes, grants, audit log, embeddings, all transactionally atomic. Local dev via `docker-compose.yml`. **No dedicated vector DB as source of truth in CE** — see §3.2. |
-| Data access | [sqlc](https://sqlc.dev), `pgx/v5` | `internal/store` — hand-written SQL in `queries/*.sql`, typed Go generated into `sqlcgen/`. Chosen over an ORM specifically to keep the hand-tuned queries (RRF fusion, scope-visibility CTEs) under our control. |
+| Data access | [sqlc](https://sqlc.dev), `pgx/v5` | `internal/store` — hand-written SQL in `queries/*.sql`, typed Go generated into `sqlcgen/`. Chosen over an ORM specifically to keep the hand-tuned queries (above all the ones that decide which scopes cover a fact) under our control. |
 | MCP transport | `modelcontextprotocol/go-sdk` | stdio for v0 |
 | Write path | Postgres-backed staged-diff state machine | Temporal is the intended long-term engine for the bouncer pipeline (see `docs/architecture.md`) but is deliberately deferred — don't stand up a Temporal cluster for v0 work, see §3.3 |
 | Testing | Go: stdlib `testing` + `testify/require` where assertions get noisy. TS: Vitest + React Testing Library. | |
@@ -87,14 +87,24 @@ project we studied skips this gate, and it's our actual differentiator, not inci
 ### 3.2 Postgres + pgvector Is the Only Source of Truth (in CE)
 Don't add a dependency on an external vector DB (Pinecone, Qdrant, etc.) as anything other than
 an optional pluggable `RetrievalBackend` implementation behind an interface — CE must run on
-vanilla Postgres. When writing retrieval queries: **scope-filter in the `WHERE` clause before
+vanilla Postgres. When working on retrieval: **scope-filter in the `WHERE` clause before
 ranking**, never after. This is a security property (ungranted facts must never enter the
 candidate set), not just a performance detail — a competitor's rewrite (CaviraOSS/OpenMemory,
 see `docs/architecture.md`) regressed exactly this property when delegating to an external vector store as a
 cautionary tale. The invariant is *scope-filter before ranking wherever ranking happens* — it is
-not a property of SQL. If/when the retrieval engine moves into service memory (the sealed-vault
-direction, §3.5), the invariant moves with it: filter the candidate set by granted scopes before
-scoring, same rule, new layer.
+not a property of SQL. Ranking happens in `apiserver`'s memory (`internal/ranker`), over decrypted
+facts. Postgres still decides which facts are permitted (`PermittedFacts` in `queries/facts.sql`),
+and the ranker is given only those ids. Three rules follow:
+
+- Nothing in `internal/ranker` may look at a fact that it was not given, not even to count it. Every
+  statistic, such as how rare a word is, comes from the given facts.
+- A fact is ranked only by what the caller may see of it. At "summary" depth that is the summary,
+  not the content and not its vector. Without a summary it can't be found there.
+- Search and the duplicate checks send no query text, content or vector to Postgres, and work on the
+  sealed copies of facts. Of the readable columns they only ask whether one is empty.
+
+The duplicate check at approval (`commitDiff`) is for the reviewer and looks at every current fact
+on purpose.
 
 ### 3.3 Bouncer Pipeline Is Stubbed for v0 — Interface, Not Hardcoded
 `ingest → classify → dedupe → stage → approve → commit` is real code today, running as a plain
@@ -118,8 +128,9 @@ because it must remain SQL-enforceable. The mechanism was settled 2026-12-22 (`d
 `staged_diffs.content` and `grant_requests.justification` are readable columns today, and `embed.Stub{}` vectors are derived from an
 unkeyed hash of the content, so they count as content too. Each now has a sealed copy beside it
 (the `_enc` columns, written through `internal/store/sealed.go`). `apiserver` seals older rows
-when it starts, and refuses to start if a copy does not match its readable column. Nothing else
-reads the copies yet. Name a new sealed column `*_enc`, give it `SET STATISTICS 0`, or `ANALYZE`
+when it starts, and refuses to start if a copy does not match its readable column. Then it opens all
+facts from the copies and keeps them in memory, which is where search and the duplicate checks run
+(§3.2). These no longer read the readable columns of `facts`; the review pages still do. Name a new sealed column `*_enc`, give it `SET STATISTICS 0`, or `ANALYZE`
 keeps copies of its values, and add it to `eachSealedValue` (`internal/store/replace_keys.go`), or
 `vault replace-keys` would lose what is in it. A new table goes into `sealedTables`
 (`internal/db/rewrite_keys.go`) too. Tests look for columns of that name that lack any of these. Finishing this (issue #85) gates the real embedder: no

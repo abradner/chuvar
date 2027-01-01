@@ -150,11 +150,20 @@ truth:**
   proprietary managed cloud — that would contradict both the open-core model
   and the privacy/portability pitch itself.
 
-**Retrieval** is hybrid: `tsvector` keyword search fused with pgvector
-cosine similarity via Reciprocal Rank Fusion (RRF) — roughly a hundred lines
-of SQL, no external dependency. **Scope filtering happens in the `WHERE`
-clause, before ranking, on every query that touches candidate facts** —
-ungranted facts must never enter the candidate set. This is stated as a
+**Retrieval** is hybrid: keyword ranking (BM25 with an English stemmer) fused
+with cosine similarity via Reciprocal Rank Fusion (RRF). It runs in
+`apiserver`'s memory (`internal/ranker`) over the decrypted facts, which are
+opened from their sealed copies when `apiserver` starts. **Scope filtering
+happens in Postgres, in a `WHERE` clause, before ranking**: one query returns
+the ids of the facts that the caller's grants permit, and the ranker is given
+only those. How rare a word is, how long a fact is on average, and how many
+there are is counted over those facts alone, or hidden facts could change the
+order of visible ones. Each fact is ranked by what the caller may see of it: at
+"summary" depth by its summary only, neither by its content nor by the vector
+made from it. A fact without a summary can't be found at that depth. Neither
+the query nor its vector is sent to Postgres.
+
+Ungranted facts must never enter the candidate set. This is stated as a
 security property, not a performance detail, because of what it defends
 against: a query whose result — even just a rank or a verdict, not the raw
 content — can otherwise be used as an oracle for facts a caller was never
@@ -164,7 +173,9 @@ a related oracle-style leak Chuvar's own second-round review found in its
 *own* dedupe path — filter-before-rank is a rule about every ranking site,
 not a property that happens to hold for one endpoint.)
 
-**ParadeDB / BM25 extensions — investigated, not adopted (for now).**
+**ParadeDB / BM25 extensions — investigated, not adopted (for now).** *(Written when
+the ranking still ran in SQL. Since 2027-01-02 BM25 runs in memory, without an
+extension.)*
 ParadeDB's `pg_search` brings true BM25 (via Tantivy) into Postgres and is
 the standard recommendation once an application needs first-class hybrid
 search at scale. It wasn't adopted, for four reasons:
@@ -188,16 +199,15 @@ which isn't expected, since quality here is dominated by how well the
 bouncer writes facts in the first place, not by ranking cleverness.
 
 **The open-core seam** is a `RetrievalBackend` interface. Community Edition
-ships vanilla `pgvector` + `tsvector` + RRF, zero exotic dependencies, and
-runs anywhere Postgres does, including a self-hosted box. Paid tiers can
+ships BM25 + cosine similarity + RRF in Go, zero exotic dependencies, and
+runs anywhere Postgres with `pgvector` does, including a self-hosted box. Paid tiers can
 plug in ParadeDB, `pg_textsearch`, Qdrant, or a managed vector store behind
 that same interface if a real workload ever justifies it — without CE ever
 depending on any of them.
 
-*Superseded in part, 2026-12-22:* sealing content at rest moves ranking out of
-SQL and into `apiserver`'s memory, with BM25 in place of `tsvector`. Postgres
-stays the only source of truth and the scope filter stays in SQL, ahead of
-ranking. The SQL retrieval described above is what runs until that ships. See
+*Changed 2027-01-02:* until then the ranking ran in SQL (`tsvector` and
+`pgvector`), over readable columns. Those columns are still written, but search
+no longer reads them. Postgres stays the only source of truth. See
 [decisions.md](decisions.md).
 
 **Agentic layer:** a deterministic stub with no sense of meaning stands in
@@ -277,7 +287,7 @@ i.e., filter *after* rank. That's precisely the anti-pattern the
 decision above exists to avoid, observed as a live property of the closest
 comparable codebase — not a hypothetical risk. Separately, CaviraOSS's
 retrieval is vector-OR-substring-ILIKE, not a true fused-rank hybrid; Chuvar's
-`tsvector` + cosine + RRF is a genuine improvement over the strongest prior
+keyword ranking + cosine + RRF is a genuine improvement over the strongest prior
 art found, not just parity with it.
 
 **Schema and provenance patterns adopted into the Postgres design:**

@@ -27,6 +27,80 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2027-01-02 — Search ranks in memory, and only by what the caller may see
+
+**Search and both duplicate checks run in `apiserver`'s memory, over facts opened from their sealed copies. Postgres still decides which facts
+a caller may see, and the ranker gets only those. At "summary" depth a fact is ranked by its summary alone.**
+
+**Context.** This is point 7 of the sealed-vault entry of 2026-12-22. As long as search needed the readable columns, they could not be dropped.
+They are still there and still written: dropping them is a later change.
+
+**What was decided.**
+- *One query returns the permitted ids*, and search and the duplicate check of a proposal both use it. `FactVisibleToScopes` asks the same about
+  one fact, and a test compares the two.
+- *Every number in the ranking comes from the permitted facts*: how rare a word is, how long a fact is on average, how many there are. Over all
+  facts they would be better numbers, but then a hidden fact could swap two visible ones. There is no table of all words either, because a
+  query with a word from a hidden fact would take another path through it.
+- *A fact is ranked by what the caller may see of it.* At "facts" and "full" depth that is the content and its vector. At "summary" it is the
+  summary, and nothing else, because whether and where a fact is found says something about the words that found it. A fact without a
+  summary can't be found at that depth.
+- *A placeholder is no summary.* The stand-in summarizer wrote one for every fact. It writes nothing now, and the old ones are ignored.
+  The reviewer sees beside each proposal that the fact will have no summary.
+- *A permitted fact that is not in memory is fetched, or the search fails.* It is never left out in silence.
+- *One search reads one snapshot of the database.* It asks Postgres several times. A fact that is replaced in between would otherwise be
+  missing from the answer, together with the one that replaced it.
+- *An agent with a grant at "summary" depth is told with every result, also an empty one,* that a fact that it may see only as a summary can't be found without one. The sentence is always
+  the same and depends only on the grants, so it says nothing about what is stored.
+- *A fact goes into memory after the commit of its approval*, so that one that was rolled back is never there.
+- *`apiserver` does not start* if a fact lacks a sealed copy or has one that does not open. If that happens while it runs, searches stay complete as long as
+  the fact is in memory. The next start refuses, unless someone cleared all copies of the row: then it makes new ones, and logs how many. A search that has to fetch such a fact fails. A missing
+  summary or vector is told from one that never was by asking Postgres whether the readable column is empty. So it is not noticed if
+  someone clears both, and dropping the readable columns needs another way to tell. This includes facts that have been replaced, although
+  search never needs them.
+- *Words are compared with BM25 (k1 = 1.2, b = 0.75)* after the Snowball English stemmer, with the stop words of Postgres. Every word of the query has to be in the
+  fact, as before. The stemmer is a dependency (`blevesearch/snowballstem`), because it is the generated code of the Snowball project. Postgres has a
+  later version, and the one rule that made a difference ("added" becomes "add", not "ad") is added here. A stemmer written by hand would have to be
+  proven equal to all of it.
+- *An approval compares the sealed text of the proposal with the readable one* that the reviewer saw, and refuses if they differ.
+
+**How it differs from the ranking in SQL.** A test runs both on the same facts. For words as they are written, both find the same facts. The order
+can differ. `ts_rank` counts how often a word is in the fact, and favours words that stand close together. BM25 sets the number against the length of
+the fact, and a rare word counts for more. In the test that changes the order for five queries, each time because of the length: a short fact with
+the word once comes before a long one that repeats it.
+Of 235,976 words of an English word list all but two become the same terms as in Postgres; the two are names with a hyphen. Addresses, host names and words with hyphens are split into their parts now, so a part finds the fact too. The other way round, `https` in front of an address, and what stands between angle brackets, now count as words of the
+query, and a fact without them is not found. Postgres left them out.
+
+**Measured** with 100,000 facts and 384-number vectors, on a Mac that did a few other things at the same time:
+
+| | Time (median) | Processor time in `apiserver` |
+|---|---|---|
+| Loading at the start | 2.7 s | 1.9 s |
+| Search, all facts permitted | 0.29 s | 0.15 s |
+| Search, 1,000 facts permitted | 0.04 s | 0.003 s |
+| The SQL ranking before, all facts permitted | 0.61 s | |
+| Duplicate check of a proposal, all facts permitted | 0.22 s | 0.09 s |
+| Proposing and approving 20 facts | 0.44 s | 0.35 s |
+
+The facts take 223 MB of memory. Most of the time of a search is the scope filter in Postgres (0.19 s with all facts permitted).
+`TestScale_HundredThousandFacts` measures this again.
+
+**Rejected alternatives.**
+- *An index over all words* (from a word to its facts) would be faster for a caller who may see nearly everything. Its work would depend on hidden
+  facts.
+- *Holding facts per scope.* That would be a second copy of the rule which scope covers which.
+- *A new field in the list of proposals* for the missing summary. It is the same for each of them, so a route of its own says it once
+  (`GET /api/summaries`).
+
+**Accepted costs.**
+- All current facts are in `apiserver`'s memory in readable form, and it can reach swap.
+- Each start opens every fact twice: once to compare it with its readable columns, once to load it. The first goes away with those columns.
+- Each approval lists the ids of all current facts, for the check that no other fact has the same text.
+- "summary" depth finds nothing until there is a real summarizer.
+
+**Status:** standing; completes point 7 of the sealed-vault entry of 2026-12-22. Tracked in issue #85.
+
+---
+
 ## 2027-01-01 — A one-time code works once
 
 **The database keeps the half-minute step of the last code that each device used. That code, and any earlier one, is refused from then on.**

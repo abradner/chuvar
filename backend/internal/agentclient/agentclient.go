@@ -105,6 +105,8 @@ type SearchResult struct {
 	Status        string   `json:"status"`
 	Facts         []Fact   `json:"facts,omitempty"`
 	MissingScopes []string `json:"missing_scopes,omitempty"`
+	// Note is about the caller's grants, not about what was found.
+	Note string `json:"note,omitempty"`
 }
 
 // ProposeRequest mirrors agentProposalRequest field-for-field.

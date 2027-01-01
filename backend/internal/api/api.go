@@ -142,6 +142,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /api/staged-diffs/approve", a.requireStrongFactor(a.approveStagedDiffs))
 	mux.HandleFunc("POST /api/staged-diffs/{id}/reject", a.rejectStagedDiff)
 	mux.HandleFunc("GET /api/facts/{id}", a.getFact)
+	mux.HandleFunc("GET /api/summaries", a.getSummaries)
 	mux.HandleFunc("GET /api/grants", a.listGrants)
 	mux.HandleFunc("POST /api/grants", a.requireStrongFactor(a.createGrant))
 	mux.HandleFunc("POST /api/grants/{id}/revoke", a.revokeGrant)

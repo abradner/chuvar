@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/abradner/chuvar/backend/internal/ranker"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
 
@@ -86,7 +87,7 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 		}
 	}
 
-	verdict, candidateID, candidateScopes, err := s.findDedupeCandidate(ctx, content, embedding, grantedScopes)
+	verdict, candidateID, candidateScopes, err := s.findDedupeCandidate(ctx, content, embedding, granted)
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, err
 	}
@@ -240,8 +241,8 @@ func disclosureForProposer(verdict DedupeVerdict, candidateID string, candidateS
 }
 
 // factVisibleToScopes reports whether the active fact id is covered by
-// grantedScopes, using the same intersection semantics as SearchFacts'
-// candidate_facts CTE (every one of the fact's scope tags must be covered). A fact
+// grantedScopes, using the same intersection semantics as the PermittedFacts
+// query (every one of the fact's scope tags must be covered). A fact
 // that no longer exists or is already superseded is not visible.
 func (s *Store) factVisibleToScopes(ctx context.Context, id string, grantedScopes []string) (bool, error) {
 	if len(grantedScopes) == 0 {
@@ -260,11 +261,14 @@ func (s *Store) factVisibleToScopes(ctx context.Context, id string, grantedScope
 }
 
 // findDedupeCandidate looks for the nearest active fact by cosine distance, among
-// facts covered by grantedScopes only — see ProposeDiff's doc comment for why an
+// facts covered by granted only — see ProposeDiff's doc comment for why an
 // unfiltered search here is a confidentiality leak, not just a dedupe nicety. An
 // empty embedding (caller has no Embedder configured) skips the check entirely and
 // reports novel — that's a degraded mode, not a silent failure, since the caller
 // chose not to provide one.
+//
+// The comparison runs in memory (internal/ranker), over the facts that Postgres says
+// are covered. Neither content nor embedding is sent to Postgres.
 //
 // Deliberately scope-filtered but NOT depth-filtered, unlike SearchFacts
 // (facts.go): dedupe correctness needs to compare against facts the proposer
@@ -278,35 +282,39 @@ func (s *Store) factVisibleToScopes(ctx context.Context, id string, grantedScope
 // redaction existed, a caller holding only a summary-depth grant could get a
 // full-fidelity "duplicate" verdict plus the matching fact's ID by guessing
 // its exact content — verified reproducible (issue #83).
-func (s *Store) findDedupeCandidate(ctx context.Context, content string, embedding []float32, grantedScopes []string) (DedupeVerdict, string, []string, error) {
-	if len(embedding) == 0 || len(grantedScopes) == 0 {
+func (s *Store) findDedupeCandidate(ctx context.Context, content string, embedding []float32, granted []GrantedScope) (DedupeVerdict, string, []string, error) {
+	if len(embedding) == 0 || len(granted) == 0 {
 		return DedupeNovel, "", nil, nil
 	}
 
-	embParam, err := toVectorParam(embedding)
-	if err != nil {
+	if err := checkEmbedding(embedding); err != nil {
 		return "", "", nil, err
 	}
-	prefixes := scopePrefixes(grantedScopes)
 
-	row, err := s.q.FindDedupeCandidate(ctx, sqlcgen.FindDedupeCandidateParams{
-		Embedding1:    *embParam,
-		GrantedScopes: grantedScopes,
-		ScopePrefixes: prefixes,
-		Embedding2:    *embParam,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return DedupeNovel, "", nil, nil
+	permitted, err := s.permittedFacts(ctx, s.q, grantedScopeStrings(granted))
+	if err != nil {
+		return "", "", nil, fmt.Errorf("store: dedupe candidate search: %w", err)
 	}
+	given := make([]ranker.Given, len(permitted))
+	for i, p := range permitted {
+		depth, err := effectiveDepth(p.Scopes, granted)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("store: dedupe candidate search: %w", err)
+		}
+		given[i] = ranker.Given{ID: p.ID, SummaryOnly: depth == "summary"} // only for ties
+	}
+	nearest, found, err := s.facts.Nearest(ctx, content, embedding, given, s.fetchWith(s.q))
 	if err != nil {
 		return "", "", nil, fmt.Errorf("store: dedupe candidate search: %w", err)
 	}
 
 	switch {
-	case row.Content == content:
-		return DedupeDuplicate, row.ID, row.Scopes, nil
-	case row.Distance.Float64 < dedupeCosineThreshold:
-		return DedupeContradiction, row.ID, row.Scopes, nil
+	case !found:
+		return DedupeNovel, "", nil, nil
+	case nearest.SameContent:
+		return DedupeDuplicate, permitted[nearest.At].ID, permitted[nearest.At].Scopes, nil
+	case nearest.Distance < dedupeCosineThreshold:
+		return DedupeContradiction, permitted[nearest.At].ID, permitted[nearest.At].Scopes, nil
 	default:
 		return DedupeNovel, "", nil, nil
 	}
@@ -508,9 +516,9 @@ func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy
 			return nil, err
 		}
 	}
-	facts := make([]Fact, len(diffs))
+	done := make([]committed, len(diffs))
 	for _, i := range order {
-		facts[i], err = commitDiff(ctx, qtx, sl, diffs[i], decidedBy)
+		done[i], err = s.commitDiff(ctx, qtx, sl, diffs[i], decidedBy)
 		if errors.Is(err, ErrDiffDecided) || errors.Is(err, ErrSameFactExists) || errors.Is(err, ErrTargetReplaced) {
 			return nil, &DiffError{DiffID: diffs[i].ID, Err: err}
 		}
@@ -521,7 +529,26 @@ func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("store: commit staged diffs: %w", err)
 	}
+	// Only now: before the commit, all of it could still be undone.
+	facts := make([]Fact, len(diffs))
+	for i, c := range done {
+		facts[i] = c.fact
+		if c.replaced != nil {
+			s.facts.Remove(*c.replaced)
+		}
+		if err := s.facts.Add(c.hold); err != nil {
+			// The approval stands. Whoever searches for the fact fetches it, and gets the same error.
+			slog.Error("store: an approved fact is not in memory", "error", err)
+		}
+	}
 	return facts, nil
+}
+
+// committed is what commitDiff did, for CommitDiffs to put into memory after the commit.
+type committed struct {
+	fact     Fact
+	hold     ranker.Fact
+	replaced *string
 }
 
 // lockAll takes every lock that commitDiff will take, for all of diffs: first the proposals, then the facts that they replace, each in the
@@ -546,14 +573,29 @@ func lockAll(ctx context.Context, qtx *sqlcgen.Queries, diffs []DiffToCommit, or
 	return nil
 }
 
-func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCommit, decidedBy string) (Fact, error) {
+func (s *Store) commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCommit, decidedBy string) (committed, error) {
 	diffID, embedding, summary := d.ID, d.Embedding, d.Summary
 	diff, err := qtx.LoadStagedDiffForUpdate(ctx, diffID)
 	if err != nil {
-		return Fact{}, fmt.Errorf("store: load staged diff %s: %w", diffID, err)
+		return committed{}, fmt.Errorf("store: load staged diff %s: %w", diffID, err)
 	}
 	if diff.Status != string(DiffPending) {
-		return Fact{}, fmt.Errorf("store: diff %s is not pending (status=%s): %w", diffID, diff.Status, ErrDiffDecided)
+		return committed{}, fmt.Errorf("store: diff %s is not pending (status=%s): %w", diffID, diff.Status, ErrDiffDecided)
+	}
+
+	// The text comes from the sealed copy, which nobody can make without the vault key. The reviewer has read the readable
+	// one, so the two must not differ.
+	if diff.ContentEnc == nil {
+		return committed{}, fmt.Errorf("store: %s.%s of row %s is missing", sealedDiffContent.table, sealedDiffContent.column, diffID)
+	}
+	opened, err := s.open(sealedDiffContent, diffID, diff.ContentEnc)
+	if err != nil {
+		return committed{}, err
+	}
+	content := string(opened)
+	clear(opened)
+	if content != diff.Content {
+		return committed{}, fmt.Errorf("store: %s.%s of row %s differs from the readable text", sealedDiffContent.table, sealedDiffContent.column, diffID)
 	}
 
 	// The dedupe verdict was computed once, at ProposeDiff time. Two identical
@@ -568,21 +610,26 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 	// constraint below without real complexity. Flagged as a follow-up, not done
 	// here: a large jump in complexity for a race that's already far narrower
 	// than the original bug (no re-check at all).
-	dupExists, err := qtx.HasActiveDuplicateContent(ctx, sqlcgen.HasActiveDuplicateContentParams{
-		Content:        diff.Content,
-		ExcludeFactID1: diff.TargetFactID,
-		ExcludeFactID2: diff.TargetFactID,
-	})
+	//
+	// The list of ids comes from this transaction. So it has the facts that the same
+	// batch has just made, and those of an approval that was committed a moment ago.
+	// Neither needs to be in memory: what is not is read through qtx too. Nothing here
+	// takes a lock.
+	current, err := qtx.ListCurrentFactIDs(ctx, diff.TargetFactID)
 	if err != nil {
-		return Fact{}, fmt.Errorf("store: duplicate content check: %w", err)
+		return committed{}, fmt.Errorf("store: duplicate content check: %w", err)
+	}
+	dupExists, err := s.facts.AnyWithContent(ctx, content, current, s.fetchWith(qtx))
+	if err != nil {
+		return committed{}, fmt.Errorf("store: duplicate content check: %w", err)
 	}
 	if dupExists {
-		return Fact{}, fmt.Errorf("store: an active fact with identical content already exists; re-review before committing diff %s: %w", diffID, ErrSameFactExists)
+		return committed{}, fmt.Errorf("store: an active fact with identical content already exists; re-review before committing diff %s: %w", diffID, ErrSameFactExists)
 	}
 
 	embParam, err := toVectorParam(embedding)
 	if err != nil {
-		return Fact{}, err
+		return committed{}, err
 	}
 
 	var summaryParam *string
@@ -591,11 +638,11 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 	}
 	factID, err := newRowID()
 	if err != nil {
-		return Fact{}, err
+		return committed{}, err
 	}
-	sealed, err := sl.sealFact(factID, diff.Content, summary, embedding)
+	sealed, err := sl.sealFact(factID, content, summary, embedding)
 	if err != nil {
-		return Fact{}, err
+		return committed{}, err
 	}
 
 	// The fact-creation chokepoint for the untargeted-memory-scope invariant
@@ -606,12 +653,12 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 	// carrying a target the visibility SQL would match target-blind. Checked
 	// before InsertFact so a bad diff writes nothing at all.
 	if err := validateMemoryFactScopes(diff.ProposedScopes); err != nil {
-		return Fact{}, err
+		return committed{}, err
 	}
 
 	factRow, err := qtx.InsertFact(ctx, sqlcgen.InsertFactParams{
 		ID:                 factID,
-		Content:            diff.Content,
+		Content:            content,
 		ContentEnc:         sealed.content,
 		Summary:            summaryParam,
 		SummaryEnc:         sealed.summary,
@@ -620,16 +667,16 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 		SourceStagedDiffID: diffID,
 	})
 	if err != nil {
-		return Fact{}, fmt.Errorf("store: insert committed fact: %w", err)
+		return committed{}, fmt.Errorf("store: insert committed fact: %w", err)
 	}
 
 	for _, sc := range diff.ProposedScopes {
 		if err := qtx.InsertFactScope(ctx, sqlcgen.InsertFactScopeParams{FactID: factRow.ID, Scope: sc}); err != nil {
-			return Fact{}, fmt.Errorf("store: insert fact scope %q: %w", sc, err)
+			return committed{}, fmt.Errorf("store: insert fact scope %q: %w", sc, err)
 		}
 	}
 
-	f := Fact{ID: factRow.ID, Content: factRow.Content, Scopes: diff.ProposedScopes, CreatedAt: factRow.CreatedAt, ValidAt: factRow.ValidAt}
+	f := Fact{ID: factRow.ID, Content: content, Scopes: diff.ProposedScopes, CreatedAt: factRow.CreatedAt, ValidAt: factRow.ValidAt}
 
 	if diff.TargetFactID != nil {
 		// Lock the target fact row before checking/setting its supersession state.
@@ -643,10 +690,10 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 		// correctly detects the conflict instead of racing past it.
 		targetInvalidAt, err := qtx.LockTargetFact(ctx, *diff.TargetFactID)
 		if err != nil {
-			return Fact{}, fmt.Errorf("store: lock target fact %s: %w", *diff.TargetFactID, err)
+			return committed{}, fmt.Errorf("store: lock target fact %s: %w", *diff.TargetFactID, err)
 		}
 		if targetInvalidAt != nil {
-			return Fact{}, fmt.Errorf("store: target fact %s was already superseded by another diff: %w", *diff.TargetFactID, ErrTargetReplaced)
+			return committed{}, fmt.Errorf("store: target fact %s was already superseded by another diff: %w", *diff.TargetFactID, ErrTargetReplaced)
 		}
 
 		if err := qtx.SupersedeFact(ctx, sqlcgen.SupersedeFactParams{
@@ -654,18 +701,18 @@ func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCo
 			SupersededBy: &f.ID,
 			TargetID:     *diff.TargetFactID,
 		}); err != nil {
-			return Fact{}, fmt.Errorf("store: supersede target fact %s: %w", *diff.TargetFactID, err)
+			return committed{}, fmt.Errorf("store: supersede target fact %s: %w", *diff.TargetFactID, err)
 		}
 	}
 
 	db := decidedBy
 	if err := qtx.MarkDiffCommitted(ctx, sqlcgen.MarkDiffCommittedParams{ID: diffID, DecidedBy: &db}); err != nil {
-		return Fact{}, fmt.Errorf("store: mark diff committed: %w", err)
+		return committed{}, fmt.Errorf("store: mark diff committed: %w", err)
 	}
 
 	if err := logAudit(ctx, qtx, "diff_committed", decidedBy, &f.ID, nil, &diffID, nil, diff.ProposedScopes, nil); err != nil {
-		return Fact{}, err
+		return committed{}, err
 	}
 
-	return f, nil
+	return committed{fact: f, hold: toHold(f.ID, content, summary, embedding), replaced: diff.TargetFactID}, nil
 }

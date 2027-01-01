@@ -157,6 +157,7 @@ func TestCodesWorkOnce_AfterTheClockJumpedBack(t *testing.T) {
 func TestEveryTransactionStartsWithBegin(t *testing.T) {
 	allowed := map[string]string{
 		"code_once.go":  "begin itself",
+		"snapshot.go":   "read-only, so it changes nothing that a code would have to allow",
 		"seal_older.go": "runs when apiserver starts, for no request",
 		"vault_keys.go": "vault commands, and the unlocking, for no request",
 	}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, type Fact, type StagedDiff } from "../api/client";
+import { api, ApiError, type Fact, type StagedDiff, type Summaries } from "../api/client";
 import { promptSecondFactor } from "./secondFactor";
 
 const VERDICT_LABEL: Record<string, string> = {
@@ -27,8 +27,12 @@ export function StagedDiffsPage() {
   // target the same fact, and there's no reason to fetch it twice.
   const [targetFacts, setTargetFacts] = useState<Record<string, TargetFactState>>({});
 
+  // null until the server has answered, and if it could not.
+  const [summaries, setSummaries] = useState<Summaries | null>(null);
+
   const reload = () => {
     setLoading(true);
+    api.getSummaries().then(setSummaries, () => setSummaries(null));
     api
       .listStagedDiffs("pending")
       .then((d) => {
@@ -136,6 +140,11 @@ export function StagedDiffsPage() {
       <h2>Pending review</h2>
       {error && <p className="error">{error}</p>}
       {diffs.length === 0 && <p className="empty">Nothing waiting for review.</p>}
+      {summaries !== null && summaries.facts_without > 0 && (
+        <p>
+          Approved facts without a summary: {summaries.facts_without}. Callers at “summary” depth can’t find them.
+        </p>
+      )}
       {diffs.length > 1 && (
         <div className="actions for-selected">
           <button disabled={busy || selected.length === 0} onClick={approveSelected}>
@@ -173,6 +182,16 @@ export function StagedDiffsPage() {
               <p className="diff-content" id={`proposal-${d.id}`}>
                 {d.content}
               </p>
+              {summaries === null && (
+                <p className="diff-meta">
+                  Not known whether this fact will have a summary. Without one, callers at “summary” depth can’t find it.
+                </p>
+              )}
+              {summaries?.written === false && (
+                <p className="diff-meta">
+                  This fact will have no summary: callers at “summary” depth can’t find it.
+                </p>
+              )}
               {refused?.id === d.id && <p className="error">{refused.message}</p>}
               <p className="diff-meta">
                 <span className="scopes">{d.proposed_scopes.join(", ")}</span>

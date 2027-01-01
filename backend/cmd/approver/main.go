@@ -80,6 +80,9 @@ func main() {
 			return
 		case ev := <-events:
 			m.apply(ev)
+			if ev.Type == "ready" { // also after a reconnect: it can be a newer apiserver
+				go askAboutSummaries(ctx, client, events)
+			}
 			ui.Render(m)
 		case k, ok := <-keys:
 			if !ok {
@@ -90,6 +93,22 @@ func main() {
 			}
 			ui.Render(m)
 		}
+	}
+}
+
+// askAboutSummaries finds out whether new facts get a summary, for the model to show with each proposal.
+func askAboutSummaries(ctx context.Context, c *sseclient.Client, out chan<- appEvent) {
+	written, err := c.SummariesWritten(ctx)
+	ev := appEvent{Type: "summary"}
+	switch {
+	case err != nil:
+		ev.Detail = summaryUnknown
+	case !written:
+		ev.Detail = noSummary
+	}
+	select {
+	case out <- ev:
+	case <-ctx.Done():
 	}
 }
 

@@ -15,6 +15,7 @@ vi.mock("../api/client", async () => {
       approveStagedDiffs: vi.fn(),
       rejectStagedDiff: vi.fn(),
       getFact: vi.fn(),
+      getSummaries: vi.fn(),
       webauthnAssertBegin: vi.fn(),
     },
   };
@@ -44,6 +45,36 @@ describe("StagedDiffsPage", () => {
     // Approve prompts for the TOTP second factor via window.prompt — see
     // Grants.test.tsx's identical setup for why.
     vi.spyOn(window, "prompt").mockReturnValue("123456");
+    vi.mocked(api.getSummaries).mockResolvedValue({ written: true, facts_without: 0 });
+  });
+
+  it("says before the approval that a fact will have no summary", async () => {
+    vi.mocked(api.listStagedDiffs).mockResolvedValue([sampleDiff]);
+    vi.mocked(api.getSummaries).mockResolvedValue({ written: false, facts_without: 12 });
+
+    render(<StagedDiffsPage />);
+
+    expect(await screen.findByText(/This fact will have no summary: callers at “summary” depth can’t find it/)).toBeInTheDocument();
+    expect(screen.getByText(/Approved facts without a summary: 12/)).toBeInTheDocument();
+  });
+
+  it("says nothing about summaries when they are written", async () => {
+    vi.mocked(api.listStagedDiffs).mockResolvedValue([sampleDiff]);
+
+    render(<StagedDiffsPage />);
+
+    await screen.findByText("user prefers flat whites");
+    await waitFor(() => expect(screen.queryByText(/summary/)).not.toBeInTheDocument());
+  });
+
+  it("does not hide that it could not find out about summaries", async () => {
+    vi.mocked(api.listStagedDiffs).mockResolvedValue([sampleDiff]);
+    vi.mocked(api.getSummaries).mockRejectedValue(new ApiError(500, "no"));
+
+    render(<StagedDiffsPage />);
+
+    expect(await screen.findByText(/Not known whether this fact will have a summary/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
 
   it("renders pending diffs with their dedupe verdict and proposer", async () => {

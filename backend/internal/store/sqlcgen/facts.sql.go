@@ -8,9 +8,6 @@ package sqlcgen
 import (
 	"context"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgtype"
-	pgvector "github.com/pgvector/pgvector-go"
 )
 
 const getFact = `-- name: GetFact :one
@@ -40,135 +37,229 @@ func (q *Queries) GetFact(ctx context.Context, id string) (GetFactRow, error) {
 	return i, err
 }
 
-const searchFacts = `-- name: SearchFacts :many
-WITH candidate_facts AS (
-    -- Scope filter runs here, before any ranking. A fact qualifies only if EVERY
-    -- one of its scope tags is covered by some granted scope (intersection
-    -- semantics — matches internal/scope.Satisfied) — no fact_scopes row may exist
-    -- that isn't covered by an exact match or a dotted-ancestor prefix match.
-    SELECT f.id
-    FROM facts f
-    WHERE f.invalid_at IS NULL
-      AND EXISTS (SELECT 1 FROM fact_scopes fs WHERE fs.fact_id = f.id)
-      AND NOT EXISTS (
-          SELECT 1 FROM fact_scopes fs
-          WHERE fs.fact_id = f.id
-            AND NOT (fs.scope = ANY($4::text[]) OR fs.scope LIKE ANY($5::text[]))
-      )
-),
-keyword_ranked AS (
-    SELECT f.id, row_number() OVER (ORDER BY ts_rank(f.content_tsv, plainto_tsquery('english', $6)) DESC) AS rank
-    FROM facts f
-    JOIN candidate_facts c ON c.id = f.id
-    WHERE f.content_tsv @@ plainto_tsquery('english', $6)
-),
-vector_ranked AS (
-    -- Two distinct named params (query_embedding_1/_2) rather than reusing one:
-    -- sqlc's parser doesn't handle referencing the same @name/sqlc.arg twice
-    -- cleanly inside this particular CTE shape. Both are bound to the identical
-    -- Go value at the call site (see facts.go). The ::vector cast on both is
-    -- still required regardless — Postgres can't determine either parameter's
-    -- type at prepare time once it appears in both an IS NOT NULL context and the
-    -- <=> operator context without it.
-    SELECT f.id, row_number() OVER (ORDER BY f.embedding <=> $7::vector) AS rank
-    FROM facts f
-    JOIN candidate_facts c ON c.id = f.id
-    WHERE f.embedding IS NOT NULL AND $8::vector IS NOT NULL
-)
-SELECT
-    f.id,
-    f.content,
-    f.summary,
-    f.created_at,
-    f.valid_at,
-    (SELECT array_agg(fs.scope) FROM fact_scopes fs WHERE fs.fact_id = f.id)::text[] AS scopes,
-    -- Provenance columns for "full" depth (mcptools.factView projects these only
-    -- when a fact's effective depth is "full" — see store.SearchFacts). Selected
-    -- for every candidate row regardless of depth, same as content/summary above;
-    -- the depth gate is applied in Go, once, per AGENTS.md §3.2's "filter before
-    -- ranking, not after" — here that's "select once here, gate at the one place
-    -- that already computes per-row depth," not a second SQL-level filter to keep
-    -- in sync with the first.
-    f.source_staged_diff_id,
-    f.superseded_by,
-    f.invalid_at,
-    f.expired_at,
-    sd.decided_by,
-    sd.decided_at,
-    COALESCE(1.0 / ($1 + k.rank), 0) + COALESCE(1.0 / ($2 + v.rank), 0) AS score
-FROM candidate_facts c
-JOIN facts f ON f.id = c.id
-LEFT JOIN keyword_ranked k ON k.id = c.id
-LEFT JOIN vector_ranked v ON v.id = c.id
+const getFactDetails = `-- name: GetFactDetails :many
+SELECT f.id, f.created_at, f.valid_at,
+       f.source_staged_diff_id, f.superseded_by, f.invalid_at, f.expired_at,
+       sd.decided_by, sd.decided_at
+FROM facts f
 LEFT JOIN staged_diffs sd ON sd.id = f.source_staged_diff_id
-WHERE k.id IS NOT NULL OR v.id IS NOT NULL
-ORDER BY score DESC
-LIMIT $3
+WHERE f.id = ANY($1::uuid[]) AND f.invalid_at IS NULL
 `
 
-type SearchFactsParams struct {
-	RrfK1           pgtype.Int8
-	RrfK2           pgtype.Int8
-	ResultLimit     pgtype.Int8
-	GrantedScopes   []string
-	ScopePrefixes   []string
-	QueryText       *string
-	QueryEmbedding1 *pgvector.Vector
-	QueryEmbedding2 *pgvector.Vector
-}
-
-type SearchFactsRow struct {
+type GetFactDetailsRow struct {
 	ID                 string
-	Content            string
-	Summary            *string
 	CreatedAt          time.Time
 	ValidAt            time.Time
-	Scopes             []string
 	SourceStagedDiffID string
 	SupersededBy       *string
 	InvalidAt          *time.Time
 	ExpiredAt          *time.Time
 	DecidedBy          *string
 	DecidedAt          *time.Time
-	Score              pgtype.Numeric
 }
 
+// What search returns about a fact besides its text and scopes. The ids come from
+// PermittedFacts, on the same snapshot (store.SearchFacts). Without that, a fact that
+// was replaced since then is left out here: the one that replaced it can be outside
+// the caller's grants, and superseded_by would name it.
 // LEFT JOIN, not JOIN: source_staged_diff_id is NOT NULL and FK-enforced today,
 // so this always matches, but a provenance projection shouldn't be able to drop
 // an otherwise-visible fact from the result set if that ever changes.
-func (q *Queries) SearchFacts(ctx context.Context, arg SearchFactsParams) ([]SearchFactsRow, error) {
-	rows, err := q.db.Query(ctx, searchFacts,
-		arg.RrfK1,
-		arg.RrfK2,
-		arg.ResultLimit,
-		arg.GrantedScopes,
-		arg.ScopePrefixes,
-		arg.QueryText,
-		arg.QueryEmbedding1,
-		arg.QueryEmbedding2,
-	)
+func (q *Queries) GetFactDetails(ctx context.Context, ids []string) ([]GetFactDetailsRow, error) {
+	rows, err := q.db.Query(ctx, getFactDetails, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []SearchFactsRow
+	var items []GetFactDetailsRow
 	for rows.Next() {
-		var i SearchFactsRow
+		var i GetFactDetailsRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.Content,
-			&i.Summary,
 			&i.CreatedAt,
 			&i.ValidAt,
-			&i.Scopes,
 			&i.SourceStagedDiffID,
 			&i.SupersededBy,
 			&i.InvalidAt,
 			&i.ExpiredAt,
 			&i.DecidedBy,
 			&i.DecidedAt,
-			&i.Score,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getSealedFacts = `-- name: GetSealedFacts :many
+SELECT id, content_enc, summary_enc, embedding_enc,
+       COALESCE(summary <> '', false)::boolean AS has_summary, (embedding IS NOT NULL)::boolean AS has_embedding
+FROM facts WHERE id = ANY($1::uuid[])
+`
+
+type GetSealedFactsRow struct {
+	ID           string
+	ContentEnc   []byte
+	SummaryEnc   []byte
+	EmbeddingEnc []byte
+	HasSummary   bool
+	HasEmbedding bool
+}
+
+// has_summary and has_embedding tell a sealed copy that is gone from one that never was.
+// They go when the readable columns do, and need something in their place then.
+func (q *Queries) GetSealedFacts(ctx context.Context, ids []string) ([]GetSealedFactsRow, error) {
+	rows, err := q.db.Query(ctx, getSealedFacts, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetSealedFactsRow
+	for rows.Next() {
+		var i GetSealedFactsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContentEnc,
+			&i.SummaryEnc,
+			&i.EmbeddingEnc,
+			&i.HasSummary,
+			&i.HasEmbedding,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCurrentFactIDs = `-- name: ListCurrentFactIDs :many
+SELECT id FROM facts
+WHERE invalid_at IS NULL AND ($1::uuid IS NULL OR id <> $1::uuid)
+`
+
+func (q *Queries) ListCurrentFactIDs(ctx context.Context, besides *string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listCurrentFactIDs, besides)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFactsToLoad = `-- name: ListFactsToLoad :many
+SELECT id, (invalid_at IS NULL)::boolean AS is_current, content_enc, summary_enc, embedding_enc,
+       COALESCE(summary <> '', false)::boolean AS has_summary, (embedding IS NOT NULL)::boolean AS has_embedding
+FROM facts
+WHERE $1::uuid IS NULL OR id > $1::uuid
+ORDER BY id LIMIT $2::int
+`
+
+type ListFactsToLoadParams struct {
+	After *string
+	Lim   int32
+}
+
+type ListFactsToLoadRow struct {
+	ID           string
+	IsCurrent    bool
+	ContentEnc   []byte
+	SummaryEnc   []byte
+	EmbeddingEnc []byte
+	HasSummary   bool
+	HasEmbedding bool
+}
+
+func (q *Queries) ListFactsToLoad(ctx context.Context, arg ListFactsToLoadParams) ([]ListFactsToLoadRow, error) {
+	rows, err := q.db.Query(ctx, listFactsToLoad, arg.After, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFactsToLoadRow
+	for rows.Next() {
+		var i ListFactsToLoadRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IsCurrent,
+			&i.ContentEnc,
+			&i.SummaryEnc,
+			&i.EmbeddingEnc,
+			&i.HasSummary,
+			&i.HasEmbedding,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const permittedFacts = `-- name: PermittedFacts :many
+SELECT f.id,
+       (SELECT array_agg(fs.scope ORDER BY fs.scope) FROM fact_scopes fs WHERE fs.fact_id = f.id)::text[] AS scopes
+FROM facts f
+WHERE f.invalid_at IS NULL
+  AND EXISTS (SELECT 1 FROM fact_scopes fs WHERE fs.fact_id = f.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM fact_scopes fs
+      WHERE fs.fact_id = f.id
+        AND NOT (fs.scope = ANY($1::text[]) OR fs.scope LIKE ANY($2::text[]))
+  )
+`
+
+type PermittedFactsParams struct {
+	GrantedScopes []string
+	ScopePrefixes []string
+}
+
+type PermittedFactsRow struct {
+	ID     string
+	Scopes []string
+}
+
+// Which facts a caller may see something of. Search and the duplicate check of a
+// proposal both start here, and rank nothing else (internal/ranker). It is the only
+// thing that decides it, apart from FactVisibleToScopes (staged_diffs.sql), which
+// asks the same about one fact.
+//
+// A fact qualifies only if EVERY one of its scope tags is covered by some granted
+// scope (intersection semantics, matches internal/scope.Satisfied): no fact_scopes
+// row may exist that isn't covered by an exact match or a dotted-ancestor prefix
+// match.
+//
+// The tags come in a fixed order. Without one it depends on how Postgres runs the
+// query, and that can change with facts that the caller must not notice.
+func (q *Queries) PermittedFacts(ctx context.Context, arg PermittedFactsParams) ([]PermittedFactsRow, error) {
+	rows, err := q.db.Query(ctx, permittedFacts, arg.GrantedScopes, arg.ScopePrefixes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PermittedFactsRow
+	for rows.Next() {
+		var i PermittedFactsRow
+		if err := rows.Scan(&i.ID, &i.Scopes); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

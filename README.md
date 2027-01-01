@@ -12,7 +12,7 @@ it commits. Exposed as an [MCP server](https://modelcontextprotocol.io) with a
 companion approval UI.
 
 **Status: early/v0.** The core write-path (scope model, staged-diff approval,
-hybrid Postgres+pgvector retrieval) and the four v0 MCP tools
+hybrid retrieval in memory, filtered by scope in Postgres) and the four v0 MCP tools
 (`read_with_scope_check`, `propose_write`, `list_grants`, `request_grant`) work
 end to end and are tested. There is nothing packaged to install yet: a `v…` tag
 only marks a point in the history. Among what is still missing:

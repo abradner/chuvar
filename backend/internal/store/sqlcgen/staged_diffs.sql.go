@@ -40,63 +40,6 @@ func (q *Queries) FactVisibleToScopes(ctx context.Context, arg FactVisibleToScop
 	return visible, err
 }
 
-const findDedupeCandidate = `-- name: FindDedupeCandidate :one
-SELECT f.id, f.content, f.embedding <=> $1::vector AS distance,
-       (SELECT array_agg(fs.scope) FROM fact_scopes fs WHERE fs.fact_id = f.id)::text[] AS scopes
-FROM facts f
-WHERE f.invalid_at IS NULL AND f.embedding IS NOT NULL
-  AND EXISTS (SELECT 1 FROM fact_scopes fs WHERE fs.fact_id = f.id)
-  AND NOT EXISTS (
-      SELECT 1 FROM fact_scopes fs
-      WHERE fs.fact_id = f.id
-        AND NOT (fs.scope = ANY($2::text[]) OR fs.scope LIKE ANY($3::text[]))
-  )
-ORDER BY f.embedding <=> $4::vector
-LIMIT 1
-`
-
-type FindDedupeCandidateParams struct {
-	Embedding1    pgvector.Vector
-	GrantedScopes []string
-	ScopePrefixes []string
-	Embedding2    pgvector.Vector
-}
-
-type FindDedupeCandidateRow struct {
-	ID       string
-	Content  string
-	Distance pgtype.Float8
-	Scopes   []string
-}
-
-// embedding_1/embedding_2 are the same repeated-named-param workaround used
-// elsewhere in this migration (see facts.sql's SearchFacts) — bound to the
-// identical value at the call site.
-//
-// scopes is the candidate's own fact_scopes tags, same array_agg subquery
-// shape as GetFact/SearchFacts (facts.sql) — the caller (store.
-// findDedupeCandidate) needs them to run effectiveDepth over the match, the
-// same disclosure-projection rule facts.go's SearchFacts already applies on
-// the read path. Without this, ProposeDiff's dedupe response can only be
-// scope-filtered, not depth-filtered, against a candidate it isn't allowed to
-// fully read — see store.disclosureForProposer's doc comment (issue #83).
-func (q *Queries) FindDedupeCandidate(ctx context.Context, arg FindDedupeCandidateParams) (FindDedupeCandidateRow, error) {
-	row := q.db.QueryRow(ctx, findDedupeCandidate,
-		arg.Embedding1,
-		arg.GrantedScopes,
-		arg.ScopePrefixes,
-		arg.Embedding2,
-	)
-	var i FindDedupeCandidateRow
-	err := row.Scan(
-		&i.ID,
-		&i.Content,
-		&i.Distance,
-		&i.Scopes,
-	)
-	return i, err
-}
-
 const getStagedDiff = `-- name: GetStagedDiff :one
 SELECT id, subject, content, proposed_scopes, target_fact_id, status,
        dedupe_verdict, dedupe_candidate_fact_id, created_at, decided_at, decided_by, content_enc
@@ -123,35 +66,10 @@ func (q *Queries) GetStagedDiff(ctx context.Context, id string) (StagedDiff, err
 	return i, err
 }
 
-const hasActiveDuplicateContent = `-- name: HasActiveDuplicateContent :one
-SELECT EXISTS (
-    SELECT 1 FROM facts
-    WHERE invalid_at IS NULL AND content = $1
-      AND ($2::uuid IS NULL OR id != $3)
-) AS has_duplicate
-`
-
-type HasActiveDuplicateContentParams struct {
-	Content        string
-	ExcludeFactID1 *string
-	ExcludeFactID2 *string
-}
-
-// Two distinct named params bound to the identical exclude-fact-ID value at the
-// call site (see staged_diffs.go) — sqlc's parser doesn't handle referencing the
-// same named param twice cleanly in this position (same issue worked around in
-// facts.sql's SearchFacts).
-func (q *Queries) HasActiveDuplicateContent(ctx context.Context, arg HasActiveDuplicateContentParams) (bool, error) {
-	row := q.db.QueryRow(ctx, hasActiveDuplicateContent, arg.Content, arg.ExcludeFactID1, arg.ExcludeFactID2)
-	var has_duplicate bool
-	err := row.Scan(&has_duplicate)
-	return has_duplicate, err
-}
-
 const insertFact = `-- name: InsertFact :one
 INSERT INTO facts (id, content, content_enc, summary, summary_enc, embedding, embedding_enc, source_staged_diff_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, content, summary, created_at, valid_at
+RETURNING id, created_at, valid_at
 `
 
 type InsertFactParams struct {
@@ -167,8 +85,6 @@ type InsertFactParams struct {
 
 type InsertFactRow struct {
 	ID        string
-	Content   string
-	Summary   *string
 	CreatedAt time.Time
 	ValidAt   time.Time
 }
@@ -186,13 +102,7 @@ func (q *Queries) InsertFact(ctx context.Context, arg InsertFactParams) (InsertF
 		arg.SourceStagedDiffID,
 	)
 	var i InsertFactRow
-	err := row.Scan(
-		&i.ID,
-		&i.Content,
-		&i.Summary,
-		&i.CreatedAt,
-		&i.ValidAt,
-	)
+	err := row.Scan(&i.ID, &i.CreatedAt, &i.ValidAt)
 	return i, err
 }
 
@@ -384,12 +294,13 @@ func (q *Queries) ListStagedDiffsPage(ctx context.Context, arg ListStagedDiffsPa
 }
 
 const loadStagedDiffForUpdate = `-- name: LoadStagedDiffForUpdate :one
-SELECT content, proposed_scopes, target_fact_id, status
+SELECT content, content_enc, proposed_scopes, target_fact_id, status
 FROM staged_diffs WHERE id = $1 FOR UPDATE
 `
 
 type LoadStagedDiffForUpdateRow struct {
 	Content        string
+	ContentEnc     []byte
 	ProposedScopes []string
 	TargetFactID   *string
 	Status         string
@@ -400,6 +311,7 @@ func (q *Queries) LoadStagedDiffForUpdate(ctx context.Context, id string) (LoadS
 	var i LoadStagedDiffForUpdateRow
 	err := row.Scan(
 		&i.Content,
+		&i.ContentEnc,
 		&i.ProposedScopes,
 		&i.TargetFactID,
 		&i.Status,

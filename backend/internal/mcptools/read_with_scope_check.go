@@ -17,10 +17,9 @@ type readArgs struct {
 
 // factView projects a Fact through the depth of the grant(s) that authorized
 // returning it: Content is set at "facts" or "full" depth, Summary at
-// "summary" depth — never both, and Depth reports which one applies so a
-// caller can tell "no summary" (empty Summary at summary depth, e.g. a
-// pre-migration fact with none generated yet) apart from "not summary depth"
-// (empty Summary because Content was returned instead).
+// "summary" depth — never both, and Depth reports which one applies. A fact
+// without a summary is not found at "summary" depth, so an empty Summary means
+// that Content was returned instead.
 //
 // Provenance is "full" depth's own addition on top of "facts": the ladder was
 // designed as summary → facts → *full provenance* (the init migration's
@@ -64,6 +63,8 @@ type readOutput struct {
 	Status        string     `json:"status"`
 	Facts         []factView `json:"facts,omitempty"`
 	MissingScopes []string   `json:"missing_scopes,omitempty"`
+	// Note tells an agent with a grant at "summary" depth what it can't find there.
+	Note string `json:"note,omitempty"`
 }
 
 // registerReadWithScopeCheck registers read_with_scope_check as a thin
@@ -119,7 +120,7 @@ func registerReadWithScopeCheck(s *mcp.Server, client *agentclient.Client) {
 			return nil, readOutput{}, mapClientError("read_with_scope_check", err)
 		}
 
-		out := readOutput{Status: res.Status, MissingScopes: res.MissingScopes}
+		out := readOutput{Status: res.Status, MissingScopes: res.MissingScopes, Note: res.Note}
 		for _, f := range res.Facts {
 			fv := factView{ID: f.ID, Content: f.Content, Summary: f.Summary, Depth: f.Depth, Scopes: f.Scopes}
 			if f.Provenance != nil {

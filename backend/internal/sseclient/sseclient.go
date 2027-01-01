@@ -250,6 +250,32 @@ func (c *Client) postActionBody(ctx context.Context, path, totpCode string, body
 	return nil
 }
 
+// SummariesWritten asks GET /api/summaries whether an approved proposal gets a summary.
+// Without one, callers at "summary" depth can't find the fact.
+func (c *Client) SummariesWritten(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/summaries", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("GET /api/summaries: status %d", resp.StatusCode)
+	}
+	var out struct {
+		Written bool `json:"written"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, err
+	}
+	return out.Written, nil
+}
+
 // ApproveStagedDiff requires totpCode — see requireTOTP on
 // POST /api/staged-diffs/{id}/approve.
 func (c *Client) ApproveStagedDiff(ctx context.Context, id, totpCode string) error {

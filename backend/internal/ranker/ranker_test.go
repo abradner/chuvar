@@ -191,7 +191,6 @@ func TestRank_OnlyWhatIsGivenCounts(t *testing.T) {
 	for range 300 {
 		r := New(testDim)
 		var given []Given
-		var ids []string
 		for i := range 12 {
 			f := Fact{ID: fmt.Sprint("given-", i), Content: sentence(), Embedding: vector()}
 			if rng.IntN(3) > 0 {
@@ -199,13 +198,12 @@ func TestRank_OnlyWhatIsGivenCounts(t *testing.T) {
 			}
 			require.NoError(t, r.Add(f))
 			given = append(given, Given{ID: f.ID, SummaryOnly: rng.IntN(2) == 0})
-			ids = append(ids, f.ID)
 		}
 		query, embedding := vocabulary[rng.IntN(len(vocabulary))], vector()
 		ask := func() any {
 			ranked, err := r.Rank(context.Background(), query, embedding, given, 50, noFetch)
 			require.NoError(t, err)
-			nearest, ok, err := r.Nearest(context.Background(), query, embedding, ids, noFetch)
+			nearest, ok, err := r.Nearest(context.Background(), query, embedding, given, noFetch)
 			require.NoError(t, err)
 			return []any{ranked, nearest, ok}
 		}
@@ -278,7 +276,7 @@ func TestGet_FetchesWhatIsNotHeld(t *testing.T) {
 	require.ErrorIs(t, err, broken)
 	_, err = r.Rank(context.Background(), "tea", nil, all("1", "3"), 10, func(context.Context, []string) ([]Fact, error) { return nil, nil })
 	require.ErrorContains(t, err, "fact 3 could not be fetched")
-	_, _, err = r.Nearest(context.Background(), "tea", axis(0), []string{"3"}, func(context.Context, []string) ([]Fact, error) { return nil, nil })
+	_, _, err = r.Nearest(context.Background(), "tea", axis(0), all("3"), func(context.Context, []string) ([]Fact, error) { return nil, nil })
 	require.Error(t, err)
 }
 
@@ -293,7 +291,7 @@ func TestNearest(t *testing.T) {
 		Fact{ID: "5", Content: "no vector"},
 	)
 	find := func(content string, ids ...string) (Match, bool) {
-		m, ok, err := r.Nearest(context.Background(), content, axis(0), ids, noFetch)
+		m, ok, err := r.Nearest(context.Background(), content, axis(0), all(ids...), noFetch)
 		require.NoError(t, err)
 		return m, ok
 	}

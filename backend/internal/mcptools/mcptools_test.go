@@ -612,6 +612,9 @@ func TestReadWithScopeCheck_SummaryDepthRedactsContent_ViaMCP(t *testing.T) {
 	if len(out.Facts) != 1 {
 		t.Fatalf("read facts = %+v, want 1", out.Facts)
 	}
+	if !strings.Contains(out.Note, "summary") {
+		t.Errorf("Note = %q, want the one about summary depth", out.Note)
+	}
 	got := out.Facts[0]
 	if got.Depth != "summary" {
 		t.Errorf("Depth = %q, want %q", got.Depth, "summary")
@@ -735,7 +738,7 @@ func TestReadWithScopeCheck_AuditsPerFactDepth_ViaMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Embed() error = %v", err)
 	}
-	teaFact, err := h.st.CommitDiff(ctx, tea.DiffID, "human-reviewer", teaVec, "tea summary")
+	teaFact, err := h.st.CommitDiff(ctx, tea.DiffID, "human-reviewer", teaVec, "a favorite drink")
 	if err != nil {
 		t.Fatalf("CommitDiff() error = %v", err)
 	}
