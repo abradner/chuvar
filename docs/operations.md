@@ -1606,10 +1606,14 @@ curl -X POST http://127.0.0.1:8080/api/tokens \
 **Each one-time code works once.** For the next action, wait for the next code, at most half a minute, or use a passkey. An action that fails doesn't use its code up, except that adding a passkey does so at its first step. If chuvar says that a code has been used and it wasn't you,
 someone has seen it and has that device's token: revoke the token. Such a try is in the audit log as `second_factor_reused`.
 
-If it says that the last code is from the future, the clock of this computer was ahead when you used it. If it never was, someone has changed the database: follow "Shut everyone else out", above. Otherwise check the clock. Use a passkey, or let that device start afresh, in `psql` as the owner of the database:
+If it says that the last code is from the future, the clock of this computer was ahead when you used it. If it never was, someone has changed the database: follow "Shut everyone else out", above. Otherwise check the clock. Use a passkey, or let that one device start afresh, in `psql` as the owner of the database. Reset it by
+its id, not by its label: two devices can have the same label, and a code that the other one has just used would work again. It is the one
+whose last code is in the future:
 
 ```sql
-UPDATE reviewer_tokens SET last_code_step = 0 WHERE label = 'the device';
+SELECT id, label, created_at, to_timestamp(last_code_step * 30) AS last_code FROM reviewer_tokens
+WHERE revoked_at IS NULL AND last_code_step > 0 ORDER BY last_code_step DESC;
+UPDATE reviewer_tokens SET last_code_step = 0 WHERE id = 'the id from that list';
 ```
 
 **After five wrong codes within 24 hours a token has to wait** before its next one counts: a minute, then twice as long after each further wrong code, up to an hour. Until then the answer is `429`, even to the right code. Each
