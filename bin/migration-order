@@ -16,11 +16,11 @@
 # What it can't see: what lands on main after it ran. Two pull requests can both
 # pass and then merge in the wrong order, so run it again right before a merge.
 #
-# The run on main after such a merge fails, unless a later merge cancels it while
-# it is still queued. But it fails only once: the next push compares with a main
-# that already has the bad order, and passes. bin/release-tag looks at the tip
-# alone, so it doesn't stop a release after that either. Whoever sees `migrations`
-# red on main has to repair the order; a green run after it proves nothing.
+# The run on main after such a merge fails, but only that one: the next push
+# compares with a main that already has the bad order, and passes. bin/release-tag
+# looks at the tip alone, so it doesn't stop a release after that either. Whoever
+# sees `migrations` red on main has to repair the order; a green run after it
+# proves nothing.
 #
 # It leaves edits and deletions of merged migrations to review. AGENTS.md §4
 # rules edits out, but the followup PR of a stack has made them, and renumbering
