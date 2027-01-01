@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// answerTimeout is longer than apiserver's own limit for a request (REQUEST_TIMEOUT, 10s unless it is set), so that an
+// action that got no answer is not still going on there when its result is looked up. Tests shorten it.
+var answerTimeout = 15 * time.Second
+
+const (
+	// maxAnswer is far above what a page of grants can take.
+	maxAnswer = 8 << 20
+	// maxLooks is how often the list may have changed before this gives up on it, and maxPages how long one look may take. There are
+	// 50 grants on a page.
+	maxLooks = 10
+	maxPages = 2000
+	// justOver is how far apiserver's clock may be from the one of Postgres. apiserver says which grants are active, but Postgres
+	// decides which ones work.
+	justOver = 5 * time.Minute
+)
+
+// grant is internal/api's grantView, which that package does not export.
+// TestShapes_MatchTheAPI compares the two.
+type grant struct {
+	ID        string     `json:"id"`
+	Subject   string     `json:"subject"`
+	Scopes    []string   `json:"scopes"`
+	Depth     string     `json:"depth"`
+	Active    *bool      `json:"active"` // nil if the answer doesn't say
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+
+	// The rest is judge's.
+	state string
+	// mayWork is also true if that is only possible. Such a grant is never reported as gone.
+	mayWork bool
+}
+
+const (
+	active  = "active"
+	expired = "expired"
+	revoked = "revoked"
+	unclear = "unclear" // the answer doesn't say, or contradicts itself
+)
+
+// judge sets the state of a grant that apiserver described at now, by its own clock.
+func (g *grant) judge(now time.Time) {
+	// A minute, since answers take time and their dates have no fractions.
+	endsLater := g.ExpiresAt == nil || g.ExpiresAt.After(now.Add(time.Minute))
+	endedBefore := g.ExpiresAt != nil && g.ExpiresAt.Before(now.Add(-time.Minute))
+	switch {
+	case g.Active == nil, *g.Active && (g.RevokedAt != nil || endedBefore), !*g.Active && g.RevokedAt == nil && endsLater:
+		g.state = unclear
+	case *g.Active:
+		g.state = active
+	case g.RevokedAt != nil:
+		g.state = revoked
+	default:
+		g.state = expired
+	}
+	g.mayWork = g.state == active || g.state == unclear || g.state == expired && g.ExpiresAt.After(now.Add(-justOver))
+}
+
+type grantPage struct {
+	Items      []grant `json:"items"`
+	NextCursor *string `json:"next_cursor,omitempty"`
+}
+
+// refusal is an answer from apiserver other than the one that means success.
+type refusal struct {
+	status int
+	reason string
+}
+
+func (r *refusal) Error() string {
+	if r.reason == "" {
+		return fmt.Sprintf("apiserver answered with status %d", r.status)
+	}
+	return fmt.Sprintf("apiserver says: %s (status %d)", r.reason, r.status)
+}
+
+var errStopped = errors.New("stopped")
+
+// credentialRefused reports whether the token was turned down.
+func credentialRefused(err error) bool {
+	var r *refusal
+	return errors.As(err, &r) && (r.status == http.StatusUnauthorized || r.status == http.StatusForbidden || r.status == http.StatusTooManyRequests)
+}
+
+// client has its own few lines of HTTP instead of using sseclient.Client: that one drops the reason that apiserver gives, and
+// here the person has to know what is wrong.
+type client struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+func newClient(address, token string) (*client, error) {
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("CHUVAR_API_BASE_URL has to look like http://127.0.0.1:8080 (the value is not shown, in case it is a secret)")
+	}
+	// The token goes to this address only: not to one that it redirects to, and not to a proxy from the environment.
+	direct := http.DefaultTransport.(*http.Transport).Clone()
+	direct.Proxy = nil
+	return &client{
+		base:  u.Scheme + "://" + u.Host + strings.TrimRight(u.EscapedPath(), "/"),
+		token: token,
+		http: &http.Client{
+			Transport:     direct,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+// do sends one request and reads the answer into answer, unless that is nil. Any status but want is a refusal.
+func (c *client) do(ctx context.Context, method, path string, answer any, want int) (http.Header, error) {
+	limited, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(limited, method, c.base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+
+	noAnswer := func(err error) error {
+		var u *url.Error
+		if errors.As(err, &u) {
+			err = u.Err
+		}
+		switch {
+		case ctx.Err() != nil:
+			return errStopped
+		case errors.Is(err, context.DeadlineExceeded):
+			return fmt.Errorf("no answer from %s within %s", c.base, answerTimeout)
+		default:
+			return fmt.Errorf("no usable answer from %s: %w", c.base, err)
+		}
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, noAnswer(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+	if err != nil {
+		return nil, noAnswer(err)
+	}
+	if resp.StatusCode != want {
+		var problem struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &problem) // if something else answered, the status has to do
+		return nil, &refusal{status: resp.StatusCode, reason: truncate(safe(problem.Error), 300)}
+	}
+	if answer != nil {
+		if err := json.Unmarshal(raw, answer); err != nil {
+			return nil, noAnswer(fmt.Errorf("that is not what apiserver sends: %w", err))
+		}
+	}
+	return resp.Header, nil
+}
+
+// grants returns every grant that subject has or had, newest first, and the time by apiserver's clock when it last looked. A grant
+// that is made later than that can't be in it. With an error it returns what it could read.
+//
+// Pages come newest first, so a grant made in the meantime is on none of the pages that are still to come. So it looks at the
+// first page again, and at as many more as have something new, until one look takes a single page.
+func (c *client) grants(ctx context.Context, subject string) ([]grant, time.Time, error) {
+	var found []grant
+	at := map[string]int{} // where in found each id is
+	now := time.Now()
+	for look := range maxLooks {
+		query := url.Values{"subject": {subject}}
+		seen := map[string]bool{}
+		for {
+			if len(seen) == maxPages {
+				return found, now, fail(exitUnclear, "it has more than %d pages", maxPages)
+			}
+			var page grantPage
+			header, err := c.do(ctx, http.MethodGet, "/api/grants?"+query.Encode(), &page, http.StatusOK)
+			if err != nil {
+				return found, now, err
+			}
+			if t, err := http.ParseTime(header.Get("Date")); err == nil {
+				now = t
+			}
+			if page.Items == nil {
+				return found, now, fmt.Errorf("no usable answer from %s: it has no list of grants in it", c.base)
+			}
+			if len(page.Items) == 0 && page.NextCursor != nil {
+				return found, now, fmt.Errorf("no usable answer from %s: it has an empty page that is not the last one", c.base)
+			}
+			isNew := false
+			for _, g := range page.Items {
+				if g.ID == "" || g.Subject != subject {
+					return found, now, fmt.Errorf("no usable answer from %s: it has a grant without an id or of another subject in it", c.base)
+				}
+				g.judge(now)
+				if i, known := at[g.ID]; known {
+					found[i] = g
+					continue
+				}
+				isNew = true
+				at[g.ID] = len(found)
+				found = append(found, g)
+			}
+			if page.NextCursor == nil || look > 0 && !isNew {
+				break
+			}
+			if seen[*page.NextCursor] {
+				return found, now, fmt.Errorf("no usable answer from %s: its pages go round in a circle", c.base)
+			}
+			seen[*page.NextCursor] = true
+			query.Set("cursor", *page.NextCursor)
+		}
+		if query.Get("cursor") == "" {
+			slices.SortStableFunc(found, func(x, y grant) int { return y.CreatedAt.Compare(x.CreatedAt) })
+			return found, now, nil
+		}
+	}
+	return found, now, fail(exitUnclear, "new grants kept appearing while it was read")
+}

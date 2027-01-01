@@ -22,7 +22,7 @@ const marker = "MARKERSECRET"
 // A mistyped setting must not put the secret in it into a log, and the message has to
 // name the setting, or nobody can fix it.
 func TestPrograms_NeverPrintASecretSetting(t *testing.T) {
-	programs := []string{"apiserver", "approver", "mcpserver", "migrate", "pushbridge", "vault"}
+	programs := []string{"apiserver", "approver", "grants", "mcpserver", "migrate", "pushbridge", "vault"}
 	if runtime.GOOS == "linux" {
 		programs = append(programs, "brokerd") // builds only there
 	}
@@ -63,7 +63,7 @@ func TestPrograms_NeverPrintASecretSetting(t *testing.T) {
 	for _, p := range programs {
 		settings := addresses
 		switch p {
-		case "approver", "pushbridge":
+		case "approver", "grants", "pushbridge":
 			settings = map[string]setting{"the token instead of its file": {"CHUVAR_API_TOKEN_FILE", marker, "CHUVAR_API_TOKEN_FILE"}}
 		case "mcpserver":
 			settings = map[string]setting{"the token instead of its file": {"CHUVAR_AGENT_TOKEN_FILE", marker, "CHUVAR_AGENT_TOKEN_FILE"}}
@@ -98,7 +98,10 @@ func runProgram(t *testing.T, limit time.Duration, path string, env ...string) s
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path)
-	if filepath.Base(path) == "vault" {
+	switch filepath.Base(path) {
+	case "grants":
+		cmd.Args = append(cmd.Args, "list", "agent-a")
+	case "vault":
 		cmd.Args = append(cmd.Args, "status")
 	}
 	cmd.Env = append([]string{"HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH")}, env...)
