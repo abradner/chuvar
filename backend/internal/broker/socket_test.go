@@ -9,15 +9,42 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// listen does what brokerd does to get its socket. The claim lasts until the
+// test ends.
+func listen(t *testing.T, socketPath string) (*net.UnixListener, error) {
+	t.Helper()
+	claim, err := ClaimSocket(socketPath)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(claim.Release)
+	return claim.Listen()
+}
+
+// listenUnclaimed stands for a program that knows nothing of the lock.
+func listenUnclaimed(t *testing.T, socketPath string) *net.UnixListener {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln
+}
 
 func TestListen_DirectoryAndSocketPermissions(t *testing.T) {
 	dir := t.TempDir()
 	socketPath := filepath.Join(dir, "nested", "brokerd.sock")
 
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -41,20 +68,258 @@ func TestListen_DirectoryAndSocketPermissions(t *testing.T) {
 }
 
 func TestListen_StaleSocketIsReplaced(t *testing.T) {
-	dir := t.TempDir()
-	socketPath := filepath.Join(dir, "brokerd.sock")
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	leaveStaleSocket(t, socketPath)
 
-	ln1, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
-		t.Fatalf("first Listen: %v", err)
+		t.Fatalf("Listen (should replace the stale socket file): %v", err)
 	}
-	ln1.Close() // simulates an unclean shutdown: the socket file is left behind
+	defer ln.Close()
+	requireReachable(t, socketPath, ln)
+}
 
-	ln2, err := Listen(socketPath)
+// leaveStaleSocket leaves what a brokerd that was killed leaves: a socket file
+// that nothing listens on. An ordinary Close would remove the file.
+func leaveStaleSocket(t *testing.T, socketPath string) {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
 	if err != nil {
-		t.Fatalf("second Listen (should replace the stale socket file): %v", err)
+		t.Fatalf("making a stale socket: %v", err)
 	}
-	defer ln2.Close()
+	ln.SetUnlinkOnClose(false)
+	ln.Close()
+	if _, err := os.Lstat(socketPath); err != nil {
+		t.Fatalf("the stale socket is not there: %v", err)
+	}
+}
+
+// requireReachable checks that a client of socketPath gets to ln and not to
+// some other listener, or to none. Nothing else may be accepting from ln.
+func requireReachable(t *testing.T, socketPath string, ln *net.UnixListener) {
+	t.Helper()
+	client, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("dialling the listener that should be there: %v", err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatalf("writing to the listener: %v", err)
+	}
+	ln.SetDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
+	// An earlier Listen may have left its probe in the queue: a connection that
+	// ends without a byte.
+	for {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			t.Fatalf("the client did not reach this listener: %v", err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
+		got := make([]byte, 5)
+		n, _ := conn.Read(got)
+		conn.Close()
+		if n > 0 {
+			return
+		}
+	}
+}
+
+// A second brokerd must leave the first one's socket alone. Taking the path
+// over would leave the first running, with its key, where no client can reach it.
+// The first keeps its claim when its socket file is gone, and while it finishes
+// what it has accepted.
+func TestClaimSocket_LastsUntilItIsReleased(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	first, err := ClaimSocket(socketPath)
+	if err != nil {
+		t.Fatalf("first ClaimSocket: %v", err)
+	}
+	defer first.Release()
+	requireRefused := func(when string) {
+		t.Helper()
+		second, err := ClaimSocket(socketPath)
+		if err == nil {
+			second.Release()
+			t.Fatalf("a second claim succeeded while the first %s", when)
+		}
+		if !strings.Contains(err.Error(), "another brokerd") {
+			t.Errorf("error = %q, want it to name another brokerd", err)
+		}
+	}
+
+	requireRefused("was starting")
+	ln, err := first.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	requireRefused("was listening")
+	requireReachable(t, socketPath, ln)
+	if err := os.Remove(socketPath); err != nil {
+		t.Fatalf("deleting the socket file: %v", err)
+	}
+	requireRefused("was listening on a deleted file")
+	ln.Close()
+	requireRefused("was stopping")
+
+	first.Release()
+	third, err := listen(t, socketPath)
+	if err != nil {
+		t.Fatalf("after the first let go: %v", err)
+	}
+	defer third.Close()
+	requireReachable(t, socketPath, third)
+}
+
+// What took the path in the meantime is not this brokerd's to remove.
+func TestListen_ClosingLeavesAnotherSocketAlone(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	ln, err := listen(t, socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	if err := os.Remove(socketPath); err != nil {
+		t.Fatalf("deleting the socket file: %v", err)
+	}
+	other := listenUnclaimed(t, socketPath)
+
+	ln.Close()
+	requireReachable(t, socketPath, other)
+}
+
+// Between the claim and Listen a person may be unlocking the key. Clients are
+// turned away until brokerd can answer them.
+func TestClaimSocket_DoesNotListenYet(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	leaveStaleSocket(t, socketPath)
+	claim, err := ClaimSocket(socketPath)
+	if err != nil {
+		t.Fatalf("ClaimSocket: %v", err)
+	}
+	defer claim.Release()
+
+	if c, err := net.Dial("unix", socketPath); err == nil {
+		c.Close()
+		t.Fatal("a client got a connection that nobody is ready to answer")
+	}
+}
+
+// A program that does not know the lock is found by asking the socket, both
+// before the key is unlocked and right before listening.
+func TestSocket_RefusesWhileSomethingElseListens(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+	claim, err := ClaimSocket(socketPath)
+	if err != nil {
+		t.Fatalf("ClaimSocket: %v", err)
+	}
+	other := listenUnclaimed(t, socketPath)
+
+	ln, lateErr := claim.Listen()
+	if lateErr == nil {
+		ln.Close()
+	}
+	claim.Release()
+	claim, earlyErr := ClaimSocket(socketPath)
+	if earlyErr == nil {
+		claim.Release()
+	}
+	for when, err := range map[string]error{"Listen": lateErr, "ClaimSocket": earlyErr} {
+		if err == nil || !strings.Contains(err.Error(), "already listening") {
+			t.Errorf("%s: error = %v, want it to say that something is already listening", when, err)
+		}
+	}
+	requireReachable(t, socketPath, other)
+}
+
+// Only a refused connection shows that a socket is stale. After any other
+// answer, somebody may still be using it.
+func TestListen_RefusesWhenItCannotTell(t *testing.T) {
+	tests := map[string]func(t *testing.T, socketPath string){
+		// What a brokerd that hangs looks like.
+		"its queue is full": func(t *testing.T, socketPath string) {
+			fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("socket: %v", err)
+			}
+			t.Cleanup(func() { unix.Close(fd) }) //nolint:errcheck
+			if err := unix.Bind(fd, &unix.SockaddrUnix{Name: socketPath}); err != nil {
+				t.Fatalf("bind: %v", err)
+			}
+			if err := unix.Listen(fd, 0); err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			for range 100 {
+				c, err := net.DialTimeout("unix", socketPath, 100*time.Millisecond)
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { c.Close() })
+			}
+			t.Fatal("the queue did not fill up")
+		},
+		"it is another kind of socket": func(t *testing.T, socketPath string) {
+			c, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: socketPath, Net: "unixgram"})
+			if err != nil {
+				t.Fatalf("ListenUnixgram: %v", err)
+			}
+			t.Cleanup(func() { c.Close() })
+		},
+	}
+	for name, occupy := range tests {
+		t.Run(name, func(t *testing.T) {
+			socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+			occupy(t, socketPath)
+			before, err := os.Lstat(socketPath)
+			if err != nil {
+				t.Fatalf("lstat: %v", err)
+			}
+
+			ln, err := listen(t, socketPath)
+			if err == nil {
+				ln.Close()
+				t.Fatal("Listen replaced a socket that somebody may be using")
+			}
+			if !strings.Contains(err.Error(), "cannot tell") {
+				t.Errorf("error = %q, want it to say that it cannot tell", err)
+			}
+			if after, err := os.Lstat(socketPath); err != nil || !os.SameFile(before, after) {
+				t.Errorf("the socket was removed or replaced (%v)", err)
+			}
+		})
+	}
+}
+
+// However many start at once over a stale socket, one gets it, and clients reach
+// that one.
+func TestListen_ManyAtOnceLeaveOneReachable(t *testing.T) {
+	for range 50 {
+		socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
+		leaveStaleSocket(t, socketPath)
+
+		start := make(chan struct{})
+		listeners := make(chan *net.UnixListener, 8)
+		var wg sync.WaitGroup
+		for range cap(listeners) {
+			wg.Go(func() {
+				<-start
+				if ln, err := listen(t, socketPath); err == nil {
+					listeners <- ln
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(listeners)
+
+		var got []*net.UnixListener
+		for ln := range listeners {
+			defer ln.Close()
+			got = append(got, ln)
+		}
+		if len(got) != 1 {
+			t.Fatalf("%d of 8 got the socket, want exactly 1", len(got))
+		}
+		requireReachable(t, socketPath, got[0])
+	}
 }
 
 func TestListen_RefusesNonSocketAtPath(t *testing.T) {
@@ -64,7 +329,7 @@ func TestListen_RefusesNonSocketAtPath(t *testing.T) {
 		t.Fatalf("writing fixture file: %v", err)
 	}
 
-	if _, err := Listen(path); err == nil {
+	if _, err := listen(t, path); err == nil {
 		t.Fatal("Listen() over an existing regular file: want error, got nil")
 	}
 	// The file must survive — Listen must never delete something it didn't
@@ -80,7 +345,7 @@ func TestListen_RefusesNonSocketAtPath(t *testing.T) {
 // response rather than hanging or crashing the connection goroutine.
 func TestServe_MalformedJSONRejected(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -119,7 +384,7 @@ func TestServe_MalformedJSONRejected(t *testing.T) {
 // limit.
 func TestServe_OversizedRequestRejected(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -166,7 +431,7 @@ func TestServe_OversizedRequestRejected(t *testing.T) {
 // actually happens rather than merely being documented.
 func TestServe_WaitsForInFlightHandlersBeforeReturning(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -233,7 +498,7 @@ func TestServe_WaitsForInFlightHandlersBeforeReturning(t *testing.T) {
 // slow and only prove the same thing indirectly.
 func TestHandleConn_HandlerContextHasConnectionDeadline(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -289,7 +554,7 @@ func TestHandleConn_HandlerContextHasConnectionDeadline(t *testing.T) {
 // every real chuvar deployment per the spike's host facts) is accepted.
 func TestPeerUIDMatches_SameUserAccepted(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -332,7 +597,7 @@ func TestHandleConn_CrossUserConnectionNeverReachesSocketPath(t *testing.T) {
 	requireCrossUserTestSupport(t)
 
 	socketPath := filepath.Join(t.TempDir(), "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -390,7 +655,7 @@ func TestHandleConn_SOPeercredRejectsDifferentUID(t *testing.T) {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	socketPath := filepath.Join(dir, "brokerd.sock")
-	ln, err := Listen(socketPath)
+	ln, err := listen(t, socketPath)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}

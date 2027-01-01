@@ -32,8 +32,23 @@ const connDeadline = 10 * time.Second
 // implementation; tests substitute their own.
 type Handler func(ctx context.Context, req Request) Result
 
-// Listen creates (or replaces a stale) Unix socket at socketPath, with the
-// directory+socket permission hygiene the #77 spike found to be the one
+// Socket is this process's claim on a socket path. Only one process at a time
+// has it, from before it listens until after it has stopped, so that no second
+// brokerd can take the path over and leave the first one running, with its
+// signing key, where no client can reach it.
+type Socket struct {
+	path string
+	lock *os.File
+}
+
+// ClaimSocket claims socketPath without listening on it yet: until Listen,
+// clients are turned away. Call it before unlocking the signing key, so that a
+// start that cannot succeed ends before anyone is asked for that.
+//
+// It refuses if another brokerd has the path, or if anything else may be
+// listening there.
+//
+// The directory gets the permission hygiene the #77 spike found to be the one
 // thing socket-path permissions can actually guarantee: they gate
 // *cross-user* access (a different OS user, or a misconfigured
 // world-writable socket) and nothing finer — same-uid processes connect
@@ -45,7 +60,7 @@ type Handler func(ctx context.Context, req Request) Result
 // parent directory component — a 0700 directory is what makes "only this
 // uid can even reach the socket path" true end to end, not just true of
 // the leaf file's own mode bits.
-func Listen(socketPath string) (*net.UnixListener, error) {
+func ClaimSocket(socketPath string) (*Socket, error) {
 	dir := filepath.Dir(socketPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("broker: creating socket directory %s: %w", dir, err)
@@ -58,29 +73,104 @@ func Listen(socketPath string) (*net.UnixListener, error) {
 		return nil, fmt.Errorf("broker: chmod socket directory %s: %w", dir, err)
 	}
 
-	// A stale socket file from a previous, uncleanly-terminated run makes
-	// bind() fail with "address already in use" even though nothing is
-	// listening — remove it first. Only ever removes a socket, never a
-	// regular file: if something else occupies this path, refusing is
-	// safer than deleting a file this process doesn't understand.
-	if info, err := os.Lstat(socketPath); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("broker: %s exists and is not a socket; refusing to remove it", socketPath)
-		}
-		if err := os.Remove(socketPath); err != nil {
-			return nil, fmt.Errorf("broker: removing stale socket %s: %w", socketPath, err)
-		}
-	}
-
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	lock, err := lockSocketPath(socketPath)
 	if err != nil {
-		return nil, fmt.Errorf("broker: listening on %s: %w", socketPath, err)
+		return nil, err
 	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
+	s := &Socket{path: socketPath, lock: lock}
+	if err := removeStaleSocket(socketPath); err != nil {
+		s.Release()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Listen starts listening on the claimed path. Closing the listener leaves the
+// socket file there: by then the file may be someone else's, and the next start
+// removes a stale one anyway.
+func (s *Socket) Listen() (*net.UnixListener, error) {
+	// Once more, because a person may have taken minutes to unlock the key, and
+	// not every program that could listen here knows the lock.
+	if err := removeStaleSocket(s.path); err != nil {
+		return nil, err
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.path, Net: "unix"})
+	if err != nil {
+		return nil, fmt.Errorf("broker: listening on %s: %w", s.path, err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(s.path, 0o600); err != nil {
 		ln.Close() //nolint:errcheck // the chmod error is the one worth reporting
-		return nil, fmt.Errorf("broker: chmod socket %s: %w", socketPath, err)
+		return nil, fmt.Errorf("broker: chmod socket %s: %w", s.path, err)
 	}
 	return ln, nil
+}
+
+// Release gives the path up to the next brokerd. Call it last: after the
+// listener is closed, its connections are done, and the signing key is destroyed.
+func (s *Socket) Release() {
+	s.lock.Close() //nolint:errcheck // this releases the lock, and so does the end of the process
+}
+
+// lockSocketPath takes the lock that stands for the claim. The socket alone could
+// not: its file can be deleted under a running brokerd, and two that start
+// together could both find it stale.
+//
+// The lock is on a file next to the socket and ends with the process that holds
+// it, however that ends. The file stays, and blocks nobody. Nothing may delete
+// it while a brokerd runs: the next one would make and lock a new file.
+func lockSocketPath(socketPath string) (*os.File, error) {
+	path := socketPath + ".lock"
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("broker: opening the lock for the socket: %w", err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close() //nolint:errcheck // the lock error is the one worth reporting
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("broker: another brokerd has %s: it is running, or still starting or stopping. "+
+				"Only one can use that socket; stop the other one, or wait until it has ended", socketPath)
+		}
+		return nil, fmt.Errorf("broker: locking %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// probeTimeout bounds the wait for an answer from whatever owns the socket. A
+// local listener answers at once, even one whose process is busy.
+const probeTimeout = time.Second
+
+// removeStaleSocket removes the socket file that an earlier brokerd left, since
+// nobody can listen on that path while it is there. It removes nothing else: not
+// a file of another kind, not a socket that somebody listens on, and not one
+// where it cannot tell. Only a refused connection says that nobody does.
+func removeStaleSocket(socketPath string) error {
+	info, err := os.Lstat(socketPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("broker: looking at the socket path: %w", err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("broker: %s exists and is not a socket; refusing to remove it", socketPath)
+	}
+
+	conn, err := net.DialTimeout("unix", socketPath, probeTimeout)
+	switch {
+	case err == nil:
+		conn.Close() //nolint:errcheck // nothing was sent
+		return fmt.Errorf("broker: something is already listening on %s; refusing to take the socket over. "+
+			"Stop that first, if it is an older brokerd, or set BROKERD_SOCKET_PATH to another path", socketPath)
+	case !errors.Is(err, unix.ECONNREFUSED):
+		return fmt.Errorf("broker: cannot tell whether something is still listening on %s, so refusing to replace it. "+
+			"If no brokerd is running, remove that file and start again: %w", socketPath, err)
+	}
+
+	if err := os.Remove(socketPath); err != nil {
+		return fmt.Errorf("broker: removing stale socket %s: %w", socketPath, err)
+	}
+	return nil
 }
 
 // Serve accepts connections until ctx is cancelled, handling each with
@@ -136,7 +226,7 @@ func handleConn(ctx context.Context, conn *net.UnixConn, handle Handler) {
 	defer conn.Close()
 
 	if !peerUIDMatches(conn) {
-		// See Listen's doc comment: directory+socket permissions already
+		// See ClaimSocket's doc comment: directory+socket permissions already
 		// gate cross-user access at connect() time, so reaching this
 		// branch at all means either a same-uid caller somehow spoofing
 		// SO_PEERCRED (not possible via any socket API — see the #77
@@ -226,7 +316,7 @@ func writeResult(conn *net.UnixConn, res Result) {
 //
 // This is the cheap, kernel-enforced half of the spike's two-control
 // recommendation (uid gate + per-grant token); Broker.Handle's token check
-// against Cache.Lookup is the other, load-bearing half — see Listen's doc
+// against Cache.Lookup is the other, load-bearing half — see ClaimSocket's doc
 // comment for why the uid check alone is "free defense-in-depth" against a
 // different OS user, not the actual authorization boundary on a
 // single-OS-user deployment.
