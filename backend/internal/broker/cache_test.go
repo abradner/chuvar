@@ -2,8 +2,13 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestCache_LoadAndLookup(t *testing.T) {
@@ -135,24 +140,32 @@ func TestCache_Lookup_ExpiredGrantExcluded(t *testing.T) {
 // comment describes: a grant that was active when Load ran, but whose
 // expiry has since passed, before any refresh has happened. Lookup must
 // still deny it — expiry is enforced live, not merely at load time.
+//
+// The lookups run on synctest's clock, which moves only when the test sleeps,
+// so no amount of load can expire the grant early. Loading stays outside: a
+// database connection cannot be used in there.
 func TestCache_Lookup_ExpiresBetweenRefreshes(t *testing.T) {
 	pool := testPool(t)
-	soon := 50 * time.Millisecond
-	fx := insertCapabilityGrant(t, pool, "agent-a", "agent@example.com", []string{"git.sign:github.com/abradner/chuvar"}, &soon)
+	ttl := time.Hour
+	fx := insertCapabilityGrant(t, pool, "agent-a", "agent@example.com", []string{"git.sign:github.com/abradner/chuvar"}, &ttl)
 
 	c := NewCache(pool)
 	if err := c.Load(context.Background()); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if _, ok := c.Lookup(fx.Token); !ok {
-		t.Fatal("Lookup immediately after Load: ok = false, want true (grant hasn't expired yet)")
-	}
 
-	time.Sleep(100 * time.Millisecond)
+	expiry := fx.ExpiresAt.Truncate(time.Microsecond) // what Postgres keeps
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(expiry) - time.Microsecond)
+		if _, ok := c.Lookup(fx.Token); !ok {
+			t.Fatal("Lookup just before the grant's expiry: ok = false, want true")
+		}
 
-	if _, ok := c.Lookup(fx.Token); ok {
-		t.Fatal("Lookup after the grant's expiry elapsed (no reload in between): ok = true, want false")
-	}
+		time.Sleep(time.Microsecond)
+		if _, ok := c.Lookup(fx.Token); ok {
+			t.Fatal("Lookup at the grant's expiry (no reload in between): ok = true, want false")
+		}
+	})
 }
 
 func TestCache_Lookup_RevokedGrantExcludedAfterReload(t *testing.T) {
@@ -308,20 +321,41 @@ func TestCache_Watch_RevocationPropagatesViaNotify(t *testing.T) {
 	defer cancel()
 	go c.Watch(ctx, time.Hour) // long reconcile interval: this test is about the NOTIFY path, not the poll fallback
 
-	// Give the watch loop time to establish its LISTEN before revoking —
-	// otherwise the notification could fire before anyone's listening for
-	// it (NOTIFY has no delivery guarantee to a not-yet-subscribed
-	// session).
-	time.Sleep(200 * time.Millisecond)
+	// A notification sent before the watch loop listens is lost.
+	waitForListener(t, pool)
 
 	revokeGrant(t, pool, fx.GrantID)
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, ok := c.Lookup(fx.Token); !ok {
-			return // propagated
+	eventually(t, "the revocation to reach the cache via LISTEN/NOTIFY", func() bool {
+		_, ok := c.Lookup(fx.Token)
+		return !ok
+	})
+}
+
+// waitForListener returns the process id of the Postgres backend that listens
+// for revocations, once there is one. An idle backend shows its last command, so
+// by then the LISTEN has taken effect.
+func waitForListener(t *testing.T, pool *pgxpool.Pool) int32 {
+	t.Helper()
+	var pid int32
+	eventually(t, "a connection to LISTEN for revocations", func() bool {
+		err := pool.QueryRow(context.Background(), `SELECT pid FROM pg_stat_activity
+			WHERE datname = current_database() AND state = 'idle' AND query = 'LISTEN chuvar_grant_revoked'`).Scan(&pid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("looking for the listening connection: %v", err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		return err == nil
+	})
+	return pid
+}
+
+// eventually waits for ok. Its limit only ends a test that has failed, so it is
+// far longer than a loaded machine needs.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 30s for %s", what)
+		}
 	}
-	t.Fatal("revocation did not propagate to the cache via LISTEN/NOTIFY within 5s")
 }
