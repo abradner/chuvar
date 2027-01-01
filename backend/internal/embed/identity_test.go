@@ -1,6 +1,10 @@
 package embed
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 // If this fails, the vectors that are stored under the old identity have to be
 // made again. Only change it together with that.
@@ -56,5 +60,23 @@ func TestIdentity_Comparable(t *testing.T) {
 	}
 	if (Identity{}).Comparable(Identity{}) {
 		t.Error("two unknown models are taken for the same")
+	}
+}
+
+// The script that fetches the model has its own copy of what is pinned. CI runs
+// this only if something under backend/ changes too.
+func TestIdentity_IsWhatTheScriptFetches(t *testing.T) {
+	script, err := os.ReadFile("../../../bin/fetch-embedding-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, revision, _ := strings.Cut(miniLM.Version, ":")
+	for _, want := range []string{
+		"\nMODEL_SHA256=" + miniLM.SHA256 + "\n",
+		"\nMODEL_URL=https://huggingface.co/" + repo + "/resolve/" + revision + "/$MODEL_FILE\n",
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Errorf("the script doesn't have %q", strings.TrimSpace(want))
+		}
 	}
 }
