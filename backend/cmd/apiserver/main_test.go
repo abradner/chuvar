@@ -87,7 +87,7 @@ func TestWarnIfNoEnrolledDevice_SucceedsInBothStates(t *testing.T) {
 		t.Error("warnIfNoEnrolledDevice() with no enrolled device and no latch = false, want true (this is exactly the state createToken accepts a bearer token alone in)")
 	}
 
-	if _, err := st.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP"); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 	warned, err = warnIfNoEnrolledDevice(ctx, st)
@@ -119,7 +119,7 @@ func TestWarnIfNoEnrolledDevice_ConsultsTheDurableLatch(t *testing.T) {
 	// Step 1 only — clear the factor rows directly, the same technique
 	// store/enrollment_latch_test.go's clearAllFactors uses, and deliberately
 	// do NOT reset the latch (that's the separate, hand-run Step 2).
-	if _, err := st.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP"); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 	clearAllFactors(t, ctx)
@@ -174,7 +174,7 @@ func TestBootstrapReviewerToken_SkipsWhenActiveTokenExists(t *testing.T) {
 	st := testStore(t)
 	ctx := context.Background()
 
-	if _, err := st.CreateReviewerToken(ctx, "already-here", "some-other-value", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "already-here", "some-other-value", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -205,7 +205,7 @@ func TestBootstrapReviewerToken_ReusableAfterFullRevocation(t *testing.T) {
 	if len(tokens) != 1 {
 		t.Fatalf("ListReviewerTokens() = %d tokens, want 1", len(tokens))
 	}
-	if err := st.RevokeReviewerToken(ctx, tokens[0].ID); err != nil {
+	if err := st.RevokeReviewerToken(ctx, tokens[0].ID, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 
@@ -369,7 +369,7 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("after init: error = %v", err)
 	}
-	if _, err := sealed.CreateReviewerToken(ctx, "device", "plaintext-token", "JBSWY3DPEHPK3PXP"); err != nil {
+	if _, err := sealed.CreateReviewerToken(ctx, "device", "plaintext-token", "JBSWY3DPEHPK3PXP", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Errorf("CreateReviewerToken() on the opened store: %v", err)
 	}
 
@@ -384,7 +384,7 @@ func TestOpenSealedStore_OpensOnlyWithAnEnrolledKey(t *testing.T) {
 	}
 	w.trip("refused_query", "")
 	exitCode(t, codes)
-	if _, err := tripped.CreateReviewerToken(ctx, "device", "another-token", "JBSWY3DPEHPK3PXP"); !errors.Is(err, custody.ErrKeyDestroyed) {
+	if _, err := tripped.CreateReviewerToken(ctx, "device", "another-token", "JBSWY3DPEHPK3PXP", store.AuthenticatedReviewer{Label: "test"}); !errors.Is(err, custody.ErrKeyDestroyed) {
 		t.Errorf("after a trip: error = %v, want ErrKeyDestroyed", err)
 	}
 

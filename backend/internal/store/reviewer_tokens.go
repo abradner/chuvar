@@ -55,9 +55,14 @@ func totpBinding(tokenID string) custody.Binding {
 // requires a Store built by NewSealed: without a key the only way to satisfy
 // the caller would be to write the secret in the clear, and that is the exact
 // failure this column was changed to close.
-func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpSecret string) (ReviewerToken, error) {
+//
+// by is who creates it, and is recorded with it.
+func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpSecret string, by AuthenticatedReviewer) (ReviewerToken, error) {
 	if label == "" {
 		return ReviewerToken{}, fmt.Errorf("store: reviewer token label must not be empty")
+	}
+	if by.Label == "" {
+		return ReviewerToken{}, fmt.Errorf("store: a reviewer token needs to know who creates it")
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
@@ -102,6 +107,13 @@ func (s *Store) CreateReviewerToken(ctx context.Context, label, plaintext, totpS
 		if err := qtx.SetEnrollmentLatch(ctx); err != nil {
 			return ReviewerToken{}, fmt.Errorf("store: set enrollment latch: %w", err)
 		}
+	}
+	factor := "none"
+	if sealed != nil {
+		factor = "code"
+	}
+	if err := logByToken(ctx, qtx, "reviewer_token_created", by, map[string]string{"token_id": row.ID, "label": row.Label, "factor": factor}); err != nil {
+		return ReviewerToken{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ReviewerToken{}, fmt.Errorf("store: commit tx: %w", err)
@@ -163,7 +175,34 @@ func (s *Store) AuthenticateReviewerToken(ctx context.Context, plaintext string)
 // keyless Store gating an approval endpoint is a misconfigured deployment. It
 // should surface as a 500 the operator investigates, not as a wrong code the
 // operator retries.
-func (s *Store) VerifyReviewerTOTP(ctx context.Context, tokenID, code string) (bool, error) {
+//
+// Each code that is checked is recorded, right or wrong. After a few wrong ones the error is TooManyCodesError until the token has
+// waited: see attempts. action is what the code was for.
+func (s *Store) VerifyReviewerTOTP(ctx context.Context, by AuthenticatedReviewer, action, code string) (bool, error) {
+	count, wait, err := s.codes.take(ctx, by.ID)
+	if err != nil {
+		return false, err
+	}
+	if count == 0 {
+		return false, &TooManyCodesError{Wait: wait}
+	}
+	ok, err := s.totpHolds(ctx, by.ID, code)
+	if err != nil || ok {
+		s.codes.giveBack(by.ID)
+	}
+	if err != nil {
+		return false, err
+	}
+	d := factorDetail{Factor: "code", Action: action}
+	if ok {
+		err = s.logFactor(ctx, "second_factor_used", by, d)
+		return err == nil, err
+	}
+	d.WrongIn24h, d.PausedSeconds = count, int(wait.Seconds())
+	return false, s.logFactor(ctx, "second_factor_failed", by, d)
+}
+
+func (s *Store) totpHolds(ctx context.Context, tokenID, code string) (bool, error) {
 	sealed, err := s.q.GetReviewerTOTPSecret(ctx, tokenID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -203,15 +242,17 @@ func (s *Store) ListReviewerTokens(ctx context.Context) ([]ReviewerToken, error)
 // RevokeReviewerToken marks a token revoked. Errors (rather than silently
 // no-opping) on an already-revoked or nonexistent ID, matching RevokeGrant's
 // stance in grants.go — the consent/audit path doesn't paper over a bad request.
-func (s *Store) RevokeReviewerToken(ctx context.Context, id string) error {
-	rows, err := s.q.RevokeReviewerToken(ctx, id)
-	if err != nil {
-		return fmt.Errorf("store: revoke reviewer token: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("store: reviewer token %s not found or already revoked", id)
-	}
-	return nil
+func (s *Store) RevokeReviewerToken(ctx context.Context, id string, by AuthenticatedReviewer) error {
+	return s.audited(ctx, "reviewer_token_revoked", by, map[string]string{"token_id": id}, func(q *sqlcgen.Queries) error {
+		rows, err := q.RevokeReviewerToken(ctx, id)
+		if err != nil {
+			return fmt.Errorf("store: revoke reviewer token: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("store: reviewer token %s not found or already revoked", id)
+		}
+		return nil
+	})
 }
 
 // CountActiveReviewerTokens reports how many non-revoked tokens currently exist —

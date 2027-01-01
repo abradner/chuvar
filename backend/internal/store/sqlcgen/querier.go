@@ -48,6 +48,9 @@ type Querier interface {
 	// stolen bearer token racing the operator during re-enrollment.
 	EnrollmentLatchSet(ctx context.Context) (bool, error)
 	FactVisibleToScopes(ctx context.Context, arg FactVisibleToScopesParams) (bool, error)
+	// For attempts: how long ago each wrong second factor of this token was, the newest first. apiserver's role can add an entry with any
+	// date. One from the future would keep the token waiting until then, or not at all.
+	FailedFactorAges(ctx context.Context, arg FailedFactorAgesParams) ([]float64, error)
 	// embedding_1/embedding_2 are the same repeated-named-param workaround used
 	// elsewhere in this migration (see facts.sql's SearchFacts) — bound to the
 	// identical value at the call site.

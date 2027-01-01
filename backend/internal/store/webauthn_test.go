@@ -30,7 +30,7 @@ func jsonEqual(t *testing.T, got, want []byte) bool {
 // every test here, only the returned ID.
 func seedReviewer(t *testing.T, s *Store, label string) string {
 	t.Helper()
-	tok, err := s.CreateReviewerToken(context.Background(), label, "plaintext-"+label, "")
+	tok, err := s.CreateReviewerToken(context.Background(), label, "plaintext-"+label, "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -167,7 +167,7 @@ func TestWebAuthnCredential_RevokedCredentialIDIsReusable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWebAuthnCredential() error = %v", err)
 	}
-	if err := s.RevokeWebAuthnCredential(ctx, first.ID, reviewer); err != nil {
+	if err := s.RevokeWebAuthnCredential(ctx, first.ID, AuthenticatedReviewer{ID: reviewer, Label: "test"}); err != nil {
 		t.Fatalf("RevokeWebAuthnCredential() error = %v", err)
 	}
 	if _, err := s.CreateWebAuthnCredential(ctx, reviewer, "second", []byte("reusable-id"), []byte("pub2"), "none", nil, nil, 0, false, false, "test-actor"); err != nil {
@@ -188,14 +188,14 @@ func TestWebAuthnCredential_RevokeScopedToOwner(t *testing.T) {
 
 	// b must not be able to revoke a's credential — RevokeWebAuthnCredential is
 	// scoped by (id, reviewer_token_id), unlike RevokeReviewerToken.
-	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, b); err == nil {
+	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, AuthenticatedReviewer{ID: b, Label: "test"}); err == nil {
 		t.Fatal("RevokeWebAuthnCredential() by a non-owning reviewer succeeded, want an error")
 	}
 
-	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, a); err != nil {
+	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, AuthenticatedReviewer{ID: a, Label: "test"}); err != nil {
 		t.Fatalf("RevokeWebAuthnCredential() by the owner: error = %v, want success", err)
 	}
-	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, a); err == nil {
+	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, AuthenticatedReviewer{ID: a, Label: "test"}); err == nil {
 		t.Fatal("RevokeWebAuthnCredential() on an already-revoked credential succeeded, want an error")
 	}
 }
@@ -390,11 +390,11 @@ func TestReviewerHasTOTP(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	enrolled, err := s.CreateReviewerToken(ctx, "enrolled", "plaintext-enrolled", "JBSWY3DPEHPK3PXP")
+	enrolled, err := s.CreateReviewerToken(ctx, "enrolled", "plaintext-enrolled", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
-	unenrolled, err := s.CreateReviewerToken(ctx, "unenrolled", "plaintext-unenrolled", "")
+	unenrolled, err := s.CreateReviewerToken(ctx, "unenrolled", "plaintext-unenrolled", "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -538,7 +538,7 @@ func TestCountEverEnrolledWebAuthnCredentials_MonotonicUnderRevocation(t *testin
 		t.Fatalf("CountEverEnrolledWebAuthnCredentials() after enrollment = %d, %v; want 1, nil", n, err)
 	}
 
-	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, reviewer); err != nil {
+	if err := s.RevokeWebAuthnCredential(ctx, cred.ID, AuthenticatedReviewer{ID: reviewer, Label: "test"}); err != nil {
 		t.Fatalf("RevokeWebAuthnCredential() error = %v", err)
 	}
 	if n, err := s.CountEverEnrolledWebAuthnCredentials(ctx); err != nil || n != 1 {

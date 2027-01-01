@@ -326,8 +326,19 @@ func (a *API) verifyWebAuthnAssertionHeader(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusUnauthorized, errWebAuthnRequired)
 		return false
 	}
+	// noted records an assertion that does not hold. Without the entry it has answered already.
+	noted := func() bool {
+		if err := a.Store.NoteFailedAssertion(r.Context(), reviewer, actionOf(r)); err != nil {
+			writeStoreError(w, http.StatusInternalServerError, "verifyWebAuthnAssertionHeader", "could not audit", err)
+			return false
+		}
+		return true
+	}
 	body, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil {
+		if !noted() {
+			return false
+		}
 		writeError(w, http.StatusBadRequest, fmt.Errorf("%s header is not valid base64: %w", webauthnAssertionHeader, err))
 		return false
 	}
@@ -338,6 +349,9 @@ func (a *API) verifyWebAuthnAssertionHeader(w http.ResponseWriter, r *http.Reque
 		return false
 	}
 	if !ok {
+		if !noted() {
+			return false
+		}
 		writeError(w, http.StatusUnauthorized, errWebAuthnChallenge)
 		return false
 	}
@@ -349,6 +363,9 @@ func (a *API) verifyWebAuthnAssertionHeader(w http.ResponseWriter, r *http.Reque
 
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(body)
 	if err != nil {
+		if !noted() {
+			return false
+		}
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid webauthn assertion: %w", err))
 		return false
 	}
@@ -376,6 +393,9 @@ func (a *API) verifyWebAuthnAssertionHeader(w http.ResponseWriter, r *http.Reque
 		// attacker iterating on a forged assertion learn which part to fix
 		// next; the full error still reaches the server log via
 		// writeStoreError for real debugging. Found in review.
+		if !noted() {
+			return false
+		}
 		writeStoreError(w, http.StatusUnauthorized, "verifyWebAuthnAssertionHeader", "invalid or expired webauthn assertion", err)
 		return false
 	}
@@ -391,7 +411,7 @@ func (a *API) verifyWebAuthnAssertionHeader(w http.ResponseWriter, r *http.Reque
 		return false
 	}
 
-	action := r.Method + " " + r.URL.Path
+	action := actionOf(r)
 
 	// Both branches below pair a real state mutation (revoke+flag on a clone
 	// signal; the sign counter otherwise) with the audit event describing it,
@@ -486,7 +506,7 @@ func (a *API) listWebAuthnCredentials(w http.ResponseWriter, r *http.Request) {
 func (a *API) revokeWebAuthnCredential(w http.ResponseWriter, r *http.Request) {
 	reviewer := reviewerFromContext(r.Context())
 	id := r.PathValue("id")
-	if err := a.Store.RevokeWebAuthnCredential(r.Context(), id, reviewer.ID); err != nil {
+	if err := a.Store.RevokeWebAuthnCredential(r.Context(), id, reviewer); err != nil {
 		writeStoreError(w, http.StatusConflict, "revokeWebAuthnCredential", "could not revoke credential — it may not exist, already be revoked, or not belong to this reviewer", err)
 		return
 	}

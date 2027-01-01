@@ -14,7 +14,7 @@ func TestAgentTokens_CreateAuthenticateTouchRevoke(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	tok, err := s.CreateAgentToken(ctx, "mcpserver-laptop", "alex-laptop mcpserver", "plaintext-one")
+	tok, err := s.CreateAgentToken(ctx, "mcpserver-laptop", "alex-laptop mcpserver", "plaintext-one", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
@@ -54,7 +54,7 @@ func TestAgentTokens_CreateAuthenticateTouchRevoke(t *testing.T) {
 		t.Fatal("AuthenticateAgentToken() with a never-issued token succeeded, want failure")
 	}
 
-	if err := s.RevokeAgentToken(ctx, tok.ID); err != nil {
+	if err := s.RevokeAgentToken(ctx, tok.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeAgentToken() error = %v", err)
 	}
 
@@ -69,7 +69,7 @@ func TestAgentTokens_CreateAuthenticateTouchRevoke(t *testing.T) {
 	}
 
 	// Revoking again should fail, not silently succeed.
-	if err := s.RevokeAgentToken(ctx, tok.ID); err == nil {
+	if err := s.RevokeAgentToken(ctx, tok.ID, AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("RevokeAgentToken() on an already-revoked token succeeded, want an error")
 	}
 }
@@ -78,7 +78,7 @@ func TestAgentTokens_NonexistentIDRevokeFails(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	if err := s.RevokeAgentToken(ctx, "00000000-0000-0000-0000-000000000000"); err == nil {
+	if err := s.RevokeAgentToken(ctx, "00000000-0000-0000-0000-000000000000", AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("RevokeAgentToken() on a nonexistent ID succeeded, want an error")
 	}
 }
@@ -87,14 +87,14 @@ func TestAgentTokens_ListIncludesRevoked(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	a, err := s.CreateAgentToken(ctx, "subject-a", "device-a", "plaintext-a")
+	a, err := s.CreateAgentToken(ctx, "subject-a", "device-a", "plaintext-a", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
-	if _, err := s.CreateAgentToken(ctx, "subject-b", "device-b", "plaintext-b"); err != nil {
+	if _, err := s.CreateAgentToken(ctx, "subject-b", "device-b", "plaintext-b", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
-	if err := s.RevokeAgentToken(ctx, a.ID); err != nil {
+	if err := s.RevokeAgentToken(ctx, a.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeAgentToken() error = %v", err)
 	}
 
@@ -116,7 +116,7 @@ func TestCreateAgentToken_EmptySubjectRejected(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	if _, err := s.CreateAgentToken(ctx, "", "label", "plaintext"); err == nil {
+	if _, err := s.CreateAgentToken(ctx, "", "label", "plaintext", AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("CreateAgentToken() with an empty subject succeeded, want an error")
 	}
 }
@@ -125,7 +125,7 @@ func TestCreateAgentToken_EmptyLabelRejected(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	if _, err := s.CreateAgentToken(ctx, "subject", "", "plaintext"); err == nil {
+	if _, err := s.CreateAgentToken(ctx, "subject", "", "plaintext", AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("CreateAgentToken() with an empty label succeeded, want an error")
 	}
 }
@@ -141,10 +141,10 @@ func TestAgentTokens_DoNotAuthenticateAsReviewerAndViceVersa(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	if _, err := s.CreateAgentToken(ctx, "agent-subject", "agent-label", "shared-plaintext-agent-side"); err != nil {
+	if _, err := s.CreateAgentToken(ctx, "agent-subject", "agent-label", "shared-plaintext-agent-side", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
-	if _, err := s.CreateReviewerToken(ctx, "reviewer-label", "shared-plaintext-reviewer-side", ""); err != nil {
+	if _, err := s.CreateReviewerToken(ctx, "reviewer-label", "shared-plaintext-reviewer-side", "", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -214,7 +214,7 @@ func TestAuthenticateAgentToken_TouchFailureIsReturnedNotMaskedAsAuthenticated(t
 	s, pool := testStore(t)
 	ctx := context.Background()
 
-	if _, err := s.CreateAgentToken(ctx, "agent-touch-failure", "device", "touch-failure-plaintext"); err != nil {
+	if _, err := s.CreateAgentToken(ctx, "agent-touch-failure", "device", "touch-failure-plaintext", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
 

@@ -35,11 +35,11 @@ func newStolenVault(t *testing.T, rows int) stolenVault {
 	v := stolenVault{pool: pool, owner: New(service.pool), custodyKey: testSecretKey(t), recovery: testSecretKey(t)}
 	initVault(t, v.owner, v.custodyKey, v.recovery)
 	v.before = unlocked(t, service.pool, v.custodyKey)
-	a, err := v.before.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
+	a, err := v.before.CreateReviewerToken(ctx, "a", "token-a", totpSecretA, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
-	b, err := v.before.CreateReviewerToken(ctx, "b", "token-b", totpSecretB)
+	b, err := v.before.CreateReviewerToken(ctx, "b", "token-b", totpSecretB, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
-	require.NoError(t, v.before.RevokeReviewerToken(ctx, b.ID))
+	require.NoError(t, v.before.RevokeReviewerToken(ctx, b.ID, AuthenticatedReviewer{Label: "test"}))
 	v.deviceA, v.deviceB = a.ID, b.ID
 	addRows(t, v.before, rows)
 	v.wrappings = keyRows(t, pool, `SELECT id::text || '/' || kind, wrapped_key FROM kek_wrappings WHERE wrapped_key IS NOT NULL`)
@@ -228,7 +228,7 @@ func TestReplaceKeys_ARunningProcessCannotSealAnyMore(t *testing.T) {
 			return err
 		},
 		"enrol": func() error {
-			_, err := v.before.CreateReviewerToken(ctx, "c", "token-c", totpSecretA)
+			_, err := v.before.CreateReviewerToken(ctx, "c", "token-c", totpSecretA, AuthenticatedReviewer{Label: "test"})
 			return err
 		},
 		"seal older rows": func() error {
@@ -296,7 +296,7 @@ func TestReplaceKeys_WaitsForEveryKindOfWrite(t *testing.T) {
 			return err
 		}},
 		"enrol": {"INSERT ON reviewer_tokens", func(ctx context.Context, s *Store) error {
-			_, err := s.CreateReviewerToken(ctx, "late", "token-late", totpSecretA)
+			_, err := s.CreateReviewerToken(ctx, "late", "token-late", totpSecretA, AuthenticatedReviewer{Label: "test"})
 			return err
 		}},
 		"seal older rows": {"UPDATE ON grant_requests", func(ctx context.Context, s *Store) error {

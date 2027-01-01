@@ -426,7 +426,7 @@ func (s *Store) FlagWebAuthnCredentialCloneWarningAudited(ctx context.Context, c
 }
 
 // RevokeWebAuthnCredential marks a credential revoked. Scoped to
-// reviewerTokenID — a reviewer can only revoke its own credentials, matching
+// by — a reviewer can only revoke its own credentials, matching
 // ListWebAuthnCredentialsForReviewer's per-owner scoping rather than
 // reviewer_tokens' unrestricted "any token revokes any token" stance,
 // because unlike device tokens (all equally the one operator's own devices,
@@ -434,18 +434,20 @@ func (s *Store) FlagWebAuthnCredentialCloneWarningAudited(ctx context.Context, c
 // reviewer tokens belong to the same operator. Errors (rather than silently
 // no-opping) on an already-revoked, nonexistent, or not-owned id, matching
 // RevokeReviewerToken's stance.
-func (s *Store) RevokeWebAuthnCredential(ctx context.Context, id, reviewerTokenID string) error {
-	rows, err := s.q.RevokeWebAuthnCredential(ctx, sqlcgen.RevokeWebAuthnCredentialParams{
-		ID:              id,
-		ReviewerTokenID: reviewerTokenID,
+func (s *Store) RevokeWebAuthnCredential(ctx context.Context, id string, by AuthenticatedReviewer) error {
+	return s.audited(ctx, "webauthn_credential_revoked", by, map[string]string{"id": id}, func(q *sqlcgen.Queries) error {
+		rows, err := q.RevokeWebAuthnCredential(ctx, sqlcgen.RevokeWebAuthnCredentialParams{
+			ID:              id,
+			ReviewerTokenID: by.ID,
+		})
+		if err != nil {
+			return fmt.Errorf("store: revoke webauthn credential: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("store: webauthn credential %s not found, already revoked, or not owned by this reviewer", id)
+		}
+		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("store: revoke webauthn credential: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("store: webauthn credential %s not found, already revoked, or not owned by this reviewer", id)
-	}
-	return nil
 }
 
 // WebAuthn ceremony purposes — the two kinds of server-side challenge state

@@ -20,13 +20,18 @@ type Store struct {
 	// material to get a Store. The methods that do need a key fail closed rather
 	// than falling back to plaintext; see VerifyReviewerTOTP and seal.
 	keys Keys
+
+	// codes limits wrong one-time codes, assertions only how many failed ones are recorded.
+	codes, assertions *attempts
 }
 
 // New returns a Store with no sealing key. Methods that read or write sealed
 // columns will refuse to run — deliberately, since the alternative to sealing
 // is storing the secret in the clear.
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool, q: sqlcgen.New(pool)}
+	s := &Store{pool: pool, q: sqlcgen.New(pool)}
+	s.codes, s.assertions = s.newAttempts("code"), s.newAttempts("passkey")
+	return s
 }
 
 // NewSealed returns a Store that can seal and open columns under the given data

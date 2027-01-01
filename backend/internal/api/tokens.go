@@ -228,7 +228,7 @@ func (a *API) createToken(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, http.StatusInternalServerError, "createToken.generateTOTPSecret", "could not create token", err)
 		return
 	}
-	t, err := a.Store.CreateReviewerToken(r.Context(), req.Label, plaintext, secret)
+	t, err := a.Store.CreateReviewerToken(r.Context(), req.Label, plaintext, secret, reviewerFromContext(r.Context()))
 	if err != nil {
 		writeStoreError(w, http.StatusInternalServerError, "createToken", "could not create token", err)
 		return
@@ -250,7 +250,7 @@ func (a *API) createToken(w http.ResponseWriter, r *http.Request) {
 // doc comment first; the two are coupled.
 func (a *API) revokeToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := a.Store.RevokeReviewerToken(r.Context(), id); err != nil {
+	if err := a.Store.RevokeReviewerToken(r.Context(), id, reviewerFromContext(r.Context())); err != nil {
 		writeStoreError(w, http.StatusConflict, "revokeToken", "could not revoke token — it may not exist or already be revoked", err)
 		return
 	}

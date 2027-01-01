@@ -59,7 +59,7 @@ func agentTestServer(t *testing.T, subject string, emb embed.Embedder) (srv *htt
 	t.Cleanup(srv.Close)
 
 	token = "agent-test-token-" + subject
-	if _, err := st.CreateAgentToken(ctx, subject, "test agent: "+subject, token); err != nil {
+	if _, err := st.CreateAgentToken(ctx, subject, "test agent: "+subject, token, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding agent token: %v", err)
 	}
 	return srv, st, pool, token
@@ -237,7 +237,7 @@ func TestAgentSearch_RevokedMidEmbedIsRejected(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	const token = "agent-race-token"
-	if _, err := st.CreateAgentToken(ctx, "agent-a", "race test", token); err != nil {
+	if _, err := st.CreateAgentToken(ctx, "agent-a", "race test", token, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding agent token: %v", err)
 	}
 
@@ -569,7 +569,7 @@ func TestAgentListenerRejectsReviewerToken(t *testing.T) {
 	ctx := context.Background()
 
 	const reviewerPlaintext = "a-reviewer-token"
-	if _, err := st.CreateReviewerToken(ctx, "some-reviewer", reviewerPlaintext, ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "some-reviewer", reviewerPlaintext, "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
 
@@ -584,7 +584,7 @@ func TestReviewerListenerRejectsAgentToken(t *testing.T) {
 	ctx := context.Background()
 
 	const agentPlaintext = "an-agent-token"
-	if _, err := st.CreateAgentToken(ctx, "agent-a", "some agent", agentPlaintext); err != nil {
+	if _, err := st.CreateAgentToken(ctx, "agent-a", "some agent", agentPlaintext, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding agent token: %v", err)
 	}
 
@@ -774,7 +774,7 @@ func TestAgentProposals_StoreErrorMasked(t *testing.T) {
 		t.Fatalf("CreateGrant() error = %v", err)
 	}
 	const bobToken = "bob-agent-token"
-	if _, err := st.CreateAgentToken(ctx, "bob", "bob's agent", bobToken); err != nil {
+	if _, err := st.CreateAgentToken(ctx, "bob", "bob's agent", bobToken, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding agent token: %v", err)
 	}
 
@@ -827,7 +827,7 @@ func TestAgentProposals_RateLimited(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	const token = "agent-rate-limit-token"
-	if _, err := st.CreateAgentToken(ctx, "agent-a", "rate limit test", token); err != nil {
+	if _, err := st.CreateAgentToken(ctx, "agent-a", "rate limit test", token, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding agent token: %v", err)
 	}
 
@@ -1016,7 +1016,7 @@ func TestAgentWhoami_RevokedTokenRejected(t *testing.T) {
 	if len(tokens) != 1 {
 		t.Fatalf("ListAgentTokens() = %d tokens, want 1", len(tokens))
 	}
-	if err := st.RevokeAgentToken(ctx, tokens[0].ID); err != nil {
+	if err := st.RevokeAgentToken(ctx, tokens[0].ID, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeAgentToken() error = %v", err)
 	}
 

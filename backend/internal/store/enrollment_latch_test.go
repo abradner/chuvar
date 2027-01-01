@@ -49,13 +49,13 @@ func TestEnrollmentLatch_SurvivesFactorReset(t *testing.T) {
 
 	// A factorless bootstrap token must NOT latch — the bootstrap carve-out
 	// depends on the deployment staying ungated until a real factor lands.
-	if _, err := s.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", ""); err != nil {
+	if _, err := s.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", "", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken(bootstrap) error = %v", err)
 	}
 	mustLatchSet(t, s, false, "after a factorless bootstrap token")
 
 	// Enrolling the operator's first real TOTP device sets the latch.
-	if _, err := s.CreateReviewerToken(ctx, "operator-phone", "plaintext-operator", "JBSWY3DPEHPK3PXP"); err != nil {
+	if _, err := s.CreateReviewerToken(ctx, "operator-phone", "plaintext-operator", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken(enrolled) error = %v", err)
 	}
 	mustLatchSet(t, s, true, "after enrolling a TOTP device")

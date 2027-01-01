@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -63,6 +64,41 @@ type ReadAuditDetail struct {
 // them); see ReadAuditDetail for the one event type that currently uses it.
 func (s *Store) LogAudit(ctx context.Context, eventType, subject string, factID, grantID, stagedDiffID, grantRequestID *string, scopes []string, detail []byte) error {
 	return logAudit(ctx, s.q, eventType, subject, factID, grantID, stagedDiffID, grantRequestID, scopes, detail)
+}
+
+// audited runs change and records it in the same transaction, so that neither is there without the other.
+func (s *Store) audited(ctx context.Context, eventType string, by AuthenticatedReviewer, detail map[string]string, change func(q *sqlcgen.Queries) error) error {
+	if by.Label == "" {
+		return fmt.Errorf("store: %s needs to know who acts", eventType)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	qtx := s.q.WithTx(tx)
+	if err := change(qtx); err != nil {
+		return err
+	}
+	if err := logByToken(ctx, qtx, eventType, by, detail); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit tx: %w", err)
+	}
+	return nil
+}
+
+// logByToken also names the token that acted, because two of them can have the same label.
+func logByToken(ctx context.Context, q *sqlcgen.Queries, eventType string, by AuthenticatedReviewer, detail map[string]string) error {
+	if by.ID != "" {
+		detail["by_token"] = by.ID
+	}
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return fmt.Errorf("store: encode audit detail: %w", err)
+	}
+	return logAudit(ctx, q, eventType, by.Label, nil, nil, nil, nil, nil, b)
 }
 
 // logAudit's grantRequestID makes a grant_request_denied row attributable to

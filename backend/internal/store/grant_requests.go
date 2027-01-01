@@ -125,6 +125,9 @@ func (s *Store) RequestGrant(ctx context.Context, subject string, scopes []strin
 	if err != nil {
 		return GrantRequest{}, fmt.Errorf("store: insert grant request: %w", err)
 	}
+	if err := logAudit(ctx, qtx, "grant_requested", subject, nil, nil, nil, &row.ID, scopes, nil); err != nil {
+		return GrantRequest{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return GrantRequest{}, fmt.Errorf("store: commit tx: %w", err)
 	}

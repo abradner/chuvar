@@ -22,10 +22,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -406,6 +409,13 @@ func (a *API) requireExistingSecondFactor(next http.HandlerFunc) http.HandlerFun
 	}
 }
 
+// actionOf says for the audit log what a request was for. Whoever sent it chose the path, so it stays escaped: a NUL would otherwise
+// keep the entry from being written.
+func actionOf(r *http.Request) string {
+	action := r.Method + " " + r.URL.EscapedPath()
+	return action[:min(len(action), 300)]
+}
+
 // verifyTOTPCode checks the X-Chuvar-TOTP-Code header against the authenticated
 // reviewer's enrolled secret, writing the appropriate error response and
 // returning false on any failure. Factored out of requireStrongFactor so
@@ -425,7 +435,13 @@ func (a *API) verifyTOTPCode(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	reviewer := reviewerFromContext(r.Context())
-	ok, err := a.Store.VerifyReviewerTOTP(r.Context(), reviewer.ID, code)
+	ok, err := a.Store.VerifyReviewerTOTP(r.Context(), reviewer, actionOf(r), code)
+	var tooMany *store.TooManyCodesError
+	if errors.As(err, &tooMany) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(tooMany.Wait.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, tooMany)
+		return false
+	}
 	if err != nil {
 		writeStoreError(w, http.StatusInternalServerError, "verifyTOTPCode", "could not verify code", err)
 		return false

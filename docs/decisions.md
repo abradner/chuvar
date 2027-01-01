@@ -27,6 +27,41 @@ they ever appear to disagree, the newer dated entry wins.
 
 ---
 
+## 2027-01-01 — Wrong codes are limited, and every change of who may act is in the audit log
+
+**After five wrong one-time codes within 24 hours a token has to wait, longer after each further one, up to an hour. Creating and revoking reviewer and
+agent tokens, revoking a passkey, staging a proposal, asking for a grant, each second factor that is checked (failed passkeys only up to a limit), and a reviewer opening a single fact leave an audit entry.**
+
+**Context.** A one-time code has six digits, and nothing limited how often somebody with a reviewer's token could try one. And some actions left only a row in
+their own table, which `apiserver`'s database role may change, and which doesn't say who acted.
+
+**What was decided.**
+- *At most 33 wrong codes in any 24 hours for one token.* Three codes are valid at any time, so someone who keeps guessing has about one chance in 10,000 a day.
+- *An attempt counts as wrong before it is checked,* so that many at once can't get past the limit.
+- *A right code doesn't clear the wrong ones.* Otherwise a thief could go on guessing each time that the owner approves something.
+- *While a token waits, the right code is refused too.* Otherwise the limit would limit nothing.
+- *By token, not by name.* Each token has a secret of its own, so wrong codes for one say nothing about another, and a device that is enrolled again under its old name starts afresh.
+- *A restart doesn't clear the count.* `apiserver` reads it from the audit log, where its own database role can add entries but not change or remove them. With that role's password one can add wrong codes that never were. That costs a token up to an hour at the next start, and up to an hour for each wrong code that day,
+  and the same password can revoke the token anyway.
+- *Passkeys aren't limited,* because they can't be guessed. Only the entries about failed ones are.
+- *An action and its entry are saved together, or neither is.* `apiserver` answers a second factor, and a request for a single fact, only once the entry is there.
+- *New entries about what a reviewer does name the token* as well as its label, because nothing keeps two tokens from having the same label. Older kinds name only the label.
+
+**Rejected alternatives.**
+- *Locking a token until somebody unlocks it.* Whoever has it could then lock its owner out for good.
+- *One limit for all devices together.* One stolen token would stop every device.
+- *Recording every refused attempt.* Anyone with a token could fill the log faster than now.
+
+**Accepted costs.**
+- Someone with a stolen token can keep that token's codes from working until it is revoked, which any device can do without a code. With a single device, that leaves only the recovery in the guide.
+- Lists leave no entry, although the list of proposals shows the text of each. The app asks for it all the time.
+- Nothing limits how often an agent asks for a grant, or a reviewer's token opens a fact. Each adds an entry, and `apiserver`'s role can't remove them.
+- If an entry can't be written, revoking a token fails as well.
+
+**Status:** standing.
+
+---
+
 ## 2027-01-01 — A migration takes forced row security off four tables
 
 **The migration `no_rows_hidden_from_owner` takes forced row security off `kek_wrappings`, `reviewer_tokens`, `webauthn_credentials` and
