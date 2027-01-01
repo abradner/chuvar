@@ -209,7 +209,12 @@ button.secondary {
 
 .actions {
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.actions.for-selected {
+  margin-bottom: 16px;
 }
 
 .subject-field {

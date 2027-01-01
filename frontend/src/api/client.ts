@@ -156,10 +156,13 @@ export interface GrantRequest {
 
 class ApiError extends Error {
   status: number;
+  // The proposal that kept an approval from going through, if it was one.
+  diffId?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, diffId?: string) {
     super(message);
     this.status = status;
+    this.diffId = diffId;
     this.name = "ApiError";
   }
 }
@@ -201,7 +204,7 @@ async function request<T>(
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new ApiError(res.status, body.error ?? res.statusText);
+    throw new ApiError(res.status, body.error ?? res.statusText, body.diff_id);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -231,6 +234,10 @@ export const api = {
   // backend/internal/api/api.go's Routes doc comment).
   approveStagedDiff: (id: string, factor: SecondFactor) =>
     request<unknown>(`/api/staged-diffs/${id}/approve`, { method: "POST", ...factor }),
+
+  // Several proposals with one second factor: all of them are approved, or none is.
+  approveStagedDiffs: (ids: string[], factor: SecondFactor) =>
+    request<unknown>("/api/staged-diffs/approve", { method: "POST", body: JSON.stringify({ ids }), ...factor }),
 
   rejectStagedDiff: (id: string) => request<void>(`/api/staged-diffs/${id}/reject`, { method: "POST" }),
 

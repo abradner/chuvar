@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1597,4 +1599,229 @@ func auditPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestApproveStagedDiffs(t *testing.T) {
+	srv, st := testServer(t)
+	ctx := context.Background()
+	pool := auditPool(t)
+	propose := func(content string) string {
+		t.Helper()
+		d, _, err := st.ProposeDiff(ctx, "agent-a", content, []string{"preferences.color"}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.ID
+	}
+	count := func(what string) (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+what).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	approve := func(ids ...string) (int, string) {
+		t.Helper()
+		resp := doJSON(t, http.MethodPost, srv.URL+"/api/staged-diffs/approve", approveStagedDiffsRequest{IDs: ids})
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(body)
+	}
+	a, b, c := propose("the first"), propose("the second"), propose("the third")
+	same := propose("the first")
+	rejected := propose("no")
+	if err := st.RejectDiff(ctx, rejected, "someone"); err != nil {
+		t.Fatal(err)
+	}
+
+	// One that can't be approved keeps the others from it too, wherever it stands.
+	many := make([]string, maxApprovedAtOnce+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("0190a000-0000-7000-8000-%012d", i)
+	}
+	target, err := st.CommitDiff(ctx, propose("an old one"), "someone", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace := func(content string) string {
+		t.Helper()
+		d, _, err := st.ProposeDiff(ctx, "agent-a", content, []string{"preferences.color"}, nil, &target.ID, []store.GrantedScope{{Scope: "preferences.color", Depth: "full"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.ID
+	}
+	new1, new2 := replace("a new one"), replace("another new one")
+	for name, tc := range map[string]struct {
+		ids    []string
+		status int
+		says   string
+		blames string
+	}{
+		"none":                {nil, 400, "between 1 and 20", ""},
+		"too many":            {many, 400, "between 1 and 20", ""},
+		"twice":               {[]string{a, b, strings.ToUpper(a)}, 400, "twice", ""},
+		"no id":               {[]string{a, "x"}, 400, "no proposal's id", ""},
+		"unknown":             {[]string{a, "00000000-0000-0000-0000-000000000000"}, 404, "not found", "00000000-0000-0000-0000-000000000000"},
+		"decided already":     {[]string{a, rejected, b}, 409, "decided already", rejected},
+		"two with one text":   {[]string{same, a}, 409, "same text already, or another selected proposal does the same", max(a, same)},
+		"two with one target": {[]string{new2, new1}, 409, "has been replaced already, or another selected proposal does the same", max(new1, new2)},
+	} {
+		status, body := approve(tc.ids...)
+		var got errorResponse
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatal(err)
+		}
+		if status != tc.status || !strings.Contains(got.Error, tc.says) || got.DiffID != tc.blames {
+			t.Errorf("%s: status = %d, body = %s, want %d, %q, %s", name, status, body, tc.status, tc.says, tc.blames)
+		}
+		if facts, entries := count(`facts`), count(`audit_log WHERE event_type = 'diff_committed'`); facts != 1 || entries != 1 {
+			t.Fatalf("%s: something was approved", name)
+		}
+	}
+
+	// The answer is in the order that was asked for.
+	status, body := approve(c, a, b)
+	if i, j, k := strings.Index(body, "the third"), strings.Index(body, "the first"), strings.Index(body, "the second"); status != http.StatusOK || i < 0 || i > j || j > k {
+		t.Fatalf("status = %d, body = %s", status, body)
+	}
+	if n := count(`facts`); n != 4 {
+		t.Errorf("%d facts, want 4", n)
+	}
+	// One alone has no other, and as many as are allowed go through.
+	if status, body := approve(same); status != http.StatusConflict || strings.Contains(body, "another selected") {
+		t.Errorf("alone: status = %d, body = %s", status, body)
+	}
+	for i := range many {
+		many[i] = propose(fmt.Sprintf("one of many, %d", i))
+	}
+	if status, body := approve(many[:maxApprovedAtOnce]...); status != http.StatusOK {
+		t.Errorf("%d at once: status = %d, body = %s", maxApprovedAtOnce, status, body)
+	}
+	for _, id := range []string{a, b, c} {
+		if n := count(`audit_log WHERE event_type = 'diff_committed' AND subject = 'test-reviewer' AND staged_diff_id = '` + id + `'`); n != 1 {
+			t.Errorf("%d entries for %s, want 1", n, id)
+		}
+	}
+}
+
+// As many as are allowed, in both orders at the same time: one request gets them all, and the other none.
+func TestApproveStagedDiffs_Overlapping(t *testing.T) {
+	_, st := testServer(t)
+	ctx := context.Background()
+	pool := auditPool(t)
+	for round := range 5 {
+		var diffs []store.DiffToCommit
+		for i := range maxApprovedAtOnce {
+			d, _, err := st.ProposeDiff(ctx, "agent-a", fmt.Sprintf("fact %d of round %d", i, round), []string{"work"}, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diffs = append(diffs, store.DiffToCommit{ID: d.ID})
+		}
+		backwards := slices.Clone(diffs)
+		slices.Reverse(backwards)
+		results := make(chan error, 2)
+		for _, order := range [][]store.DiffToCommit{diffs, backwards} {
+			go func() { _, err := st.CommitDiffs(ctx, order, "someone"); results <- err }()
+		}
+		first, second := <-results, <-results
+		if first == nil {
+			first, second = second, first
+		}
+		if second != nil || !errors.Is(first, store.ErrDiffDecided) {
+			t.Fatalf("errors = %v and %v, want one that says the other was faster", first, second)
+		}
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM facts`).Scan(&n); err != nil || n != (round+1)*maxApprovedAtOnce {
+			t.Fatalf("%d facts after round %d: %v", n, round, err)
+		}
+	}
+}
+
+// Two requests with different proposals that replace the same facts, the other way round: the slower one hears why, and neither gets stuck.
+func TestApproveStagedDiffs_SameTargetsTheOtherWayRound(t *testing.T) {
+	_, st := testServer(t)
+	ctx := context.Background()
+	granted := []store.GrantedScope{{Scope: "work", Depth: "full"}}
+	propose := func(content string, target *string) store.DiffToCommit {
+		t.Helper()
+		d, _, err := st.ProposeDiff(ctx, "agent-a", content, []string{"work"}, nil, target, granted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.DiffToCommit{ID: d.ID}
+	}
+	for round := range 5 {
+		var targets []string
+		for i := range maxApprovedAtOnce / 2 {
+			f, err := st.CommitDiff(ctx, propose(fmt.Sprintf("old %d of round %d", i, round), nil).ID, "someone", nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets = append(targets, f.ID)
+		}
+		results := make(chan error, 2)
+		var batches [2][]store.DiffToCommit
+		for b := range batches {
+			for i := range targets {
+				batches[b] = append(batches[b], propose(fmt.Sprintf("new %d of batch %d, round %d", i, b, round), &targets[i]))
+			}
+			slices.Reverse(targets)
+		}
+		for _, batch := range batches {
+			go func() { _, err := st.CommitDiffs(ctx, batch, "someone"); results <- err }()
+		}
+		first, second := <-results, <-results
+		if first == nil {
+			first, second = second, first
+		}
+		var one *store.DiffError
+		if second != nil || !errors.Is(first, store.ErrTargetReplaced) || !errors.As(first, &one) {
+			t.Fatalf("round %d: errors = %v and %v, want one that says its fact has been replaced", round, first, second)
+		}
+	}
+}
+
+// What goes wrong in the database is not a proposal's fault.
+func TestApproveStagedDiffs_DatabaseError(t *testing.T) {
+	srv, st := testServer(t)
+	ctx := context.Background()
+	pool := auditPool(t)
+	d, _, err := st.ProposeDiff(ctx, "agent-a", "a fact", []string{"work"}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { exec(`ALTER TABLE audit_log DROP CONSTRAINT IF EXISTS not_this_one`) })
+	exec(`ALTER TABLE audit_log ADD CONSTRAINT not_this_one CHECK (event_type <> 'diff_committed') NOT VALID`)
+	resp := doJSON(t, http.MethodPost, srv.URL+"/api/staged-diffs/approve", approveStagedDiffsRequest{IDs: []string{d.ID}})
+	if got := decodeInto[errorResponse](t, resp); resp.StatusCode != http.StatusInternalServerError || got.DiffID != "" {
+		t.Errorf("status = %d, answer = %+v, want 500 and no proposal", resp.StatusCode, got)
+	}
+}
+
+func TestApproveStagedDiffs_RequiresTOTP(t *testing.T) {
+	srv, _ := testServer(t)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/staged-diffs/approve", strings.NewReader(`{"ids":["00000000-0000-0000-0000-000000000000"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testAuthToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("without a second factor: status = %d, want 401", resp.StatusCode)
+	}
 }

@@ -8,6 +8,9 @@ const VERDICT_LABEL: Record<string, string> = {
   contradiction: "⚠ Contradiction — review carefully",
 };
 
+// As in backend/internal/api: how many proposals one second factor can approve.
+const MAX_APPROVED_AT_ONCE = 20;
+
 type TargetFactState = { status: "loading" } | { status: "loaded"; fact: Fact } | { status: "error"; message: string };
 
 export function StagedDiffsPage() {
@@ -15,6 +18,11 @@ export function StagedDiffsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Ids that the reviewer has ticked, one by one. There is no "select all": each proposal has to be read.
+  const [selected, setSelected] = useState<string[]>([]);
+  const [approvingSelected, setApprovingSelected] = useState(false);
+  // The proposal that kept the last approval from going through, and why.
+  const [refused, setRefused] = useState<{ id: string; message: string } | null>(null);
   // Keyed by target_fact_id, not diff id — several diffs could (in principle)
   // target the same fact, and there's no reason to fetch it twice.
   const [targetFacts, setTargetFacts] = useState<Record<string, TargetFactState>>({});
@@ -69,12 +77,13 @@ export function StagedDiffsPage() {
   }, [diffs]);
 
   const decide = async (id: string, action: "approve" | "reject") => {
-    // approveStagedDiff is the only path (besides tests) that turns a staged
-    // diff into a real fact, so it's gated behind requireStrongFactor the
+    // approveStagedDiff and approveStagedDiffs are the only paths (besides tests) that turn a staged
+    // diff into a real fact, so they're gated behind requireStrongFactor the
     // same as a grant approval — reject isn't, since it only discards a
     // proposal. promptSecondFactor is the shared TOTP-or-passkey ceremony.
     setBusyId(id);
     setError(null);
+    setRefused(null);
     try {
       if (action === "approve") {
         const factor = await promptSecondFactor("approve");
@@ -84,12 +93,41 @@ export function StagedDiffsPage() {
         await api.rejectStagedDiff(id);
       }
       setDiffs((prev) => prev.filter((d) => d.id !== id));
+      setSelected((prev) => prev.filter((s) => s !== id));
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
     } finally {
       setBusyId(null);
     }
   };
+
+  const approveSelected = async () => {
+    // What was ticked when the button was pressed. The boxes are disabled until this is done.
+    const ids = selected;
+    setApprovingSelected(true);
+    setError(null);
+    setRefused(null);
+    try {
+      const factor = await promptSecondFactor(`approve ${ids.length} proposals`);
+      if (factor === null) return;
+      await api.approveStagedDiffs(ids, factor);
+      setDiffs((prev) => prev.filter((d) => !ids.includes(d.id)));
+      setSelected([]);
+    } catch (e) {
+      if (e instanceof ApiError && e.diffId) {
+        // Without that one the others can be tried again at once.
+        setRefused({ id: e.diffId, message: e.message });
+        setSelected((prev) => prev.filter((s) => s !== e.diffId));
+        setError("Nothing was approved, because of one proposal. It is marked below, and no longer selected.");
+      } else {
+        setError(e instanceof ApiError ? e.message : String(e));
+      }
+    } finally {
+      setApprovingSelected(false);
+    }
+  };
+
+  const busy = approvingSelected || busyId !== null;
 
   if (loading) return <p>Loading…</p>;
 
@@ -98,6 +136,14 @@ export function StagedDiffsPage() {
       <h2>Pending review</h2>
       {error && <p className="error">{error}</p>}
       {diffs.length === 0 && <p className="empty">Nothing waiting for review.</p>}
+      {diffs.length > 1 && (
+        <div className="actions for-selected">
+          <button disabled={busy || selected.length === 0} onClick={approveSelected}>
+            Approve selected ({selected.length})
+          </button>
+          {selected.length >= MAX_APPROVED_AT_ONCE && <span>At most {MAX_APPROVED_AT_ONCE} at once.</span>}
+        </div>
+      )}
       <ul className="diff-list">
         {diffs.map((d) => {
           const target = d.target_fact_id ? targetFacts[d.target_fact_id] : undefined;
@@ -106,6 +152,7 @@ export function StagedDiffsPage() {
           // target lookup is exactly the "unknowingly supersede something" risk
           // this whole panel exists to prevent.
           const targetUnresolved = !!d.target_fact_id && target?.status !== "loaded";
+          const isSelected = selected.includes(d.id);
           return (
             <li key={d.id} className="diff-card">
               <p className="diff-meta">
@@ -123,7 +170,10 @@ export function StagedDiffsPage() {
                   )}
                 </div>
               )}
-              <p className="diff-content">{d.content}</p>
+              <p className="diff-content" id={`proposal-${d.id}`}>
+                {d.content}
+              </p>
+              {refused?.id === d.id && <p className="error">{refused.message}</p>}
               <p className="diff-meta">
                 <span className="scopes">{d.proposed_scopes.join(", ")}</span>
                 {d.dedupe_verdict && (
@@ -133,10 +183,24 @@ export function StagedDiffsPage() {
                 )}
               </p>
               <div className="actions">
-                <button disabled={busyId === d.id || targetUnresolved} onClick={() => decide(d.id, "approve")}>
+                {diffs.length > 1 && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-describedby={`proposal-${d.id}`}
+                      checked={isSelected}
+                      disabled={busy || targetUnresolved || (!isSelected && selected.length >= MAX_APPROVED_AT_ONCE)}
+                      onChange={() =>
+                        setSelected((prev) => (prev.includes(d.id) ? prev.filter((s) => s !== d.id) : [...prev, d.id]))
+                      }
+                    />
+                    Select
+                  </label>
+                )}
+                <button disabled={busy || targetUnresolved} onClick={() => decide(d.id, "approve")}>
                   Approve
                 </button>
-                <button disabled={busyId === d.id} onClick={() => decide(d.id, "reject")} className="secondary">
+                <button disabled={busy} onClick={() => decide(d.id, "reject")} className="secondary">
                   Reject
                 </button>
               </div>

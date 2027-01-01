@@ -124,7 +124,9 @@ RETURNING id, content, summary, created_at, valid_at;
 INSERT INTO fact_scopes (fact_id, scope) VALUES ($1, $2);
 
 -- name: LockTargetFact :one
-SELECT invalid_at FROM facts WHERE id = $1 FOR UPDATE;
+-- Two approvals wait for each other here. A new proposal that names the fact doesn't wait, as it would with FOR UPDATE: it could hold
+-- another fact that the approval needs next.
+SELECT invalid_at FROM facts WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: SupersedeFact :exec
 UPDATE facts SET invalid_at = @invalid_at, expired_at = now(), superseded_by = @superseded_by

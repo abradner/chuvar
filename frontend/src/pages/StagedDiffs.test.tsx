@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { StagedDiffsPage } from "./StagedDiffs";
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 import type { Fact, StagedDiff } from "../api/client";
 
 vi.mock("../api/client", async () => {
@@ -12,6 +12,7 @@ vi.mock("../api/client", async () => {
     api: {
       listStagedDiffs: vi.fn(),
       approveStagedDiff: vi.fn(),
+      approveStagedDiffs: vi.fn(),
       rejectStagedDiff: vi.fn(),
       getFact: vi.fn(),
       webauthnAssertBegin: vi.fn(),
@@ -169,5 +170,112 @@ describe("StagedDiffsPage", () => {
       expect(screen.getByText("user prefers oat milk lattes")).toBeInTheDocument();
     });
     expect(screen.getByRole("button", { name: "Approve" })).not.toBeDisabled();
+  });
+
+  describe("approving several at once", () => {
+    const named = (n: number): StagedDiff => ({ ...sampleDiff, id: `diff-${n}`, content: `proposal ${n}` });
+    const boxes = () => screen.getAllByRole("checkbox", { name: "Select" });
+    const approveButton = () => screen.getByRole("button", { name: /^Approve selected/ });
+
+    it("approves only the ticked ones, with one code", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2), named(3)]);
+      vi.mocked(api.approveStagedDiffs).mockResolvedValue(undefined);
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      expect(approveButton()).toBeDisabled();
+
+      await userEvent.click(boxes()[0]);
+      await userEvent.click(boxes()[1]);
+      await userEvent.click(boxes()[1]);
+      await userEvent.click(boxes()[2]);
+      await userEvent.click(screen.getByRole("button", { name: "Approve selected (2)" }));
+
+      await waitFor(() => expect(screen.queryByText("proposal 1")).not.toBeInTheDocument());
+      expect(screen.getByText("proposal 2")).toBeInTheDocument();
+      expect(api.approveStagedDiffs).toHaveBeenCalledExactlyOnceWith(["diff-1", "diff-3"], { totpCode: "123456" });
+      expect(window.prompt).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("approve 2 proposals"));
+      expect(api.approveStagedDiff).not.toHaveBeenCalled();
+    });
+
+    it("marks the one that stood in the way, and keeps the others ticked", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2), named(3)]);
+      vi.mocked(api.approveStagedDiffs).mockRejectedValueOnce(new ApiError(409, "could not approve: it has been decided already", "diff-2"));
+      vi.mocked(api.approveStagedDiffs).mockResolvedValueOnce(undefined);
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      for (const box of boxes()) await userEvent.click(box);
+      await userEvent.click(approveButton());
+
+      const why = await screen.findByText("could not approve: it has been decided already");
+      expect(why.closest("li")).toHaveTextContent("proposal 2");
+      expect(screen.getByText(/Nothing was approved/)).toBeInTheDocument();
+      expect(boxes().map((b) => (b as HTMLInputElement).checked)).toEqual([true, false, true]);
+
+      await userEvent.click(approveButton());
+      await waitFor(() => expect(screen.queryByText("proposal 1")).not.toBeInTheDocument());
+      expect(api.approveStagedDiffs).toHaveBeenLastCalledWith(["diff-1", "diff-3"], { totpCode: "123456" });
+    });
+
+    it("says for each box which proposal it is", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2)]);
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      expect(boxes()[1]).toHaveAccessibleDescription("proposal 2");
+    });
+
+    it("keeps everything, ticks included, when it fails for another reason", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2)]);
+      vi.mocked(api.approveStagedDiffs).mockRejectedValue(new ApiError(500, "could not approve"));
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      for (const box of boxes()) await userEvent.click(box);
+      await userEvent.click(approveButton());
+
+      expect(await screen.findByText("could not approve")).toBeInTheDocument();
+      expect(screen.getByText("proposal 1")).toBeInTheDocument();
+      for (const box of boxes()) expect(box).toBeChecked();
+    });
+
+    it("does nothing when the prompt is cancelled", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2)]);
+      vi.mocked(window.prompt).mockReturnValue(null);
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      await userEvent.click(boxes()[0]);
+      await userEvent.click(approveButton());
+      expect(api.approveStagedDiffs).not.toHaveBeenCalled();
+      expect(approveButton()).toBeEnabled();
+    });
+
+    it("forgets the tick of a proposal that was rejected", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), named(2), named(3)]);
+      vi.mocked(api.rejectStagedDiff).mockResolvedValue(undefined);
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      await userEvent.click(boxes()[0]);
+      await userEvent.click(boxes()[1]);
+      await userEvent.click(screen.getAllByRole("button", { name: "Reject" })[0]);
+      expect(await screen.findByRole("button", { name: "Approve selected (1)" })).toBeEnabled();
+    });
+
+    it("can't tick one whose target can't be shown", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue([named(1), { ...named(2), target_fact_id: "fact-1" }]);
+      vi.mocked(api.getFact).mockRejectedValue(new ApiError(404, "fact not found"));
+      render(<StagedDiffsPage />);
+      await screen.findByText(/Could not load target fact/);
+      expect(boxes()[0]).toBeEnabled();
+      expect(boxes()[1]).toBeDisabled();
+    });
+
+    it("stops at 20", async () => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue(Array.from({ length: 21 }, (_, i) => named(i + 1)));
+      render(<StagedDiffsPage />);
+      await screen.findByText("proposal 1");
+      for (const box of boxes().slice(0, 20)) await userEvent.click(box);
+      expect(boxes()[20]).toBeDisabled();
+      expect(screen.getByText("At most 20 at once.")).toBeInTheDocument();
+      await userEvent.click(boxes()[0]);
+      expect(boxes()[20]).toBeEnabled();
+    });
   });
 });

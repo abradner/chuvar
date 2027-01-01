@@ -1,10 +1,13 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -143,15 +146,94 @@ func (a *API) listStagedDiffs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page[stagedDiffView]{Items: views, NextCursor: next})
 }
 
-// approveStagedDiff handles POST /api/staged-diffs/{id}/approve. This is the only
-// path in the whole system, outside the store package's own tests, that turns a
+// approveStagedDiff handles POST /api/staged-diffs/{id}/approve. This and
+// approveStagedDiffs are the only paths in the whole system, outside the store package's own tests, that turn a
 // staged diff into a real fact — see AGENTS.md §3.1. decided_by is the
 // authenticated reviewer (reviewerFromContext), not a request body field — see
 // the package comment.
 func (a *API) approveStagedDiff(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	reviewer := reviewerFromContext(r.Context()).Label
+	facts, ok := a.approve(w, r, []string{r.PathValue("id")})
+	if ok {
+		writeJSON(w, http.StatusOK, facts[0])
+	}
+}
 
+// maxApprovedAtOnce is how many proposals one second factor can approve. A person has to have read each of them.
+const maxApprovedAtOnce = 20
+
+type approveStagedDiffsRequest struct {
+	IDs []string `json:"ids"`
+}
+
+type approveStagedDiffsResponse struct {
+	Facts []store.Fact `json:"facts"`
+}
+
+// approveStagedDiffs handles POST /api/staged-diffs/approve: several proposals with one second factor, all of them or none. The caller names
+// each one. There is no way to say "all that are pending", because one could have come in that nobody has read.
+func (a *API) approveStagedDiffs(w http.ResponseWriter, r *http.Request) {
+	var req approveStagedDiffsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("decoding request body: %w", err))
+		return
+	}
+	if n := len(req.IDs); n == 0 || n > maxApprovedAtOnce {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("ids has %d entries: it takes between 1 and %d", n, maxApprovedAtOnce))
+		return
+	}
+	// The same id can be written in more than one way.
+	ids := make([]string, len(req.IDs))
+	for i, id := range req.IDs {
+		if !isUUID(id) {
+			writeError(w, http.StatusBadRequest, errors.New("ids has something in it that is no proposal's id"))
+			return
+		}
+		ids[i] = strings.ToLower(id)
+	}
+	if len(slices.Compact(slices.Sorted(slices.Values(ids)))) != len(ids) {
+		writeError(w, http.StatusBadRequest, errors.New("ids names a proposal twice"))
+		return
+	}
+	if facts, ok := a.approve(w, r, ids); ok {
+		writeJSON(w, http.StatusOK, approveStagedDiffsResponse{Facts: facts})
+	}
+}
+
+// approve turns proposals into facts, all of them or none. If that fails it has answered already, and if it was because of one of the
+// proposals, the answer names that one.
+func (a *API) approve(w http.ResponseWriter, r *http.Request, ids []string) ([]store.Fact, bool) {
+	diffs := make([]store.DiffToCommit, 0, len(ids))
+	for _, id := range ids {
+		diff, ok := a.prepareToCommit(w, r, id)
+		if !ok {
+			return nil, false
+		}
+		diffs = append(diffs, diff)
+	}
+	facts, err := a.Store.CommitDiffs(r.Context(), diffs, reviewerFromContext(r.Context()).Label)
+	var one *store.DiffError
+	if errors.As(err, &one) {
+		slog.Error("api: a proposal can't be approved", "error", err)
+		for _, why := range []error{store.ErrDiffDecided, store.ErrSameFactExists, store.ErrTargetReplaced} {
+			if errors.Is(err, why) {
+				text := "could not approve: " + why.Error()
+				if len(ids) > 1 && why != store.ErrDiffDecided { //nolint:errorlint // why comes from the list
+					text += ", or another selected proposal does the same"
+				}
+				writeJSON(w, http.StatusConflict, errorResponse{Error: text, DiffID: one.DiffID})
+				return nil, false
+			}
+		}
+	}
+	if err != nil {
+		writeStoreError(w, http.StatusInternalServerError, "approveStagedDiff.CommitDiff", "could not approve", err)
+		return nil, false
+	}
+	return facts, true
+}
+
+func (a *API) prepareToCommit(w http.ResponseWriter, r *http.Request, id string) (store.DiffToCommit, bool) {
+	var none store.DiffToCommit
 	diff, err := a.Store.GetStagedDiff(r.Context(), id)
 	if err != nil {
 		// GetStagedDiff wraps every failure the same way, including a real DB
@@ -161,31 +243,26 @@ func (a *API) approveStagedDiff(w http.ResponseWriter, r *http.Request) {
 		// server-side via writeStoreError (never echoed to the client) — same
 		// distinction as grantRequestExists in grant_requests.go.
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusNotFound, errors.New("staged diff not found"))
-			return
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "staged diff not found", DiffID: id})
+			return none, false
 		}
 		writeStoreError(w, http.StatusInternalServerError, "approveStagedDiff", "could not look up staged diff", err)
-		return
+		return none, false
 	}
 
 	vec, err := a.Embedder.Embed(r.Context(), diff.Content)
 	if err != nil {
 		writeStoreError(w, http.StatusInternalServerError, "approveStagedDiff.Embed", "could not embed diff content", err)
-		return
+		return none, false
 	}
 
 	summary, err := a.Summarizer.Summarize(r.Context(), diff.Content)
 	if err != nil {
 		writeStoreError(w, http.StatusInternalServerError, "approveStagedDiff.Summarize", "could not summarize diff content", err)
-		return
+		return none, false
 	}
 
-	fact, err := a.Store.CommitDiff(r.Context(), id, reviewer, vec, summary)
-	if err != nil {
-		writeStoreError(w, http.StatusConflict, "approveStagedDiff.CommitDiff", "could not approve diff — it may no longer be pending", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, fact)
+	return store.DiffToCommit{ID: id, Embedding: vec, Summary: summary}, true
 }
 
 // rejectStagedDiff handles POST /api/staged-diffs/{id}/reject. decided_by is the

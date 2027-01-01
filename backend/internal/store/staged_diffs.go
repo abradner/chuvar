@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -432,7 +434,7 @@ func (s *Store) RejectDiff(ctx context.Context, diffID, decidedBy string) error 
 	return nil
 }
 
-// CommitDiff is the only path that ever inserts into `facts`. It approves and
+// CommitDiff, or CommitDiffs for several, is the only path that ever inserts into `facts`. It approves and
 // materializes a pending diff in one atomic transaction: insert the fact + its
 // scopes, soft-invalidate the superseded fact if this diff targets one (never
 // hard-delete — see the migration comment on bi-temporal columns), and mark the
@@ -450,23 +452,108 @@ func (s *Store) RejectDiff(ctx context.Context, diffID, decidedBy string) error 
 // distinction matters (fail closed to no-content, not empty-content, at summary
 // depth).
 func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedding []float32, summary string) (Fact, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Fact{}, fmt.Errorf("store: begin commit tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
-	qtx := s.q.WithTx(tx)
-
-	sl, err := s.sealer(ctx, qtx, DataKeyPurposeVault)
+	facts, err := s.CommitDiffs(ctx, []DiffToCommit{{ID: diffID, Embedding: embedding, Summary: summary}}, decidedBy)
 	if err != nil {
 		return Fact{}, err
 	}
+	return facts[0], nil
+}
+
+// DiffToCommit is what CommitDiffs needs for each proposal; see CommitDiff.
+type DiffToCommit struct {
+	ID        string
+	Embedding []float32
+	Summary   string
+}
+
+// Why a proposal can't be approved as things stand.
+var (
+	ErrDiffDecided    = errors.New("it has been decided already")
+	ErrSameFactExists = errors.New("there is a fact with the same text already")
+	ErrTargetReplaced = errors.New("the fact that it replaces has been replaced already")
+)
+
+// DiffError says which proposal kept CommitDiffs from committing any, for one of the three reasons above. With the last two, the other fact
+// can also be one that the same call was about to make. Any other error comes as it is: it is the database's, or a proposal that
+// ProposeDiff would never have let in.
+type DiffError struct {
+	DiffID string
+	Err    error
+}
+
+func (e *DiffError) Error() string { return e.Err.Error() }
+func (e *DiffError) Unwrap() error { return e.Err }
+
+// CommitDiffs is CommitDiff for several proposals in one transaction: all of them become facts, or none does. Each leaves an audit entry of
+// its own. The facts come back in the order of diffs.
+func (s *Store) CommitDiffs(ctx context.Context, diffs []DiffToCommit, decidedBy string) ([]Fact, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("store: begin commit tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op if already committed
+	qtx := s.q.WithTx(tx)
+	sl, err := s.sealer(ctx, qtx, DataKeyPurposeVault)
+	if err != nil {
+		return nil, err
+	}
+	// In the order of their ids, which is also the order of the locks.
+	order := make([]int, len(diffs))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(diffs[a].ID, diffs[b].ID) })
+	if len(diffs) > 1 {
+		if err := lockAll(ctx, qtx, diffs, order); err != nil {
+			return nil, err
+		}
+	}
+	facts := make([]Fact, len(diffs))
+	for _, i := range order {
+		facts[i], err = commitDiff(ctx, qtx, sl, diffs[i], decidedBy)
+		if errors.Is(err, ErrDiffDecided) || errors.Is(err, ErrSameFactExists) || errors.Is(err, ErrTargetReplaced) {
+			return nil, &DiffError{DiffID: diffs[i].ID, Err: err}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("store: commit staged diffs: %w", err)
+	}
+	return facts, nil
+}
+
+// lockAll takes every lock that commitDiff will take, for all of diffs: first the proposals, then the facts that they replace, each in the
+// order of their ids. Otherwise two transactions that replace the same facts in another order could each hold what the other one needs.
+func lockAll(ctx context.Context, qtx *sqlcgen.Queries, diffs []DiffToCommit, order []int) error {
+	var targets []string
+	for _, i := range order {
+		diff, err := qtx.LoadStagedDiffForUpdate(ctx, diffs[i].ID)
+		if err != nil {
+			return fmt.Errorf("store: load staged diff %s: %w", diffs[i].ID, err)
+		}
+		if diff.TargetFactID != nil {
+			targets = append(targets, *diff.TargetFactID)
+		}
+	}
+	slices.Sort(targets)
+	for _, id := range slices.Compact(targets) {
+		if _, err := qtx.LockTargetFact(ctx, id); err != nil {
+			return fmt.Errorf("store: lock target fact %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func commitDiff(ctx context.Context, qtx *sqlcgen.Queries, sl sealer, d DiffToCommit, decidedBy string) (Fact, error) {
+	diffID, embedding, summary := d.ID, d.Embedding, d.Summary
 	diff, err := qtx.LoadStagedDiffForUpdate(ctx, diffID)
 	if err != nil {
 		return Fact{}, fmt.Errorf("store: load staged diff %s: %w", diffID, err)
 	}
 	if diff.Status != string(DiffPending) {
-		return Fact{}, fmt.Errorf("store: diff %s is not pending (status=%s)", diffID, diff.Status)
+		return Fact{}, fmt.Errorf("store: diff %s is not pending (status=%s): %w", diffID, diff.Status, ErrDiffDecided)
 	}
 
 	// The dedupe verdict was computed once, at ProposeDiff time. Two identical
@@ -490,7 +577,7 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 		return Fact{}, fmt.Errorf("store: duplicate content check: %w", err)
 	}
 	if dupExists {
-		return Fact{}, fmt.Errorf("store: an active fact with identical content already exists; re-review before committing diff %s", diffID)
+		return Fact{}, fmt.Errorf("store: an active fact with identical content already exists; re-review before committing diff %s: %w", diffID, ErrSameFactExists)
 	}
 
 	embParam, err := toVectorParam(embedding)
@@ -550,8 +637,8 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 		// could both pass an unlocked "WHERE invalid_at IS NULL" check, both
 		// UPDATE, and both get marked committed — silently losing one
 		// supersession link with no error raised (exactly the kind of silent
-		// partial failure AGENTS.md §6 forbids in the write/audit path). FOR
-		// UPDATE serializes the two transactions: the second one blocks here
+		// partial failure AGENTS.md §6 forbids in the write/audit path). The
+		// lock serializes the two transactions: the second one blocks here
 		// until the first commits, then re-reads the now-current invalid_at and
 		// correctly detects the conflict instead of racing past it.
 		targetInvalidAt, err := qtx.LockTargetFact(ctx, *diff.TargetFactID)
@@ -559,7 +646,7 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 			return Fact{}, fmt.Errorf("store: lock target fact %s: %w", *diff.TargetFactID, err)
 		}
 		if targetInvalidAt != nil {
-			return Fact{}, fmt.Errorf("store: target fact %s was already superseded by another diff", *diff.TargetFactID)
+			return Fact{}, fmt.Errorf("store: target fact %s was already superseded by another diff: %w", *diff.TargetFactID, ErrTargetReplaced)
 		}
 
 		if err := qtx.SupersedeFact(ctx, sqlcgen.SupersedeFactParams{
@@ -580,8 +667,5 @@ func (s *Store) CommitDiff(ctx context.Context, diffID, decidedBy string, embedd
 		return Fact{}, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return Fact{}, fmt.Errorf("store: commit staged diff %s: %w", diffID, err)
-	}
 	return f, nil
 }
