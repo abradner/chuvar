@@ -8,7 +8,7 @@ import "strings"
 // everything again when it changes.
 //
 // It says what the vectors are meant to be from. How far that was checked is for
-// the Embedder to say.
+// the Embedder to say: see LocalModel.Identity.
 //
 // The engine's version is not part of it: another llama.cpp build should give the
 // same vectors but for rounding.
