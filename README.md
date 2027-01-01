@@ -46,14 +46,91 @@ See [`AGENTS.md`](AGENTS.md) for the full architecture, stack, dev commands,
 and coding conventions — it's written as onboarding for both human and AI
 contributors and is the actual source of truth for how to work in this repo.
 
-Quick start:
+### Quick start
 
-```sh
-mise install                 # Go 1.26, Bun 1.3
-docker compose up -d         # Postgres + pgvector, local dev only
-cd backend && go run ./cmd/mcpserver   # MCP server (needs MCP_SUBJECT set)
-cd frontend && bun install && bun run dev   # approval UI
-```
+For development only: the vault's key is kept in a plain file, and everything
+connects as the owner of the database. Before chuvar holds anything you care
+about, follow [`docs/operations.md`](docs/operations.md) instead ("Least-privilege
+database roles" and "The master key").
+
+**Never start an agent from a terminal that you use for these steps.** It would
+inherit whatever is set there. That is why the steps keep the database's address
+and the tokens in files, and name a file only for the command that needs it. An
+agent that runs as your user can still read those files, which is one more reason
+to keep this setup for development.
+
+1. Install the tools and start the database:
+
+   ```sh
+   mise install                  # the versions in mise.toml
+   docker compose up -d --wait   # Postgres + pgvector on 127.0.0.1:54322
+   ```
+
+2. Put the database's address in a file that only you can read:
+
+   ```sh
+   mkdir -p ~/.config/chuvar
+   (umask 077 && echo 'postgres://chuvar:chuvar_dev_only@127.0.0.1:54322/chuvar?sslmode=disable' > ~/.config/chuvar/dev-owner.url)
+   ```
+
+   If you set `CHUVAR_DB_PASSWORD` in `.env`, open this file in an editor and put
+   that password in place of `chuvar_dev_only`. Typed into a command, it would
+   stay in your shell's history.
+
+3. Create the tables and the vault's keys. Only `cmd/migrate` changes the schema,
+   and only `vault init` creates the first keys; `apiserver` refuses to start
+   without either.
+
+   ```sh
+   cd backend
+   export CHUVAR_CUSTODY_BACKEND=file CHUVAR_CUSTODY_ALLOW_UNSEALED=1
+   DATABASE_URL_FILE=~/.config/chuvar/dev-owner.url go run ./cmd/migrate
+   DATABASE_URL_FILE=~/.config/chuvar/dev-owner.url CHUVAR_CUSTODY_CREATE=1 \
+     go run ./cmd/vault init -without-recovery-phrase
+   ```
+
+4. Start the API in the same terminal. The first start needs a token to let you
+   in. A later start needs only the last line, and in a new terminal the `cd` and
+   the `export` from step 3 before it.
+
+   ```sh
+   (umask 077 && openssl rand -hex 32 > ~/.config/chuvar/dev-bootstrap.token)
+   REVIEWER_BOOTSTRAP_TOKEN_FILE=~/.config/chuvar/dev-bootstrap.token \
+   DATABASE_URL_FILE=~/.config/chuvar/dev-owner.url go run ./cmd/apiserver
+   ```
+
+5. In a second terminal, enrol a device at once, with the call under
+   "Enrolling the first device" below. It uses the token from step 4. Leave out
+   `export`, so that programs started from this terminal don't inherit it:
+
+   ```sh
+   CHUVAR_API_TOKEN="$(cat ~/.config/chuvar/dev-bootstrap.token)"
+   ```
+
+6. Give the approval UI the token that this call returned, by putting this line in
+   `frontend/.env.local` (git ignores that file):
+
+   ```
+   VITE_API_AUTH_TOKEN=<the new token>
+   ```
+
+   Then start it from the repository's root, and open <http://localhost:5173>:
+
+   ```sh
+   cd frontend && bun install && bun run dev
+   ```
+
+7. The token from step 4 has done its job. On the UI's Tokens page, revoke
+   `bootstrap`, and delete its file:
+
+   ```sh
+   rm ~/.config/chuvar/dev-bootstrap.token
+   ```
+
+An agent's host starts the MCP server, `backend/cmd/mcpserver`. That one talks to
+`apiserver` and not to the database, and needs only an agent token
+(`CHUVAR_AGENT_TOKEN_FILE`). See "Minting and deploying an agent token" in
+[`docs/operations.md`](docs/operations.md).
 
 ## Enrolling the first device
 
@@ -68,11 +145,14 @@ a token and enrol it, which defeats those gates. `apiserver` logs a `SECURITY`
 warning on every start until it's done.
 
 ```sh
-curl -X POST http://127.0.0.1:8080/api/tokens \
-  -H "Authorization: Bearer $CHUVAR_API_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"label":"alex-phone"}'
+printf 'Authorization: Bearer %s\n' "$CHUVAR_API_TOKEN" |
+  curl -X POST http://127.0.0.1:8080/api/tokens -H @- \
+    -H 'Content-Type: application/json' \
+    -d '{"label":"alex-phone"}'
 ```
+
+The token goes in on standard input because every program on the machine can read
+another's arguments.
 
 Scan the returned `totp_enroll_uri` into an authenticator app; the token
 plaintext is shown once.
