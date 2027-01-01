@@ -12,11 +12,15 @@ it commits. Exposed as an [MCP server](https://modelcontextprotocol.io) with a
 companion approval UI.
 
 **Status: early/v0.** The core write-path (scope model, staged-diff approval,
-hybrid Postgres+pgvector retrieval) and the three v0 MCP tools work end to end
-and are tested, but this hasn't shipped a tagged release yet, and several
-pieces called out in the code (the embedding model, the scope classifier, auth
-on the REST API) are explicit, documented placeholders — see `AGENTS.md` for
-what's real today versus what's a known, tracked gap.
+hybrid Postgres+pgvector retrieval) and the four v0 MCP tools
+(`read_with_scope_check`, `propose_write`, `list_grants`, `request_grant`) work
+end to end and are tested. There is nothing packaged to install yet: a `v…` tag
+only marks a point in the history. Among what is still missing:
+
+- The embedding model, the scope classifier and the summariser are placeholders,
+  and each says so in the code. `AGENTS.md` §3.3 has more on the first two.
+- Facts and proposals are still stored readable in the database, beside their
+  sealed copies. `AGENTS.md` §3.5 says what is left to do.
 
 ## License and how this project makes money
 
