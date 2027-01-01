@@ -12,7 +12,7 @@ func TestReviewerTokens_CreateAuthenticateRevoke(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	tok, err := s.CreateReviewerToken(ctx, "alex-laptop", "plaintext-one", "")
+	tok, err := s.CreateReviewerToken(ctx, "alex-laptop", "plaintext-one", "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -37,7 +37,7 @@ func TestReviewerTokens_CreateAuthenticateRevoke(t *testing.T) {
 		t.Fatal("AuthenticateReviewerToken() with a never-issued token succeeded, want failure")
 	}
 
-	if err := s.RevokeReviewerToken(ctx, tok.ID); err != nil {
+	if err := s.RevokeReviewerToken(ctx, tok.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 
@@ -53,7 +53,7 @@ func TestReviewerTokens_CreateAuthenticateRevoke(t *testing.T) {
 	}
 
 	// Revoking again should fail, not silently succeed — same stance as RevokeGrant.
-	if err := s.RevokeReviewerToken(ctx, tok.ID); err == nil {
+	if err := s.RevokeReviewerToken(ctx, tok.ID, AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("RevokeReviewerToken() on an already-revoked token succeeded, want an error")
 	}
 }
@@ -62,14 +62,14 @@ func TestReviewerTokens_ListIncludesRevoked(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	a, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "")
+	a, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
-	if _, err := s.CreateReviewerToken(ctx, "device-b", "plaintext-b", ""); err != nil {
+	if _, err := s.CreateReviewerToken(ctx, "device-b", "plaintext-b", "", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
-	if err := s.RevokeReviewerToken(ctx, a.ID); err != nil {
+	if err := s.RevokeReviewerToken(ctx, a.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestReviewerTokens_CountActive(t *testing.T) {
 		t.Fatalf("CountActiveReviewerTokens() on empty table = %d, want 0", n)
 	}
 
-	tok, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "")
+	tok, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -111,7 +111,7 @@ func TestReviewerTokens_CountActive(t *testing.T) {
 		t.Fatalf("CountActiveReviewerTokens() = %d, want 1", n)
 	}
 
-	if err := s.RevokeReviewerToken(ctx, tok.ID); err != nil {
+	if err := s.RevokeReviewerToken(ctx, tok.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 	n, err = s.CountActiveReviewerTokens(ctx)
@@ -141,7 +141,7 @@ func TestReviewerTokens_CountEverEnrolledIsMonotonic(t *testing.T) {
 	}
 
 	// An unenrolled token (the bootstrap token's shape) must not count.
-	if _, err := s.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", ""); err != nil {
+	if _, err := s.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", "", AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 	n, err = s.CountEverEnrolledReviewerTokens(ctx)
@@ -152,7 +152,7 @@ func TestReviewerTokens_CountEverEnrolledIsMonotonic(t *testing.T) {
 		t.Fatalf("CountEverEnrolledReviewerTokens() with only an unenrolled token = %d, want 0", n)
 	}
 
-	enrolled, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP")
+	enrolled, err := s.CreateReviewerToken(ctx, "device-a", "plaintext-a", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -166,7 +166,7 @@ func TestReviewerTokens_CountEverEnrolledIsMonotonic(t *testing.T) {
 
 	// The load-bearing assertion: revoking the enrolled token must NOT drop
 	// the count back to zero, even though CountActiveReviewerTokens does.
-	if err := s.RevokeReviewerToken(ctx, enrolled.ID); err != nil {
+	if err := s.RevokeReviewerToken(ctx, enrolled.ID, AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 	n, err = s.CountEverEnrolledReviewerTokens(ctx)
@@ -182,7 +182,7 @@ func TestCreateReviewerToken_EmptyLabelRejected(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
-	if _, err := s.CreateReviewerToken(ctx, "", "plaintext", ""); err == nil {
+	if _, err := s.CreateReviewerToken(ctx, "", "plaintext", "", AuthenticatedReviewer{Label: "test"}); err == nil {
 		t.Fatal("CreateReviewerToken() with an empty label succeeded, want an error")
 	}
 }
@@ -215,11 +215,11 @@ func TestVerifyReviewerTOTP_CorrectCodeAcceptedWrongAndUnenrolledRejected(t *tes
 	ctx := context.Background()
 
 	const secret = "JBSWY3DPEHPK3PXP" // fixed base32 test secret, not a real credential
-	enrolled, err := s.CreateReviewerToken(ctx, "enrolled-device", "plaintext-enrolled", secret)
+	enrolled, err := s.CreateReviewerToken(ctx, "enrolled-device", "plaintext-enrolled", secret, AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
-	unenrolled, err := s.CreateReviewerToken(ctx, "unenrolled-device", "plaintext-unenrolled", "")
+	unenrolled, err := s.CreateReviewerToken(ctx, "unenrolled-device", "plaintext-unenrolled", "", AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -229,7 +229,7 @@ func TestVerifyReviewerTOTP_CorrectCodeAcceptedWrongAndUnenrolledRejected(t *tes
 		t.Fatalf("totp.GenerateCode() error = %v", err)
 	}
 
-	ok, err := s.VerifyReviewerTOTP(ctx, enrolled.ID, code)
+	ok, err := s.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: enrolled.ID, Label: "test"}, "test", code)
 	if err != nil {
 		t.Fatalf("VerifyReviewerTOTP() error = %v", err)
 	}
@@ -237,7 +237,7 @@ func TestVerifyReviewerTOTP_CorrectCodeAcceptedWrongAndUnenrolledRejected(t *tes
 		t.Error("VerifyReviewerTOTP() with the correct current code = false, want true")
 	}
 
-	ok, err = s.VerifyReviewerTOTP(ctx, enrolled.ID, "000000")
+	ok, err = s.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: enrolled.ID, Label: "test"}, "test", "000000")
 	if err != nil {
 		t.Fatalf("VerifyReviewerTOTP() error = %v", err)
 	}
@@ -247,7 +247,7 @@ func TestVerifyReviewerTOTP_CorrectCodeAcceptedWrongAndUnenrolledRejected(t *tes
 
 	// A token with no enrolled secret must fail closed, not error — a device
 	// that never enrolled simply cannot pass the gate, matching a wrong code.
-	ok, err = s.VerifyReviewerTOTP(ctx, unenrolled.ID, code)
+	ok, err = s.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: unenrolled.ID, Label: "test"}, "test", code)
 	if err != nil {
 		t.Fatalf("VerifyReviewerTOTP() error = %v", err)
 	}

@@ -74,6 +74,16 @@ func (a *API) getFact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("fact not found"))
 		return
 	}
+	// As for an agent's read: no entry, no content.
+	reviewer := reviewerFromContext(r.Context())
+	detail := mustAuditJSON(struct {
+		store.ReadAuditDetail
+		ByToken string `json:"by_token"`
+	}{store.ReadAuditDetail{Facts: []store.ReadFactDisclosure{{FactID: f.ID, Depth: "full"}}}, reviewer.ID})
+	if err := a.Store.LogAudit(r.Context(), "reviewer_read", reviewer.Label, &f.ID, nil, nil, nil, f.Scopes, detail); err != nil {
+		writeStoreError(w, http.StatusInternalServerError, "getFact", "could not audit", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, toFactView(f))
 }
 

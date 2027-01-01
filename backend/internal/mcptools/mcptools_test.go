@@ -125,7 +125,7 @@ func (h *testHarness) session(t *testing.T, subject string) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
 	plaintext := fmt.Sprintf("test-agent-token-%s-%d", subject, tokenSeq.Add(1))
-	if _, err := h.st.CreateAgentToken(ctx, subject, "test agent: "+subject, plaintext); err != nil {
+	if _, err := h.st.CreateAgentToken(ctx, subject, "test agent: "+subject, plaintext, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
 	client := &agentclient.Client{BaseURL: h.srv.URL, Token: plaintext, HTTP: h.srv.Client()}

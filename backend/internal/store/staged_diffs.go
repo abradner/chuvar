@@ -130,6 +130,9 @@ func (s *Store) ProposeDiff(ctx context.Context, subject, content string, scopes
 	if err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: insert staged diff: %w", err)
 	}
+	if err := logAudit(ctx, qtx, "diff_staged", subject, nil, nil, &row.ID, nil, scopes, nil); err != nil {
+		return StagedDiff{}, DedupeDisclosure{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return StagedDiff{}, DedupeDisclosure{}, fmt.Errorf("store: commit tx: %w", err)
 	}

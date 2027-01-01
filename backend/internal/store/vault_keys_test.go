@@ -149,7 +149,7 @@ func requireTOTP(t *testing.T, s *Store, tokenID, secret string) {
 	t.Helper()
 	code, err := totp.GenerateCode(secret, time.Now())
 	require.NoError(t, err)
-	ok, err := s.VerifyReviewerTOTP(context.Background(), tokenID, code)
+	ok, err := s.VerifyReviewerTOTP(context.Background(), AuthenticatedReviewer{ID: tokenID, Label: "test"}, "test", code)
 	require.NoError(t, err)
 	require.True(t, ok, "the device's own code was refused")
 }
@@ -168,9 +168,9 @@ func unlocked(t *testing.T, pool *pgxpool.Pool, factor *custody.Key) *Store {
 func TestInitVault_BindsExistingTOTPSecrets(t *testing.T) {
 	s, pool := emptyVault(t)
 	ctx := context.Background()
-	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "")
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "", AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
-	b, err := s.CreateReviewerToken(ctx, "b", "token-b", "")
+	b, err := s.CreateReviewerToken(ctx, "b", "token-b", "", AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 	custodyKey, _ := seedOldStyleDataKey(t, pool, oldStyleSecret{a.ID, totpSecretA}, oldStyleSecret{b.ID, totpSecretB})
 
@@ -187,9 +187,9 @@ func TestInitVault_BindsExistingTOTPSecrets(t *testing.T) {
 func TestInitVault_UnreadableTOTPSecretChangesNothing(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
-	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "")
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", "", AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
-	b, err := s.CreateReviewerToken(ctx, "broken", "token-b", totpSecretB) // sealed under an unrelated key
+	b, err := s.CreateReviewerToken(ctx, "broken", "token-b", totpSecretB, AuthenticatedReviewer{Label: "test"}) // sealed under an unrelated key
 	require.NoError(t, err)
 	forgetDataKeys(t, pool)
 	custodyKey, _ := seedOldStyleDataKey(t, pool, oldStyleSecret{a.ID, totpSecretA})
@@ -216,7 +216,7 @@ func requireSecretStaysPut(t *testing.T, s *Store, pool *pgxpool.Pool, from, to 
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `UPDATE reviewer_tokens SET totp_secret_enc = $2 WHERE id = $1`, to, storedTOTPSecret(t, pool, from))
 	require.NoError(t, err)
-	_, err = s.VerifyReviewerTOTP(ctx, to, "000000")
+	_, err = s.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: to, Label: "test"}, "test", "000000")
 	require.ErrorContains(t, err, "for another device")
 }
 
@@ -225,7 +225,7 @@ func requireSecretStaysPut(t *testing.T, s *Store, pool *pgxpool.Pool, from, to 
 func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
-	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 	unbound, err := s.keys.Secrets.Seal([]byte(totpSecretA))
 	require.NoError(t, err)
@@ -233,7 +233,7 @@ func TestVerifyReviewerTOTP_RefusesAnUnboundSecret(t *testing.T) {
 	require.NoError(t, err)
 	code, err := totp.GenerateCode(totpSecretA, time.Now())
 	require.NoError(t, err)
-	ok, err := s.VerifyReviewerTOTP(ctx, a.ID, code)
+	ok, err := s.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: a.ID, Label: "test"}, "test", code)
 	require.ErrorContains(t, err, "did not bind")
 	require.False(t, ok)
 }
@@ -248,7 +248,7 @@ func forgetDataKeys(t *testing.T, pool *pgxpool.Pool) {
 // key would hide that until someone's code is refused.
 func TestInitVault_RefusesWhenTheKeyOfExistingSecretsIsGone(t *testing.T) {
 	s, pool := testStore(t)
-	_, err := s.CreateReviewerToken(context.Background(), "a", "token-a", totpSecretA)
+	_, err := s.CreateReviewerToken(context.Background(), "a", "token-a", totpSecretA, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 	forgetDataKeys(t, pool)
 	require.ErrorIs(t, s.InitVault(context.Background(), testSecretKey(t), testLabel, nil), ErrDataKeyMissing)
@@ -267,9 +267,9 @@ func TestInitVault_RefusesWhenTheKeyOfExistingContentIsGone(t *testing.T) {
 func TestVerifyReviewerTOTP_RefusesASecretFromAnotherRow(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
-	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA)
+	a, err := s.CreateReviewerToken(ctx, "a", "token-a", totpSecretA, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
-	b, err := s.CreateReviewerToken(ctx, "b", "token-b", totpSecretB)
+	b, err := s.CreateReviewerToken(ctx, "b", "token-b", totpSecretB, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 	requireTOTP(t, s, a.ID, totpSecretA)
 	requireTOTP(t, s, b.ID, totpSecretB)
@@ -599,7 +599,7 @@ func TestTOTPSecretIsCiphertextInTheDatabase(t *testing.T) {
 	ctx := context.Background()
 
 	const secret = "JBSWY3DPEHPK3PXP"
-	tok, err := s.CreateReviewerToken(ctx, "sealed-device", "plaintext-token", secret)
+	tok, err := s.CreateReviewerToken(ctx, "sealed-device", "plaintext-token", secret, AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 
 	var stored []byte
@@ -623,7 +623,7 @@ func TestUnsealedStoreRefusesSecretWork(t *testing.T) {
 	unsealed := New(pool)
 
 	t.Run("enroll", func(t *testing.T) {
-		_, err := unsealed.CreateReviewerToken(ctx, "device", "token-a", "JBSWY3DPEHPK3PXP")
+		_, err := unsealed.CreateReviewerToken(ctx, "device", "token-a", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"})
 		require.Error(t, err, "CreateReviewerToken with a secret succeeded on an unsealed Store")
 		require.ErrorContains(t, err, `without the "secrets" data key`)
 	})
@@ -631,25 +631,25 @@ func TestUnsealedStoreRefusesSecretWork(t *testing.T) {
 	// A token with no secret is unaffected: nothing needs sealing, so requiring
 	// a key here would break bootstrap on a fresh install.
 	t.Run("enroll without a secret is allowed", func(t *testing.T) {
-		_, err := unsealed.CreateReviewerToken(ctx, "device", "token-b", "")
+		_, err := unsealed.CreateReviewerToken(ctx, "device", "token-b", "", AuthenticatedReviewer{Label: "test"})
 		require.NoError(t, err)
 	})
 
 	t.Run("verify", func(t *testing.T) {
-		tok, err := sealed.CreateReviewerToken(ctx, "enrolled", "token-c", "JBSWY3DPEHPK3PXP")
+		tok, err := sealed.CreateReviewerToken(ctx, "enrolled", "token-c", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"})
 		require.NoError(t, err)
 
-		_, err = unsealed.VerifyReviewerTOTP(ctx, tok.ID, "000000")
+		_, err = unsealed.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: tok.ID, Label: "test"}, "test", "000000")
 		require.Error(t, err, "VerifyReviewerTOTP succeeded on an unsealed Store")
 	})
 
 	// An unenrolled token still returns (false, nil): that's a failed gate, not
 	// a misconfiguration, and must stay distinguishable from the case above.
 	t.Run("verify unenrolled needs no key", func(t *testing.T) {
-		tok, err := unsealed.CreateReviewerToken(ctx, "unenrolled", "token-d", "")
+		tok, err := unsealed.CreateReviewerToken(ctx, "unenrolled", "token-d", "", AuthenticatedReviewer{Label: "test"})
 		require.NoError(t, err)
 
-		ok, err := unsealed.VerifyReviewerTOTP(ctx, tok.ID, "000000")
+		ok, err := unsealed.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: tok.ID, Label: "test"}, "test", "000000")
 		require.NoError(t, err, "an unenrolled token should fail the gate cleanly, not error")
 		require.False(t, ok)
 	})
@@ -662,11 +662,11 @@ func TestVerifyReviewerTOTP_WrongSealingKeyIsAnError(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
 
-	tok, err := s.CreateReviewerToken(ctx, "device", "token", "JBSWY3DPEHPK3PXP")
+	tok, err := s.CreateReviewerToken(ctx, "device", "token", "JBSWY3DPEHPK3PXP", AuthenticatedReviewer{Label: "test"})
 	require.NoError(t, err)
 
 	other := NewSealed(pool, testKeys(t))
-	ok, err := other.VerifyReviewerTOTP(ctx, tok.ID, "000000")
+	ok, err := other.VerifyReviewerTOTP(ctx, AuthenticatedReviewer{ID: tok.ID, Label: "test"}, "test", "000000")
 	require.Error(t, err, "VerifyReviewerTOTP with the wrong sealing key returned no error")
 	require.False(t, ok)
 	require.ErrorContains(t, err, "another key")

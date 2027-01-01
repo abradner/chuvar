@@ -381,7 +381,7 @@ func bootstrapReviewerToken(ctx context.Context, st *store.Store) error {
 	// internal/api) refuses any token with no enrolled factor, so the
 	// bootstrap token can never mint itself the passkey that would otherwise
 	// pass those gates.
-	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrap, ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrap, "", store.AuthenticatedReviewer{Label: "apiserver"}); err != nil {
 		return fmt.Errorf("apiserver: creating bootstrap reviewer token: %w", err)
 	}
 	slog.Info("apiserver: no reviewer tokens existed; created one from REVIEWER_BOOTSTRAP_TOKEN", "label", "bootstrap")

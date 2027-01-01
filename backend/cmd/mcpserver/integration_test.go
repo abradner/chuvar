@@ -119,7 +119,7 @@ func newBackend(t *testing.T) *backend {
 func (bk *backend) mintToken(t *testing.T, subject string) string {
 	t.Helper()
 	plaintext := "cutover-test-token-" + subject + "-" + t.Name()
-	if _, err := bk.st.CreateAgentToken(context.Background(), subject, "cutover test: "+subject, plaintext); err != nil {
+	if _, err := bk.st.CreateAgentToken(context.Background(), subject, "cutover test: "+subject, plaintext, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}
 	return plaintext
@@ -336,9 +336,10 @@ func TestCutover_MCPServerNeedsNoDatabaseCredential(t *testing.T) {
 	// cutover's central claim: identity comes from the bearer token, never a
 	// tool argument (none of the four tools' arg structs have a Subject
 	// field to spoof in the first place).
+	// The agent's token was made by this test ("test"), before the session.
 	var offBySubject int
 	if err := bk.pool.QueryRow(ctx,
-		`SELECT count(*) FROM audit_log WHERE subject NOT IN ('agent-cutover', 'human-reviewer')`,
+		`SELECT count(*) FROM audit_log WHERE subject NOT IN ('agent-cutover', 'human-reviewer') AND NOT (subject = 'test' AND event_type = 'agent_token_created')`,
 	).Scan(&offBySubject); err != nil {
 		t.Fatalf("querying audit_log subjects: %v", err)
 	}
@@ -355,7 +356,7 @@ func TestCutover_MCPServerNeedsNoDatabaseCredential(t *testing.T) {
 		t.Fatalf("audit_log has %d insufficient_scope/read/rate_limited rows attributed to agent-cutover, want 3 (one per tool call that audits)", toolCallRows)
 	}
 	var subj string
-	if err := bk.pool.QueryRow(ctx, `SELECT subject FROM audit_log LIMIT 1`).Scan(&subj); err != nil {
+	if err := bk.pool.QueryRow(ctx, `SELECT subject FROM audit_log WHERE event_type = 'read' LIMIT 1`).Scan(&subj); err != nil {
 		t.Fatalf("querying audit_log.subject: %v", err)
 	}
 	if subj != "agent-cutover" {
@@ -431,7 +432,7 @@ func TestBoot_FailsFastOnRevokedToken(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("AuthenticateAgentToken() before revoke: ok=%v err=%v", ok, err)
 	}
-	if err := bk.st.RevokeAgentToken(context.Background(), agent.ID); err != nil {
+	if err := bk.st.RevokeAgentToken(context.Background(), agent.ID, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeAgentToken() error = %v", err)
 	}
 

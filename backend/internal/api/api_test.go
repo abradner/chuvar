@@ -6,13 +6,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pquerna/otp/totp"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -102,7 +106,7 @@ func testServer(t *testing.T) (*httptest.Server, *store.Store) {
 	}
 
 	st := storetest.Sealed(t, pool)
-	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
 	a := New(st, embed.Stub{}, summarize.Stub{}, testOrigin, 10*time.Second, testWebAuthn(t), testBouncer(st))
@@ -138,7 +142,7 @@ func testServerWithBootstrapToken(t *testing.T) (*httptest.Server, string) {
 
 	st := storetest.Sealed(t, pool)
 	const bootstrapToken = "bootstrap-token-do-not-use-in-prod"
-	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding bootstrap token: %v", err)
 	}
 	a := New(st, embed.Stub{}, summarize.Stub{}, testOrigin, 10*time.Second, testWebAuthn(t), testBouncer(st))
@@ -234,7 +238,7 @@ func TestRequireAuth_RevokedTokenRejected(t *testing.T) {
 	srv, st := testServer(t)
 	ctx := context.Background()
 
-	tok, err := st.CreateReviewerToken(ctx, "throwaway-device", "throwaway-plaintext", "")
+	tok, err := st.CreateReviewerToken(ctx, "throwaway-device", "throwaway-plaintext", "", store.AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -244,7 +248,7 @@ func TestRequireAuth_RevokedTokenRejected(t *testing.T) {
 		t.Fatalf("GET /api/grants with a freshly created token: status = %d, want 200", resp.StatusCode)
 	}
 
-	if err := st.RevokeReviewerToken(ctx, tok.ID); err != nil {
+	if err := st.RevokeReviewerToken(ctx, tok.ID, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("RevokeReviewerToken() error = %v", err)
 	}
 
@@ -400,7 +404,7 @@ func TestRequireTOTP_UnenrolledTokenRejected(t *testing.T) {
 	// A token created with no TOTP secret (the pre-this-batch default, and the
 	// bootstrap token's own shape) authenticates fine but must never pass a
 	// requireStrongFactor-gated route — that's the whole point of failing closed.
-	if _, err := st.CreateReviewerToken(ctx, "no-totp-device", "no-totp-plaintext", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "no-totp-device", "no-totp-plaintext", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -1076,7 +1080,7 @@ func TestWithRequestTimeout_CancelsSlowHandlerContext(t *testing.T) {
 	}
 
 	st := storetest.Sealed(t, pool)
-	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
 	canceled := make(chan bool, 1)
@@ -1484,4 +1488,113 @@ func TestGrantRequestActions_RealDBErrorIsNotMaskedAs404(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("POST approve with a malformed ID: status = %d, want 500", resp.StatusCode)
 	}
+}
+
+func TestRequireTOTP_TooManyWrongCodes(t *testing.T) {
+	a, reviewer := newTestAPIWithReviewer(t)
+	pool := auditPool(t)
+	send := func(path, code string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := reqWithFactor(t, reviewer, "")
+		u, err := url.Parse(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.URL = u
+		if code != "" {
+			r.Header.Set("X-Chuvar-TOTP-Code", code)
+		}
+		w := httptest.NewRecorder()
+		a.verifySecondFactor(w, r)
+		return w
+	}
+	// Whoever sends it chooses the path, and must not be able to keep it out of the log.
+	for _, path := range []string{"/api/tokens", "/api/grants/%00/renew", "/api/grants/%ff%fe/renew", "/api/grants/\"/renew", "/" + strings.Repeat("%00", 5000)} {
+		if w := send(path, "00000x"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("a wrong code for %.40s: status = %d, want 401", path, w.Code)
+		}
+	}
+	w := send("/api/tokens", "") // the right one
+	wait, _ := strconv.Atoi(w.Header().Get("Retry-After"))
+	if w.Code != http.StatusTooManyRequests || wait < 40 || wait > 60 {
+		t.Errorf("after five wrong codes: status = %d, Retry-After = %q, want 429 and a minute", w.Code, w.Header().Get("Retry-After"))
+	}
+	if !strings.Contains(w.Body.String(), "or use a passkey") {
+		t.Errorf("it doesn't say what to do: %s", w.Body)
+	}
+	var n, longest int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*), max(length(detail->>'action')) FROM audit_log WHERE event_type = 'second_factor_failed'`).Scan(&n, &longest); err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 || longest != 300 {
+		t.Errorf("%d entries, the longest action has %d characters, want 5 and 300", n, longest)
+	}
+}
+
+func TestVerifySecondFactor_RecordsEachFailedAssertion(t *testing.T) {
+	a, reviewer := newTestAPIWithReviewer(t)
+	pool := auditPool(t)
+	for i, assertion := range []string{"not base64!", "e30="} { // the second has no challenge
+		w := httptest.NewRecorder()
+		if a.verifySecondFactor(w, reqWithFactor(t, reviewer, assertion)) {
+			t.Fatalf("%q passes", assertion)
+		}
+		var n int
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE event_type = 'second_factor_failed' AND detail->>'factor' = 'passkey'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != i+1 {
+			t.Errorf("after %q: %d entries, want %d", assertion, n, i+1)
+		}
+	}
+}
+
+// Nobody gets to read a fact without an entry, not even a reviewer.
+func TestGetFact_IsAudited(t *testing.T) {
+	srv, st := testServer(t)
+	ctx := context.Background()
+	pool := auditPool(t)
+	d, _, err := st.ProposeDiff(ctx, "agent-a", "a private fact", []string{"preferences.color"}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact, err := st.CommitDiff(ctx, d.ID, "human-reviewer", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allow := `ALTER TABLE audit_log DROP CONSTRAINT IF EXISTS not_this_one`
+	t.Cleanup(func() { exec(allow) })
+	exec(`ALTER TABLE audit_log ADD CONSTRAINT not_this_one CHECK (event_type <> 'reviewer_read') NOT VALID`)
+	resp := doJSON(t, http.MethodGet, srv.URL+"/api/facts/"+fact.ID, nil)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(string(body), "private") {
+		t.Errorf("without an entry: status = %d, body = %s", resp.StatusCode, body)
+	}
+	exec(allow)
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/facts/"+fact.ID, nil)
+	resp.Body.Close()
+	var subject, scopes, detail string
+	if err := pool.QueryRow(ctx, `SELECT subject, scopes::text, detail::text FROM audit_log WHERE event_type = 'reviewer_read' AND fact_id = $1`, fact.ID).Scan(&subject, &scopes, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if subject != "test-reviewer" || scopes != "{preferences.color}" || !strings.HasPrefix(detail, `{"facts": [{"depth": "full", "fact_id": "`+fact.ID+`"}], "by_token": "`) {
+		t.Errorf("entry = %s, %s, %s", subject, scopes, detail)
+	}
+}
+
+func auditPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(context.Background(), os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }

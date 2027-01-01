@@ -139,7 +139,7 @@ func (a *API) createAgentToken(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, http.StatusInternalServerError, "createAgentToken.generateToken", "could not create agent token", err)
 		return
 	}
-	t, err := a.Store.CreateAgentToken(r.Context(), req.Subject, req.Label, plaintext)
+	t, err := a.Store.CreateAgentToken(r.Context(), req.Subject, req.Label, plaintext, reviewerFromContext(r.Context()))
 	if err != nil {
 		writeStoreError(w, http.StatusInternalServerError, "createAgentToken", "could not create agent token", err)
 		return
@@ -153,7 +153,7 @@ func (a *API) createAgentToken(w http.ResponseWriter, r *http.Request) {
 // that minting does.
 func (a *API) revokeAgentToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := a.Store.RevokeAgentToken(r.Context(), id); err != nil {
+	if err := a.Store.RevokeAgentToken(r.Context(), id, reviewerFromContext(r.Context())); err != nil {
 		writeStoreError(w, http.StatusConflict, "revokeAgentToken", "could not revoke agent token — it may not exist or already be revoked", err)
 		return
 	}

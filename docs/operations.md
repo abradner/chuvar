@@ -1603,6 +1603,20 @@ curl -X POST http://127.0.0.1:8080/api/tokens \
 
 ### Revoking a device
 
+**After five wrong codes within 24 hours a token has to wait** before its next one counts: a minute, then twice as long after each further wrong code, up to an hour. Until then the answer is `429`, even to the right code. Each
+wrong code is forgotten after 24 hours. A right one doesn't clear the others, and neither does restarting `apiserver`.
+
+- Your other devices go on working, and so does a passkey.
+- **If it wasn't you, someone has that device's token.** Codes for that device can only be tried with it. Revoke it, from any device: that needs no code. Then enrol the device again. Until you do, they can keep its codes from working,
+  and can disturb its passkey as well. If it is your only device, revoking it leaves only "Recovery: every enrolled device is lost", below.
+
+Every code that is looked at is in the audit log: `second_factor_used`, or `second_factor_failed` with how many there were in 24 hours. `paused_seconds` is there when the token had to wait. Codes that are sent while it waits
+aren't recorded, and a passkey that keeps failing is recorded only at that same pace.
+
+```sql
+SELECT created_at, event_type, subject, detail FROM audit_log WHERE event_type LIKE 'second_factor%' ORDER BY id DESC LIMIT 20;
+```
+
 Revocation is **not** TOTP-gated — it only ever reduces authority, and gating it
 would break "revoke a lost device from a working one".
 

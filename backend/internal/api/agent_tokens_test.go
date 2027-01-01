@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/abradner/chuvar/backend/internal/store"
 )
 
 func TestAgentTokens_LifecycleIssueAuthenticateRevoke(t *testing.T) {
@@ -124,7 +126,7 @@ func TestCreateAgentToken_BootstrapTokenCannotMint(t *testing.T) {
 func TestAgentTokens_ListAndRevoke_BearerOnly(t *testing.T) {
 	srv, st := testServer(t)
 
-	tok, err := st.CreateAgentToken(context.Background(), "subject-a", "label-a", "plaintext-a")
+	tok, err := st.CreateAgentToken(context.Background(), "subject-a", "label-a", "plaintext-a", store.AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateAgentToken() error = %v", err)
 	}

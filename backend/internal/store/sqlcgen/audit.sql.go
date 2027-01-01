@@ -9,6 +9,40 @@ import (
 	"context"
 )
 
+const failedFactorAges = `-- name: FailedFactorAges :many
+SELECT extract(epoch FROM now() - created_at)::float8 AS seconds FROM audit_log
+WHERE event_type = 'second_factor_failed' AND created_at > now() - interval '24 hours' AND created_at <= now()
+  AND detail->>'token_id' = $1::text AND detail->>'factor' = $2::text
+ORDER BY created_at DESC LIMIT 33
+`
+
+type FailedFactorAgesParams struct {
+	TokenID string
+	Factor  string
+}
+
+// For attempts: how long ago each wrong second factor of this token was, the newest first. apiserver's role can add an entry with any
+// date. One from the future would keep the token waiting until then, or not at all.
+func (q *Queries) FailedFactorAges(ctx context.Context, arg FailedFactorAgesParams) ([]float64, error) {
+	rows, err := q.db.Query(ctx, failedFactorAges, arg.TokenID, arg.Factor)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []float64
+	for rows.Next() {
+		var seconds float64
+		if err := rows.Scan(&seconds); err != nil {
+			return nil, err
+		}
+		items = append(items, seconds)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertAuditLog = `-- name: InsertAuditLog :exec
 INSERT INTO audit_log (event_type, subject, fact_id, grant_id, staged_diff_id, scopes, grant_request_id, detail)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)

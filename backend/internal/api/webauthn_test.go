@@ -47,7 +47,7 @@ func webauthnTestServer(t *testing.T) (*httptest.Server, *store.Store, *pgxpool.
 	}
 
 	st := storetest.Sealed(t, pool)
-	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "test-reviewer", testAuthToken, testTOTPSecret, store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding reviewer token: %v", err)
 	}
 	a := New(st, embed.Stub{}, summarize.Stub{}, testOrigin, 10*time.Second, testWebAuthn(t), testBouncer(st))
@@ -160,7 +160,7 @@ func TestWebAuthnRegister_FactorlessTokenRefused(t *testing.T) {
 	srv, st, _ := webauthnTestServer(t)
 	ctx := context.Background()
 
-	if _, err := st.CreateReviewerToken(ctx, "bootstrap", "plaintext-no-factors", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "bootstrap", "plaintext-no-factors", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -184,7 +184,7 @@ func TestWebAuthnRegister_FactorlessTokenRefusedAfterFullRevocation(t *testing.T
 	srv, st, _ := webauthnTestServer(t)
 	ctx := context.Background()
 
-	if _, err := st.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "bootstrap", "plaintext-bootstrap", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -225,7 +225,7 @@ func TestWebAuthnRegister_WebAuthnOnlyTokenUsesAssertion(t *testing.T) {
 	srv, st, _ := webauthnTestServer(t)
 	ctx := context.Background()
 
-	tok, err := st.CreateReviewerToken(ctx, "passkey-only", "plaintext-passkey-only", "")
+	tok, err := st.CreateReviewerToken(ctx, "passkey-only", "plaintext-passkey-only", "", store.AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
@@ -404,7 +404,7 @@ func TestWebAuthnAssertion_WrongCredentialCannotSatisfyAnotherReviewer(t *testin
 	srv, st, _ := webauthnTestServer(t)
 	ctx := context.Background()
 
-	if _, err := st.CreateReviewerToken(ctx, "reviewer-b", "plaintext-reviewer-b", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "reviewer-b", "plaintext-reviewer-b", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 
@@ -582,7 +582,7 @@ func TestWebAuthnCredentials_ListAndRevoke(t *testing.T) {
 	}
 
 	// A different reviewer must not see this credential — scoped listing.
-	if _, err := st.CreateReviewerToken(ctx, "other-reviewer", "plaintext-other", ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "other-reviewer", "plaintext-other", "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}
 	resp = doWebAuthn(t, http.MethodGet, srv.URL+"/api/webauthn/credentials", "plaintext-other", "", "", nil)
@@ -638,7 +638,7 @@ func webauthnBootstrapTestServer(t *testing.T) (*httptest.Server, *store.Store, 
 
 	st := storetest.Sealed(t, pool)
 	const bootstrapToken = "bootstrap-token-do-not-use-in-prod"
-	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, ""); err != nil {
+	if _, err := st.CreateReviewerToken(ctx, "bootstrap", bootstrapToken, "", store.AuthenticatedReviewer{Label: "test"}); err != nil {
 		t.Fatalf("seeding bootstrap token: %v", err)
 	}
 	a := New(st, embed.Stub{}, summarize.Stub{}, testOrigin, 10*time.Second, testWebAuthn(t), testBouncer(st))
@@ -662,7 +662,7 @@ func TestCreateToken_WebAuthnOnlyEnrollmentClosesGate(t *testing.T) {
 	// A device token whose only surviving factor is a passkey — constructed
 	// through the store because no API path produces this state (see
 	// TestWebAuthnRegister_WebAuthnOnlyTokenUsesAssertion).
-	tok, err := st.CreateReviewerToken(ctx, "passkey-only", "plaintext-passkey-only", "")
+	tok, err := st.CreateReviewerToken(ctx, "passkey-only", "plaintext-passkey-only", "", store.AuthenticatedReviewer{Label: "test"})
 	if err != nil {
 		t.Fatalf("CreateReviewerToken() error = %v", err)
 	}

@@ -42,20 +42,29 @@ type AgentToken struct {
 // subject would mean audit rows and grants end up attributed to "", and an
 // empty label leaves the operator with no way to tell tokens apart in the
 // list view.
-func (s *Store) CreateAgentToken(ctx context.Context, subject, label, plaintext string) (AgentToken, error) {
+//
+// by is who creates it, and is recorded with it.
+func (s *Store) CreateAgentToken(ctx context.Context, subject, label, plaintext string, by AuthenticatedReviewer) (AgentToken, error) {
 	if subject == "" {
 		return AgentToken{}, fmt.Errorf("store: agent token subject must not be empty")
 	}
 	if label == "" {
 		return AgentToken{}, fmt.Errorf("store: agent token label must not be empty")
 	}
-	row, err := s.q.InsertAgentToken(ctx, sqlcgen.InsertAgentTokenParams{
-		Subject:   subject,
-		Label:     label,
-		TokenHash: HashToken(plaintext),
-	})
-	if err != nil {
-		return AgentToken{}, fmt.Errorf("store: insert agent token: %w", err)
+	detail := map[string]string{"subject": subject, "label": label}
+	var row sqlcgen.InsertAgentTokenRow
+	if err := s.audited(ctx, "agent_token_created", by, detail, func(q *sqlcgen.Queries) (err error) {
+		if row, err = q.InsertAgentToken(ctx, sqlcgen.InsertAgentTokenParams{
+			Subject:   subject,
+			Label:     label,
+			TokenHash: HashToken(plaintext),
+		}); err != nil {
+			return fmt.Errorf("store: insert agent token: %w", err)
+		}
+		detail["token_id"] = row.ID
+		return nil
+	}); err != nil {
+		return AgentToken{}, err
 	}
 	return AgentToken{ID: row.ID, Subject: row.Subject, Label: row.Label, CreatedAt: row.CreatedAt}, nil
 }
@@ -121,13 +130,15 @@ func (s *Store) ListAgentTokens(ctx context.Context) ([]AgentToken, error) {
 // RevokeReviewerToken's stance — revocation only ever reduces authority, but
 // a request to revoke something that doesn't exist or is already gone is
 // still a bad request the caller should learn about, not a silent success.
-func (s *Store) RevokeAgentToken(ctx context.Context, id string) error {
-	rows, err := s.q.RevokeAgentToken(ctx, id)
-	if err != nil {
-		return fmt.Errorf("store: revoke agent token: %w", err)
-	}
-	if rows == 0 {
-		return fmt.Errorf("store: agent token %s not found or already revoked", id)
-	}
-	return nil
+func (s *Store) RevokeAgentToken(ctx context.Context, id string, by AuthenticatedReviewer) error {
+	return s.audited(ctx, "agent_token_revoked", by, map[string]string{"token_id": id}, func(q *sqlcgen.Queries) error {
+		rows, err := q.RevokeAgentToken(ctx, id)
+		if err != nil {
+			return fmt.Errorf("store: revoke agent token: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("store: agent token %s not found or already revoked", id)
+		}
+		return nil
+	})
 }
