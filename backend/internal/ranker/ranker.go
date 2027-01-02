@@ -41,6 +41,19 @@ type held struct {
 	direction        []float32 // the embedding at length 1, nil without one
 }
 
+// checkEvery is how many facts a loop looks at between two looks at its context.
+const checkEvery = 1024
+
+// stopped returns ctx's error, if it has one, for each checkEvery-th i, 0 included. The loops that read the
+// given facts ask it, so that nobody ranks for long for a caller that has gone away. It gets the error, never a part of an
+// answer.
+func stopped(ctx context.Context, i int) error {
+	if i%checkEvery != 0 {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // Ranker holds facts by id. Make one with New.
 type Ranker struct {
 	dim  int
@@ -133,14 +146,10 @@ type Fetch func(ctx context.Context, ids []string) ([]Fact, error)
 // nobody is permitted to see it any more. Then it is never given again.
 func (r *Ranker) get(ctx context.Context, n int, id func(int) string, fetch Fetch) ([]*held, error) {
 	out := make([]*held, n)
-	var missing []string
-	r.mu.RLock()
-	for i := range out {
-		if out[i] = r.facts[id(i)]; out[i] == nil {
-			missing = append(missing, id(i))
-		}
+	missing, err := r.lookUp(ctx, out, id)
+	if err != nil {
+		return nil, err
 	}
-	r.mu.RUnlock()
 	if len(missing) == 0 {
 		return out, nil
 	}
@@ -149,7 +158,10 @@ func (r *Ranker) get(ctx context.Context, n int, id func(int) string, fetch Fetc
 		return nil, err
 	}
 	now := make(map[string]*held, len(fetched))
-	for _, f := range fetched {
+	for i, f := range fetched {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		if now[f.ID], err = r.prepare(f); err != nil {
 			return nil, err
 		}
@@ -168,6 +180,21 @@ func (r *Ranker) get(ctx context.Context, n int, id func(int) string, fetch Fetc
 		r.facts[id] = now[id]
 	}
 	return out, nil
+}
+
+// lookUp sets each out[i] to the fact id(i), and returns the ids of those that are not held.
+func (r *Ranker) lookUp(ctx context.Context, out []*held, id func(int) string) (missing []string, err error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for i := range out {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
+		if out[i] = r.facts[id(i)]; out[i] == nil {
+			missing = append(missing, id(i))
+		}
+	}
+	return missing, ctx.Err()
 }
 
 // Given is a fact to rank, and what the caller may see of it.
@@ -205,6 +232,9 @@ const rrfK = 60
 // query, and cosine similarity to embedding, over all facts that have one. A fact in
 // neither is not found. Without an embedding for the query only the words count.
 // Equal scores are ordered by id, the higher first, which is the newer one.
+//
+// If ctx ends before the answer is complete, it returns ctx's error and no hits (see stopped). Sorting does not look
+// at ctx.
 func (r *Ranker) Rank(ctx context.Context, query string, embedding []float32, given []Given, limit int, fetch Fetch) ([]Hit, error) {
 	facts, err := r.get(ctx, len(given), func(i int) string { return given[i].ID }, fetch)
 	if err != nil {
@@ -218,6 +248,9 @@ func (r *Ranker) Rank(ctx context.Context, query string, embedding []float32, gi
 	}
 	docs := make([]doc, 0, len(facts))
 	for i, f := range facts {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		switch {
 		case !given[i].SummaryOnly:
 			docs = append(docs, doc{id: f.id, at: i, shown: f.content, words: f.contentWords, direction: f.direction})
@@ -226,9 +259,19 @@ func (r *Ranker) Rank(ctx context.Context, query string, embedding []float32, gi
 		}
 	}
 
+	words, err := byWords(ctx, docs, distinctWords(r.seed, query))
+	if err != nil {
+		return nil, err
+	}
+	meaning, err := byMeaning(ctx, docs, direction)
+	if err != nil {
+		return nil, err
+	}
 	fused := make([]float64, len(docs))
-	for _, ranking := range [][]scored{byWords(docs, distinctWords(r.seed, query)), byMeaning(docs, direction)} {
-		sortScored(docs, ranking)
+	for _, ranking := range [][]scored{words, meaning} {
+		if err := sortScored(ctx, docs, ranking); err != nil {
+			return nil, err
+		}
 		for i, s := range ranking {
 			fused[s.doc] += 1 / float64(rrfK+i+1)
 		}
@@ -239,7 +282,9 @@ func (r *Ranker) Rank(ctx context.Context, query string, embedding []float32, gi
 			found = append(found, scored{doc: i, score: score})
 		}
 	}
-	sortScored(docs, found)
+	if err := sortScored(ctx, docs, found); err != nil {
+		return nil, err
+	}
 	hits := make([]Hit, 0, min(limit, len(found)))
 	for _, s := range found[:cap(hits)] {
 		hits = append(hits, Hit{At: docs[s.doc].at, Text: docs[s.doc].shown})
@@ -253,13 +298,17 @@ type scored struct {
 	score float64
 }
 
-func sortScored(docs []doc, s []scored) {
+func sortScored(ctx context.Context, docs []doc, s []scored) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	slices.SortFunc(s, func(a, b scored) int {
 		if c := cmp.Compare(b.score, a.score); c != 0 {
 			return c
 		}
 		return cmp.Compare(docs[b.doc].id, docs[a.doc].id)
 	})
+	return nil
 }
 
 // The usual BM25 constants: how soon repeating a word stops counting, and how much
@@ -271,22 +320,28 @@ const (
 
 // byWords scores the docs that have every word of the query. Every number in it
 // comes from docs.
-func byWords(docs []doc, query []uint64) []scored {
+func byWords(ctx context.Context, docs []doc, query []uint64) ([]scored, error) {
 	if len(query) == 0 {
-		return nil
+		return nil, nil
 	}
 	var found []scored
 	for i, d := range docs {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		if d.words.hasAll(query) {
 			found = append(found, scored{doc: i})
 		}
 	}
 	if len(found) == 0 {
-		return nil
+		return nil, nil
 	}
 	total := 0
 	having := make([]int, len(query)) // how many docs have the word
-	for _, d := range docs {
+	for i, d := range docs {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		total += d.words.length
 		for j, w := range query {
 			if d.words.count(w) > 0 {
@@ -296,6 +351,9 @@ func byWords(docs []doc, query []uint64) []scored {
 	}
 	average := float64(total) / float64(len(docs))
 	for i := range found {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		t := docs[found[i].doc].words
 		for j, w := range query {
 			rarity := math.Log(1 + (float64(len(docs)-having[j])+0.5)/(float64(having[j])+0.5))
@@ -303,7 +361,7 @@ func byWords(docs []doc, query []uint64) []scored {
 			found[i].score += rarity * n * (bm25K1 + 1) / (n + bm25K1*(1-bm25B+bm25B*float64(t.length)/average))
 		}
 	}
-	return found
+	return found, nil
 }
 
 func (t *text) hasAll(query []uint64) bool {
@@ -317,17 +375,20 @@ func (t *text) hasAll(query []uint64) bool {
 
 // byMeaning scores the docs that have an embedding by its cosine similarity to the
 // query's.
-func byMeaning(docs []doc, query []float32) []scored {
+func byMeaning(ctx context.Context, docs []doc, query []float32) ([]scored, error) {
 	if query == nil {
-		return nil
+		return nil, nil
 	}
 	out := make([]scored, 0, len(docs))
 	for i, d := range docs {
+		if err := stopped(ctx, i); err != nil {
+			return nil, err
+		}
 		if d.direction != nil {
 			out = append(out, scored{doc: i, score: float64(product(d.direction, query))})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // product multiplies two vectors of the same length. Four sums at a time let the
@@ -374,6 +435,9 @@ func (r *Ranker) Nearest(ctx context.Context, content string, embedding []float3
 		return Match{}, false, fmt.Errorf("ranker: the embedding of the new fact %w", err)
 	}
 	for i, f := range facts {
+		if err := stopped(ctx, i); err != nil {
+			return Match{}, false, err
+		}
 		if f.direction == nil {
 			continue
 		}
@@ -400,18 +464,19 @@ func nearer(a, b Match, given []Given) bool {
 // What it fetches is not held: fetch may read from a transaction that is undone
 // later.
 func (r *Ranker) AnyWithContent(ctx context.Context, content string, ids []string, fetch Fetch) (bool, error) {
-	var missing []string
-	r.mu.RLock()
-	for _, id := range ids {
-		switch f := r.facts[id]; {
-		case f == nil:
-			missing = append(missing, id)
-		case f.content == content:
-			r.mu.RUnlock()
+	facts := make([]*held, len(ids))
+	missing, err := r.lookUp(ctx, facts, func(i int) string { return ids[i] })
+	if err != nil {
+		return false, err
+	}
+	for i, f := range facts {
+		if err := stopped(ctx, i); err != nil {
+			return false, err
+		}
+		if f != nil && f.content == content {
 			return true, nil
 		}
 	}
-	r.mu.RUnlock()
 	if len(missing) == 0 {
 		return false, nil
 	}
@@ -422,7 +487,15 @@ func (r *Ranker) AnyWithContent(ctx context.Context, content string, ids []strin
 	if len(fetched) != len(missing) {
 		return false, fmt.Errorf("ranker: %d of %d facts could not be fetched", len(missing)-len(fetched), len(missing))
 	}
-	return slices.ContainsFunc(fetched, func(f Fact) bool { return f.Content == content }), nil
+	for i, f := range fetched {
+		if err := stopped(ctx, i); err != nil {
+			return false, err
+		}
+		if f.Content == content {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // WithoutSummary counts the given facts that have no summary.
@@ -432,7 +505,10 @@ func (r *Ranker) WithoutSummary(ctx context.Context, ids []string, fetch Fetch) 
 		return 0, err
 	}
 	n := 0
-	for _, f := range facts {
+	for i, f := range facts {
+		if err := stopped(ctx, i); err != nil {
+			return 0, err
+		}
 		if f.summary == "" {
 			n++
 		}

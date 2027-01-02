@@ -338,6 +338,102 @@ func TestWrongEmbeddingsAreRefusedWithoutQuotingAnything(t *testing.T) {
 	require.Zero(t, r.Len())
 }
 
+// endsAfter is a context that ends once its error has been asked for a number of times.
+type endsAfter struct {
+	context.Context
+	left, asked int
+}
+
+func (c *endsAfter) Err() error {
+	c.asked++
+	if c.left--; c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// Nobody waits for the answer once a request has ended, and a part of it would look like all of it.
+func TestACallThatHasEndedGetsAnErrorAndNoAnswer(t *testing.T) {
+	const steps = 1024 // as checkEvery
+	facts := func(n int) []Fact {
+		out := make([]Fact, n)
+		for i := range out {
+			out[i] = Fact{ID: fmt.Sprintf("%05d", i), Content: "tea", Embedding: axis(0)}
+		}
+		return out
+	}
+	ids := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%05d", i)
+		}
+		return out
+	}
+	fetch := func(_ context.Context, ids []string) ([]Fact, error) { return facts(len(ids)), nil }
+	for name, tt := range map[string]struct {
+		loops int // that read each given fact
+		once  int // how often it looks at the context besides
+		empty bool
+		call  func(context.Context, *Ranker, int) (answer any, err error)
+	}{
+		"Rank": {6, 1 + 3, false, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			hits, err := r.Rank(ctx, "tea", axis(0), all(ids(n)...), 20, noFetch)
+			return hits, err
+		}},
+		"Nearest": {2, 1, false, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			m, ok, err := r.Nearest(ctx, "tea", axis(0), all(ids(n)...), noFetch)
+			require.Equal(t, err == nil && n > 0, ok)
+			return m, err
+		}},
+		"AnyWithContent": {2, 1, false, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			return r.AnyWithContent(ctx, "coffee", ids(n), noFetch)
+		}},
+		"WithoutSummary": {2, 1, false, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			return r.WithoutSummary(ctx, ids(n), noFetch)
+		}},
+		"AnyWithContent, fetching": {3, 1, true, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			return r.AnyWithContent(ctx, "coffee", ids(n), fetch)
+		}},
+		"Nearest, fetching": {3, 1, true, func(ctx context.Context, r *Ranker, n int) (any, error) {
+			m, _, err := r.Nearest(ctx, "tea", axis(0), all(ids(n)...), fetch)
+			return m, err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ranker := func() *Ranker {
+				if tt.empty {
+					return New(testDim)
+				}
+				return holding(t, facts(3*steps)...)
+			}
+			r := ranker()
+			asked := func(n int) int {
+				ctx := &endsAfter{Context: context.Background(), left: 1 << 30}
+				if tt.empty {
+					r = ranker()
+				}
+				_, err := tt.call(ctx, r, n)
+				require.NoError(t, err)
+				return ctx.asked
+			}
+			require.Equal(t, tt.once, asked(0))
+			most := asked(3 * steps)
+			require.Equal(t, 3*tt.loops+tt.once, most, "each loop asks again after %d facts", steps)
+			answer, err := tt.call(&endsAfter{Context: context.Background()}, r, 0)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, answer)
+			for left := range most {
+				if tt.empty {
+					r = ranker()
+				}
+				answer, err := tt.call(&endsAfter{Context: context.Background(), left: left}, r, 3*steps)
+				require.ErrorIs(t, err, context.Canceled, "after %d", left)
+				require.Empty(t, answer, "after %d", left)
+			}
+		})
+	}
+}
+
 func TestProduct(t *testing.T) {
 	for n := range 11 {
 		a, b := make([]float32, n), make([]float32, n)
