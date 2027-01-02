@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/abradner/chuvar/backend/internal/db"
 	"github.com/abradner/chuvar/backend/internal/scope"
 )
 
@@ -393,14 +393,10 @@ const listenCloseTimeout = 2 * time.Second
 // and signing writes its audit entry through the pool. It could also be one that
 // died unnoticed, or a full pool could make this wait. It requests a reload once
 // Postgres will notify it.
-//
-// Only the pool's ConnConfig applies here. Hooks set on the pool itself, such as
-// BeforeConnect and AfterConnect, do not run for this connection. There are none
-// today; one that every connection needs has to be called here as well.
 func (c *Cache) listenOnce(ctx context.Context, reload chan<- struct{}) error {
 	setupCtx, cancel := context.WithTimeout(ctx, c.listenTimeout)
 	defer cancel()
-	conn, err := pgx.ConnectConfig(setupCtx, c.pool.Config().ConnConfig)
+	conn, err := db.ConnectLike(setupCtx, c.pool)
 	if err != nil {
 		return fmt.Errorf("broker: connecting to LISTEN: %w", err)
 	}

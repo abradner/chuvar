@@ -89,6 +89,21 @@ func open(ctx context.Context, databaseURL string, options ...func(*pgx.ConnConf
 	return pool, nil
 }
 
+// ConnectLike opens one connection more than pool has, for a caller that keeps it and closes it. It goes to the same address
+// with the same settings, so it looks only in public, whatever the role's own settings say by now. pool has to come from
+// Open, which has checked the database: there is no check here, just as when the pool opens another connection later.
+//
+// Hooks set on the pool itself, such as BeforeConnect and AfterConnect, do not run for this connection. There are none
+// today; one that every connection needs has to be called here as well.
+func ConnectLike(ctx context.Context, pool *pgxpool.Pool) (*pgx.Conn, error) {
+	cfg := pool.Config().ConnConfig
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("db: opening another connection: %w", redactPassword(err, cfg.ConnString()))
+	}
+	return conn, nil
+}
+
 // ErrSchemaNotCurrent reports a database whose schema is behind the migrations
 // embedded in this binary, or has never been migrated at all.
 var ErrSchemaNotCurrent = errors.New("db: schema is not current")
