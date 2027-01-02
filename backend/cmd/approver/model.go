@@ -18,6 +18,7 @@ type appEvent struct {
 	Req    *sseclient.GrantRequest
 	Grant  *sseclient.Grant
 	Detail string
+	Asked  int // for "summary": the model.asked that it answers
 }
 
 func fromServerEvent(ev sseclient.Event) appEvent {
@@ -69,6 +70,7 @@ type model struct {
 	status   string // transient status line: last action result or a connection note
 	prompt   *promptState
 	summary  string // what the reviewer has to know about the summary of a new fact, if anything
+	asked    int    // how often this program has connected, and so has asked about summaries
 }
 
 // What model.summary says. It is the second until the server has answered.
@@ -156,12 +158,16 @@ func (m *model) apply(ev appEvent) {
 		m.status = fmt.Sprintf("grant %s for %s expires %s — renew via web UI or API", ev.Grant.ID, ev.Grant.Subject, expiry)
 	case "ready":
 		m.status = "connected"
+		m.asked++
 	case "connection_error":
 		m.status = "connection lost, retrying: " + ev.Detail
 	case "parse_error":
 		m.status = "malformed event from server: " + ev.Detail
 	case "summary":
-		m.summary = ev.Detail
+		// An answer from before the last reconnect can come after the newer one.
+		if ev.Asked == m.asked {
+			m.summary = ev.Detail
+		}
 	case "status":
 		m.status = ev.Detail
 	}

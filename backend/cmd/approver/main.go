@@ -79,10 +79,7 @@ func main() {
 		case <-ctx.Done():
 			return
 		case ev := <-events:
-			m.apply(ev)
-			if ev.Type == "ready" { // also after a reconnect: it can be a newer apiserver
-				go askAboutSummaries(ctx, client, events)
-			}
+			handleEvent(ctx, client, m, ev, events)
 			ui.Render(m)
 		case k, ok := <-keys:
 			if !ok {
@@ -96,10 +93,19 @@ func main() {
 	}
 }
 
+// handleEvent applies ev, and asks about summaries if ev says that there is a connection.
+func handleEvent(ctx context.Context, c *sseclient.Client, m *model, ev appEvent, events chan<- appEvent) {
+	m.apply(ev)
+	if ev.Type == "ready" { // also after a reconnect: it can be a newer apiserver
+		go askAboutSummaries(ctx, c, m.asked, events)
+	}
+}
+
 // askAboutSummaries finds out whether new facts get a summary, for the model to show with each proposal.
-func askAboutSummaries(ctx context.Context, c *sseclient.Client, out chan<- appEvent) {
+// asked is the model's, at the time of asking.
+func askAboutSummaries(ctx context.Context, c *sseclient.Client, asked int, out chan<- appEvent) {
 	written, err := c.SummariesWritten(ctx)
-	ev := appEvent{Type: "summary"}
+	ev := appEvent{Type: "summary", Asked: asked}
 	switch {
 	case err != nil:
 		ev.Detail = summaryUnknown

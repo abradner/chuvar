@@ -34,10 +34,47 @@ func TestAskAboutSummaries(t *testing.T) {
 				t.Errorf("before the answer: %q", m.summary)
 			}
 			events := make(chan appEvent, 1)
-			askAboutSummaries(context.Background(), &sseclient.Client{BaseURL: srv.URL, Token: "a-token", HTTP: srv.Client()}, events)
+			c := &sseclient.Client{BaseURL: srv.URL, Token: "a-token", HTTP: srv.Client()}
+			handleEvent(context.Background(), c, m, appEvent{Type: "ready"}, events)
 			m.apply(<-events)
 			if m.summary != tt.want {
 				t.Errorf("summary = %q, want %q", m.summary, tt.want)
+			}
+		})
+	}
+}
+
+// After a reconnect there can be a newer apiserver, so what the old one said no longer counts, however late it comes.
+func TestAskAboutSummaries_AnOlderAnswerThatComesLastIsIgnored(t *testing.T) {
+	const written, none, failed = `{"written":true}`, `{"written":false}`, "failed"
+	for _, tt := range []struct{ older, newer, want string }{
+		{older: written, newer: none, want: noSummary},
+		{older: none, newer: written, want: ""},
+		{older: failed, newer: none, want: noSummary},
+		{older: none, newer: failed, want: summaryUnknown},
+	} {
+		t.Run("older "+tt.older+", newer "+tt.newer, func(t *testing.T) {
+			answers := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte(<-answers)) //nolint:errcheck // a test server
+			}))
+			defer srv.Close()
+			c := &sseclient.Client{BaseURL: srv.URL, Token: "a-token", HTTP: srv.Client()}
+			m := newModel()
+			events := make(chan appEvent, 1)
+			m.apply(appEvent{Type: "ready"})
+			older := m.asked
+			m.apply(appEvent{Type: "ready"})
+			for _, q := range []struct {
+				asked  int
+				answer string
+			}{{m.asked, tt.newer}, {older, tt.older}} {
+				answers <- q.answer
+				askAboutSummaries(context.Background(), c, q.asked, events)
+				m.apply(<-events)
+				if m.summary != tt.want {
+					t.Fatalf("summary = %q, want %q", m.summary, tt.want)
+				}
 			}
 		})
 	}
