@@ -318,6 +318,42 @@ func TestOpen_LooksOnlyInPublic(t *testing.T) {
 	require.Equal(t, "public", path)
 }
 
+// A role's settings can change while a program runs, and its next connection must not follow them.
+func TestConnectLike_KeepsThePoolsSettings(t *testing.T) {
+	ctx := context.Background()
+	admin := adminPool(t)
+	owner := admin.Config().ConnConfig.User
+	pool, err := Open(ctx, testDatabaseURL(t))
+	require.NoError(t, err)
+	defer pool.Close()
+	t.Cleanup(func() {
+		execAll(t, admin, `ALTER ROLE `+owner+` RESET search_path`, `ALTER ROLE `+owner+` RESET local_preload_libraries`, `DROP SCHEMA IF EXISTS planted`)
+	})
+	execAll(t, admin, `CREATE SCHEMA planted`, `ALTER ROLE `+owner+` SET search_path = planted, public`,
+		`ALTER ROLE `+owner+` SET local_preload_libraries = '/not/allowed'`)
+
+	// Without the pool's settings, the role's count.
+	plain, err := pgx.ParseConfig(testDatabaseURL(t))
+	require.NoError(t, err)
+	_, err = pgx.ConnectConfig(ctx, plain)
+	require.ErrorContains(t, err, "/not/allowed")
+	plain.RuntimeParams["local_preload_libraries"] = ""
+	require.Equal(t, "planted, public", searchPathOf(t, plain.Copy(), pgx.ConnectConfig))
+
+	require.Equal(t, "public", searchPathOf(t, pool, ConnectLike))
+}
+
+func searchPathOf[T any](t *testing.T, to T, connect func(context.Context, T) (*pgx.Conn, error)) (path string) {
+	t.Helper()
+	conn, err := connect(context.Background(), to)
+	require.NoError(t, err)
+	defer conn.Close(context.Background()) //nolint:errcheck // only a test's connection
+	var libraries string
+	require.NoError(t, conn.QueryRow(context.Background(), `SELECT current_setting('search_path'), current_setting('local_preload_libraries')`).Scan(&path, &libraries))
+	require.Empty(t, libraries)
+	return path
+}
+
 // The check is only worth something if nothing connects without it.
 func TestNothingElseConnects(t *testing.T) {
 	require.NoError(t, filepath.WalkDir("../..", func(path string, d fs.DirEntry, err error) error {

@@ -112,12 +112,17 @@ func run() error {
 	}
 	defer ln.Close()
 
-	// Only now that nothing can stop the start any more: closing the pool waits
-	// for the connection that Watch keeps, and only ctx makes Watch give it up.
-	go cache.Watch(ctx, reconcileInterval())
+	// Only now that nothing can stop the start any more: Watch runs until ctx is
+	// cancelled.
+	watchEnded := make(chan struct{})
+	go func() {
+		defer close(watchEnded)
+		cache.Watch(ctx, reconcileInterval())
+	}()
 
 	slog.Info("brokerd: listening", "socket", socketPath)
 	broker.Serve(ctx, ln, b.Handle)
+	<-watchEnded // closing the pool does not end Watch's own connection
 	slog.Info("brokerd: shutting down")
 	return nil
 }

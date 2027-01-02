@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,11 +108,23 @@ func TestAddress_ThePasswordIsNotInAConnectionError(t *testing.T) {
 	} {
 		ctx := context.Background()
 		_, openErr := Open(ctx, address)
-		for what, err := range map[string]error{"Open": openErr, "Migrate": Migrate(address), "RewriteKeyTables": RewriteKeyTables(ctx, address)} {
+		for what, err := range map[string]error{"Open": openErr, "Migrate": Migrate(address), "RewriteKeyTables": RewriteKeyTables(ctx, address),
+			"ConnectLike": connectLikePoolOf(t, address)} {
 			require.ErrorContains(t, err, "127.0.0.1:1", "%s: an operator needs to know what did not answer", what)
 			require.NotContains(t, err.Error(), "marker", what)
 		}
 	}
+}
+
+// connectLikePoolOf returns what ConnectLike says when the server of a pool has gone. The pool itself never connects.
+func connectLikePoolOf(t *testing.T, address string) error {
+	t.Helper()
+	pool, err := pgxpool.New(context.Background(), address)
+	require.NoError(t, err)
+	defer pool.Close()
+	conn, err := ConnectLike(context.Background(), pool)
+	require.Nil(t, conn)
+	return err
 }
 
 // Only some characters stop pgx, and cmd/migrate, which reads the address more
@@ -146,6 +159,7 @@ func TestAddress_NoReasonWithAPasswordAmongTheOptions(t *testing.T) {
 		_, err := Open(context.Background(), address)
 		require.ErrorIs(t, err, errPasswordInOptions)
 		require.ErrorIs(t, Migrate(address), errPasswordInOptions)
+		require.ErrorIs(t, connectLikePoolOf(t, address), errPasswordInOptions)
 	}
 }
 
