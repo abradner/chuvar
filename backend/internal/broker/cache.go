@@ -65,9 +65,8 @@ type Cache struct {
 	// reintroduce whatever the newer one had already dropped. Once brokerd
 	// serves, only Watch's own loop loads, one at a time.
 	loadMu sync.Mutex
-	// loadTimeout and listenTimeout are the constants of these names, except in
-	// tests.
-	loadTimeout, listenTimeout time.Duration
+	// These are the constants of the same names, except in tests.
+	loadTimeout, listenTimeout, listenCloseTimeout time.Duration
 
 	mu      sync.RWMutex
 	byToken map[string]Entry  // key: hashToken(plaintext), as a string for map-key use
@@ -90,14 +89,15 @@ type Cache struct {
 
 // tombstoneTTL bounds how long a Remove'd grant id keeps suppressing
 // reloads. It has to outlive the gap between a reload's database snapshot and
-// its map swap, which loadTimeout bounds; minutes is comfortably past that
-// while keeping the tombstone map bounded by "revocations in the last few
-// minutes," which at human revocation rates is a handful of entries.
+// its map swap: loadTimeout at most for the query, then a moment to build the
+// maps and take the lock. Minutes is comfortably past that while keeping the
+// tombstone map bounded by "revocations in the last few minutes," which at
+// human revocation rates is a handful of entries.
 const tombstoneTTL = 5 * time.Minute
 
-// loadTimeout bounds one load. One that takes longer fails and changes nothing,
-// so no snapshot older than this is ever applied: see tombstoneTTL, which has to
-// stay well above it.
+// loadTimeout bounds the query of one load, with the wait for a connection. If it
+// takes longer, the load fails and changes nothing. What follows a query that
+// succeeded is not bounded: see tombstoneTTL, which has to stay well above this.
 const loadTimeout = 10 * time.Second
 
 // NewCache returns an empty Cache. Callers must call Load before serving any
@@ -110,17 +110,18 @@ const loadTimeout = 10 * time.Second
 // serving NO_GRANT to everyone and hope someone notices").
 func NewCache(pool *pgxpool.Pool) *Cache {
 	return &Cache{
-		pool:          pool,
-		loadTimeout:   loadTimeout,
-		listenTimeout: listenTimeout,
-		byToken:       make(map[string]Entry),
-		tokenOf:       make(map[string]string),
-		tombstones:    make(map[string]time.Time),
+		pool:               pool,
+		loadTimeout:        loadTimeout,
+		listenTimeout:      listenTimeout,
+		listenCloseTimeout: listenCloseTimeout,
+		byToken:            make(map[string]Entry),
+		tokenOf:            make(map[string]string),
+		tombstones:         make(map[string]time.Time),
 	}
 }
 
 // Load replaces the cache's contents wholesale with the current set of
-// active capability grants read from the database. If it fails, or takes
+// active capability grants read from the database. If the query fails, or takes
 // longer than loadTimeout, the contents stay as they were. Safe to call
 // concurrently with Lookup and Remove — see apply for how the swap
 // interacts with a Remove that raced the query, and the loadMu field for
@@ -313,8 +314,8 @@ func (c *Cache) Remove(grantID string) {
 // the pool, so a reload that hangs holds up neither notifications nor a new
 // connection.
 //
-// The LISTEN connection is Watch's own (see listenOnce). It has ended by the time
-// that Watch returns.
+// The LISTEN connection is Watch's own (see listenOnce). Watch waits for it to end
+// before it returns, but no longer than listenCloseTimeout.
 func (c *Cache) Watch(ctx context.Context, reconcileInterval time.Duration) {
 	reload := make(chan struct{}, 1)
 	var wg sync.WaitGroup
@@ -384,8 +385,8 @@ func (c *Cache) watchNotify(ctx context.Context, reload chan<- struct{}) {
 // Postgres confirm the LISTEN.
 const listenTimeout = 10 * time.Second
 
-// listenCloseTimeout bounds how long saying goodbye to Postgres may take when
-// the LISTEN connection ends.
+// listenCloseTimeout bounds how long listenOnce waits for its connection to end:
+// before the next attempt to listen, and before Watch returns.
 const listenCloseTimeout = 2 * time.Second
 
 // listenOnce listens on a connection that it opens itself, with the pool's
@@ -402,9 +403,14 @@ func (c *Cache) listenOnce(ctx context.Context, reload chan<- struct{}) error {
 	}
 	defer func() {
 		// ctx has usually been cancelled by now.
-		closeCtx, cancel := context.WithTimeout(context.Background(), listenCloseTimeout)
+		closeCtx, cancel := context.WithTimeout(context.Background(), c.listenCloseTimeout)
 		defer cancel()
 		conn.Close(closeCtx) //nolint:errcheck // there is nothing left to do about it
+		// After a command that was cut off, pgx is closing it in the background.
+		select {
+		case <-conn.PgConn().CleanupDone():
+		case <-closeCtx.Done():
+		}
 	}()
 
 	if _, err := conn.Exec(setupCtx, "LISTEN chuvar_grant_revoked"); err != nil {

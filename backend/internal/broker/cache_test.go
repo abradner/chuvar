@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -520,27 +521,37 @@ func TestCache_Watch_RepeatsAFailedLoadSoon(t *testing.T) {
 }
 
 // deafConn is a connection whose other end is gone without a word, once deaf is
-// set: nothing that is sent arrives, so nothing comes back either. Of all that
-// share dieAtListen, the next one to send a LISTEN goes deaf at that.
+// set: nothing that is sent arrives, so nothing comes back either.
 type deafConn struct {
 	net.Conn
-	deaf        atomic.Bool
-	dieAtListen *atomic.Bool
+	deaf     atomic.Bool
+	lost     atomic.Bool     // something was sent while deaf
+	onListen func(*deafConn) // called before a LISTEN is sent
+	onClose  func(*deafConn) // called before the connection is closed
 }
 
 func (c *deafConn) Write(b []byte) (int, error) {
-	if bytes.Contains(b, []byte("LISTEN")) && c.dieAtListen.CompareAndSwap(true, false) {
-		c.deaf.Store(true)
+	if c.onListen != nil && bytes.Contains(b, []byte("LISTEN")) {
+		c.onListen(c)
 	}
 	if c.deaf.Load() {
+		c.lost.Store(true)
 		return len(b), nil
 	}
 	return c.Conn.Write(b)
 }
 
+func (c *deafConn) Close() error {
+	if c.onClose != nil {
+		c.onClose(c)
+	}
+	return c.Conn.Close()
+}
+
 // A connection can die without either end noticing, and then whoever uses it
 // waits. None of these keeps the cache from listening again: such a one in the
-// pool, a new one that is dead from the start, one that dies at the LISTEN.
+// pool, a new one that is dead from the start, one that dies at the LISTEN and
+// then can't be closed either.
 func TestCache_Watch_ListensAgainWhenConnectionsAreDead(t *testing.T) {
 	pool := testPool(t)
 	scopes := []string{"git.sign:github.com/abradner/chuvar"}
@@ -548,20 +559,38 @@ func TestCache_Watch_ListensAgainWhenConnectionsAreDead(t *testing.T) {
 	after := insertCapabilityGrant(t, pool, "agent-b", "agent@example.com", scopes, nil)
 
 	var mu sync.Mutex
-	var dialled []*deafConn
+	var connected []*deafConn
 	var nextIsDead, dieAtListen atomic.Bool
+	letItClose := make(chan struct{})
 	cfg := pool.Config()
 	dial := cfg.ConnConfig.DialFunc
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw, err := dial(ctx, network, addr)
-		if err != nil {
-			return nil, err
+		if err != nil || !nextIsDead.CompareAndSwap(true, false) {
+			return raw, err
 		}
-		conn := &deafConn{Conn: raw, dieAtListen: &dieAtListen}
-		conn.deaf.Store(nextIsDead.CompareAndSwap(true, false))
+		dead := &deafConn{Conn: raw}
+		dead.deaf.Store(true)
+		return dead, nil
+	}
+	// Not in DialFunc: with TLS that one sees only what is encrypted already.
+	cfg.ConnConfig.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, raw net.Conn) (net.Conn, error) {
+		var stuck atomic.Bool
+		conn := &deafConn{Conn: raw}
+		conn.onListen = func(c *deafConn) {
+			if dieAtListen.CompareAndSwap(true, false) {
+				c.deaf.Store(true)
+				stuck.Store(true)
+			}
+		}
+		conn.onClose = func(*deafConn) {
+			if stuck.Load() {
+				<-letItClose
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		dialled = append(dialled, conn)
+		connected = append(connected, conn)
 		return conn, nil
 	}
 	dying, err := pgxpool.NewWithConfig(context.Background(), cfg)
@@ -572,7 +601,7 @@ func TestCache_Watch_ListensAgainWhenConnectionsAreDead(t *testing.T) {
 	t.Cleanup(func() { // or closing the pool waits long for the dead ones
 		mu.Lock()
 		defer mu.Unlock()
-		for _, conn := range dialled {
+		for _, conn := range connected {
 			conn.Conn.Close() //nolint:errcheck
 		}
 	})
@@ -581,8 +610,9 @@ func TestCache_Watch_ListensAgainWhenConnectionsAreDead(t *testing.T) {
 	if err := c.Load(context.Background()); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	c.loadTimeout, c.listenTimeout = time.Second, time.Second
+	c.loadTimeout, c.listenTimeout, c.listenCloseTimeout = time.Second, time.Second, time.Second
 	watch(t, c)
+	t.Cleanup(func() { close(letItClose) }) // before the one that waits for Watch
 	first := waitForListener(t, pool)
 	eventually(t, "an idle connection in the pool", func() bool {
 		st := dying.Stat()
@@ -590,7 +620,7 @@ func TestCache_Watch_ListensAgainWhenConnectionsAreDead(t *testing.T) {
 	})
 
 	mu.Lock()
-	for _, conn := range dialled {
+	for _, conn := range connected {
 		conn.deaf.Store(true)
 	}
 	mu.Unlock()
@@ -653,6 +683,51 @@ func TestCache_Watch_ReloadsWhileItCannotListen(t *testing.T) {
 	}
 }
 
+// When Watch is stopped while Postgres has yet to answer the LISTEN, pgx closes
+// that connection in the background, after another one to cancel the command. That
+// other one is slow here, so Watch returns too early if it does not wait.
+func TestCache_Watch_WaitsForAConnectionThatWasCutOff(t *testing.T) {
+	pool := testPool(t)
+	asked, closed := make(chan *deafConn, 1), make(chan struct{})
+	var stopping atomic.Bool
+	cfg := pool.Config()
+	dial := cfg.ConnConfig.DialFunc
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if stopping.Load() {
+			time.Sleep(200 * time.Millisecond)
+		}
+		return dial(ctx, network, addr)
+	}
+	cfg.ConnConfig.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, raw net.Conn) (net.Conn, error) {
+		return &deafConn{Conn: raw, onListen: func(c *deafConn) {
+			c.deaf.Store(true)
+			closeOnce := sync.OnceFunc(func() { close(closed) })
+			c.onClose = func(*deafConn) { closeOnce() }
+			asked <- c
+		}}, nil
+	}
+	slow, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("a pool whose connections get no answer: %v", err)
+	}
+	t.Cleanup(slow.Close)
+
+	c := NewCache(slow)
+	c.listenCloseTimeout = time.Minute
+	stop, returned := watch(t, c)
+	unanswered := <-asked
+	eventually(t, "the LISTEN to get lost", func() bool { return unanswered.lost.Load() })
+	unanswered.deaf.Store(false) // only the LISTEN: Postgres has to hear the goodbye
+	stopping.Store(true)
+	stop()
+	<-returned
+	select {
+	case <-closed:
+	default:
+		t.Fatal("Watch returned before its connection was closed")
+	}
+}
+
 // A load that runs out of time changes nothing: it neither brings back a grant
 // that was revoked meanwhile nor drops one that is still good. The tombstone is
 // taken away here so that it can't be what keeps the revoked grant out.
@@ -693,8 +768,8 @@ func TestCache_Load_ThatTimesOutChangesNothing(t *testing.T) {
 	}
 }
 
-// A load may work from a snapshot as old as loadTimeout, and only the tombstones
-// tell it what was revoked since.
+// A load may work from a snapshot a little older than loadTimeout, and only the
+// tombstones tell it what was revoked since.
 func TestCache_TombstonesOutliveALoad(t *testing.T) {
 	if c := NewCache(nil); c.loadTimeout <= 0 || 2*c.loadTimeout > tombstoneTTL {
 		t.Fatalf("a load may take %v and a tombstone lasts %v; want at least twice as long", c.loadTimeout, tombstoneTTL)
