@@ -38,7 +38,7 @@ describe("App tab navigation with a pending token reveal", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listStagedDiffs).mockResolvedValue([]);
-    vi.mocked(api.listGrants).mockResolvedValue([]);
+    vi.mocked(api.listGrants).mockResolvedValue({ items: [] });
     vi.mocked(api.listGrantRequests).mockResolvedValue([]);
     vi.mocked(api.listTokens).mockResolvedValue([]);
     vi.mocked(api.createToken).mockResolvedValue(created);

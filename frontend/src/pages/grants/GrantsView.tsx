@@ -3,16 +3,30 @@
 // *when* things may happen lives in useGrants (AGENTS.md §6, "UI component
 // standard").
 import { type FormEvent, useState } from "react";
+import { focusFirstNew } from "../paging/focusFirstNew";
+import { LoadMore } from "../paging/LoadMore";
 import type { Grant, GrantRequest, NewGrant } from "./useGrants";
 
 export interface GrantsViewProps {
   subject: string;
   grants: Grant[];
+  list: {
+    status: "loading" | "loaded" | "failed";
+    loadError: string | null;
+    hasMore: boolean;
+    offer: "more" | "reload" | null;
+    loadingMore: boolean;
+    loadMoreError: string | null;
+    firstNewId?: string;
+    loadMore: () => void;
+  };
   requests: GrantRequest[];
-  loadError: string | null;
   requestsLoadError: string | null;
   error: string | null;
-  busyId: string | null;
+  // The grants and requests that are being changed.
+  busyIds: string[];
+  // No grant can be changed for now.
+  grantsLocked: boolean;
   creating: boolean;
   isExpiringSoon: (g: Grant) => boolean;
   onSubjectChange: (subject: string) => void;
@@ -22,16 +36,27 @@ export interface GrantsViewProps {
   onRevoke: (id: string) => void;
   // Resolves to whether the grant was created, so the view knows to clear its scopes field.
   onCreate: (grant: NewGrant) => Promise<boolean>;
+  onReload: () => void;
+}
+
+// Says what is known, and no more. The API pages towards older grants, so one
+// that was made in the meantime isn't counted; "all" would be too much.
+function describeList({ status, hasMore }: GrantsViewProps["list"], count: number): string | null {
+  if (status === "loading") return "Loading grants…";
+  if (count === 0) return null;
+  if (status === "failed") return "These grants were loaded earlier. Some may have changed since, or be missing.";
+  return `${count} ${count === 1 ? "grant" : "grants"} loaded. There are ${hasMore ? "" : "no "}older ones.`;
 }
 
 export function GrantsView({
   subject,
   grants,
+  list,
   requests,
-  loadError,
   requestsLoadError,
   error,
-  busyId,
+  busyIds,
+  grantsLocked,
   creating,
   isExpiringSoon,
   onSubjectChange,
@@ -40,6 +65,7 @@ export function GrantsView({
   onRenew,
   onRevoke,
   onCreate,
+  onReload,
 }: GrantsViewProps) {
   const [newScopes, setNewScopes] = useState("");
   const [newDepth, setNewDepth] = useState("facts");
@@ -53,7 +79,7 @@ export function GrantsView({
   return (
     <section>
       <h2>Grants</h2>
-      {loadError && <p className="error">{loadError}</p>}
+      {list.loadError && <p className="error">{list.loadError}</p>}
       {requestsLoadError && <p className="error">{requestsLoadError}</p>}
       {error && <p className="error">{error}</p>}
 
@@ -73,10 +99,10 @@ export function GrantsView({
                 </p>
                 {r.justification && <p className="diff-content">{r.justification}</p>}
                 <div className="actions">
-                  <button disabled={busyId === r.id} onClick={() => onApproveRequest(r.id)}>
+                  <button disabled={busyIds.includes(r.id)} onClick={() => onApproveRequest(r.id)}>
                     Approve
                   </button>
-                  <button disabled={busyId === r.id} onClick={() => onDenyRequest(r.id)} className="secondary">
+                  <button disabled={busyIds.includes(r.id)} onClick={() => onDenyRequest(r.id)} className="secondary">
                     Deny
                   </button>
                 </div>
@@ -91,9 +117,13 @@ export function GrantsView({
         <input value={subject} onChange={(e) => onSubjectChange(e.target.value)} placeholder="agent-a" />
       </label>
 
+      {/* Always there, if empty, so that a screen reader announces what changes in it. */}
+      <p role="status" className="list-count">
+        {describeList(list, grants.length)}
+      </p>
       <ul className="grant-list">
         {grants.map((g) => (
-          <li key={g.id} className="grant-card">
+          <li key={g.id} className="grant-card" ref={g.id === list.firstNewId ? focusFirstNew : undefined}>
             <p className="scopes">{g.scopes.join(", ")}</p>
             <p className="grant-meta">
               depth: {g.depth} · {g.active ? "active" : g.revoked_at ? "revoked" : "expired"}
@@ -102,18 +132,27 @@ export function GrantsView({
             </p>
             {g.active && (
               <div className="actions">
-                <button disabled={busyId === g.id} onClick={() => onRenew(g.id)}>
+                <button disabled={grantsLocked || busyIds.includes(g.id)} onClick={() => onRenew(g.id)}>
                   Renew
                 </button>
-                <button disabled={busyId === g.id} onClick={() => onRevoke(g.id)} className="secondary">
+                <button disabled={grantsLocked || busyIds.includes(g.id)} onClick={() => onRevoke(g.id)} className="secondary">
                   Revoke
                 </button>
               </div>
             )}
           </li>
         ))}
-        {grants.length === 0 && <li className="empty">No grants for this subject.</li>}
+        {grants.length === 0 && list.status === "loaded" && !list.hasMore && (
+          <li className="empty">No grants for this subject.</li>
+        )}
       </ul>
+      <LoadMore
+        offer={list.offer}
+        loading={list.loadingMore || list.status === "loading"}
+        error={list.loadMoreError}
+        onLoadMore={list.loadMore}
+        onReload={onReload}
+      />
 
       <form onSubmit={submit} className="new-grant-form">
         <h3>New grant</h3>

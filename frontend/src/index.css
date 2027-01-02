@@ -100,6 +100,11 @@ button:disabled {
   cursor: default;
 }
 
+button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 button.secondary {
   background: transparent;
   color: var(--text);
@@ -215,6 +220,19 @@ button.secondary {
 
 .actions.for-selected {
   margin-bottom: 16px;
+}
+
+.list-count {
+  margin: 0 0 12px;
+  font-size: 14px;
+}
+
+.list-count:empty {
+  margin: 0;
+}
+
+.load-more {
+  margin-bottom: 24px;
 }
 
 .subject-field {

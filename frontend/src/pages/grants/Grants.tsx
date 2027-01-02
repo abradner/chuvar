@@ -4,7 +4,7 @@ import { GrantsView } from "./GrantsView";
 import { useGrants } from "./useGrants";
 
 export function GrantsPage() {
-  const { setSubject, decideRequest, renew, revoke, create, ...shown } = useGrants();
+  const { setSubject, decideRequest, renew, revoke, create, reload, ...shown } = useGrants();
 
   return (
     <GrantsView
@@ -15,6 +15,7 @@ export function GrantsPage() {
       onRenew={renew}
       onRevoke={revoke}
       onCreate={create}
+      onReload={reload}
     />
   );
 }
