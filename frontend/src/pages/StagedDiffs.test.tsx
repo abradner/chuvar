@@ -1,9 +1,9 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { StagedDiffsPage } from "./StagedDiffs";
 import { api, ApiError } from "../api/client";
-import type { Fact, StagedDiff } from "../api/client";
+import type { Fact, StagedDiff, Summaries } from "../api/client";
 
 vi.mock("../api/client", async () => {
   const actual = await vi.importActual<typeof import("../api/client")>("../api/client");
@@ -75,6 +75,71 @@ describe("StagedDiffsPage", () => {
 
     expect(await screen.findByText(/Not known whether this fact will have a summary/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
+
+  describe("the number of facts without a summary", () => {
+    const two: StagedDiff[] = [sampleDiff, { ...sampleDiff, id: "diff-2", content: "user likes tea" }];
+    const without = (n: number): Summaries => ({ written: false, facts_without: n });
+    const shown = (n: number) => screen.findByText(new RegExp(`Approved facts without a summary: ${n}\\.`));
+    const approveOne = () => userEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
+    const approveBoth = async () => {
+      for (const box of screen.getAllByRole("checkbox", { name: "Select" })) await userEvent.click(box);
+      await userEvent.click(screen.getByRole("button", { name: "Approve selected (2)" }));
+    };
+
+    beforeEach(() => {
+      vi.mocked(api.listStagedDiffs).mockResolvedValue(two);
+      vi.mocked(api.getSummaries).mockResolvedValueOnce(without(12));
+    });
+
+    it.each([
+      ["one approval", approveOne, 13],
+      ["approving several", approveBoth, 14],
+    ])("is asked for again after %s", async (_, approve, after) => {
+      vi.mocked(api.approveStagedDiff).mockResolvedValue(undefined);
+      vi.mocked(api.approveStagedDiffs).mockResolvedValue(undefined);
+      vi.mocked(api.getSummaries).mockResolvedValueOnce(without(after));
+      render(<StagedDiffsPage />);
+      await shown(12);
+      await approve();
+      await shown(after);
+      expect(api.getSummaries).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["one approval", approveOne],
+      ["approving several", approveBoth],
+    ])("is not asked for again when %s fails", async (_, approve) => {
+      vi.mocked(api.approveStagedDiff).mockRejectedValue(new ApiError(500, "could not approve"));
+      vi.mocked(api.approveStagedDiffs).mockRejectedValue(new ApiError(500, "could not approve"));
+      render(<StagedDiffsPage />);
+      await shown(12);
+      await approve();
+      await screen.findByText("could not approve");
+      await shown(12);
+      expect(api.getSummaries).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["an answer", without(13)],
+      ["an error", new ApiError(500, "no")],
+    ])("stays the latest when %s to an older request comes last", async (_, answer) => {
+      let end = () => {};
+      const older = new Promise<Summaries>((resolve, reject) => {
+        end = () => (answer instanceof ApiError ? reject(answer) : resolve(answer));
+      });
+      vi.mocked(api.approveStagedDiff).mockResolvedValue(undefined);
+      vi.mocked(api.getSummaries).mockReturnValueOnce(older).mockResolvedValueOnce(without(14));
+      render(<StagedDiffsPage />);
+      await shown(12);
+      await approveOne();
+      await waitFor(() => expect(screen.queryByText("user prefers flat whites")).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled());
+      await approveOne();
+      await shown(14);
+      await act(async () => end());
+      await shown(14);
+    });
   });
 
   it("renders pending diffs with their dedupe verdict and proposer", async () => {
@@ -170,6 +235,7 @@ describe("StagedDiffsPage", () => {
     await userEvent.click(screen.getByRole("button", { name: "Approve" }));
 
     expect(api.approveStagedDiff).not.toHaveBeenCalled();
+    expect(api.getSummaries).toHaveBeenCalledTimes(1); // nothing was approved, so nothing is counted again
   });
 
   it("shows the target fact's current content for a diff that supersedes one, and blocks approval until it loads", async () => {

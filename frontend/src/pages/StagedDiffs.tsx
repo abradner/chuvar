@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type Fact, type StagedDiff, type Summaries } from "../api/client";
 import { promptSecondFactor } from "./secondFactor";
 
@@ -29,10 +29,20 @@ export function StagedDiffsPage() {
 
   // null until the server has answered, and if it could not.
   const [summaries, setSummaries] = useState<Summaries | null>(null);
+  const summariesAsked = useRef(0);
+
+  // Only the latest request counts: an older one can be answered last.
+  const loadSummaries = () => {
+    const asked = ++summariesAsked.current;
+    const set = (s: Summaries | null) => {
+      if (asked === summariesAsked.current) setSummaries(s);
+    };
+    api.getSummaries().then(set, () => set(null));
+  };
 
   const reload = () => {
     setLoading(true);
-    api.getSummaries().then(setSummaries, () => setSummaries(null));
+    loadSummaries();
     api
       .listStagedDiffs("pending")
       .then((d) => {
@@ -93,6 +103,7 @@ export function StagedDiffsPage() {
         const factor = await promptSecondFactor("approve");
         if (factor === null) return;
         await api.approveStagedDiff(id, factor);
+        loadSummaries(); // there is one more fact, or another one
       } else {
         await api.rejectStagedDiff(id);
       }
@@ -115,6 +126,7 @@ export function StagedDiffsPage() {
       const factor = await promptSecondFactor(`approve ${ids.length} proposals`);
       if (factor === null) return;
       await api.approveStagedDiffs(ids, factor);
+      loadSummaries();
       setDiffs((prev) => prev.filter((d) => !ids.includes(d.id)));
       setSelected([]);
     } catch (e) {
