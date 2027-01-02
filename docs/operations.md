@@ -493,9 +493,10 @@ it needs no terminal either. Revoking needs no one-time code.
   grant made until the moment that it names, but not one that somebody approves or creates after that. So
   stop approving requests for this agent first. If somebody else might have approved one, look again with
   `list`.
-- **The agent's token still works.** With it, the agent can go on asking for access. If you no longer
-  trust the agent, revoke its token as well: "Minting", above, says how to find and revoke it. Look at its
-  pending requests on the Grants page, and deny what you don't want.
+- **The agent's tokens still work.** With one, the agent can go on asking for access. If you no longer
+  trust the agent, revoke its tokens as well. It can have several: list them as "Minting", above, says,
+  and revoke every active one with this `subject`. Look at the agent's pending requests on the Grants
+  page, and deny what you don't want.
 
 `-all` also takes grants that ended in the last five minutes, because `apiserver` says which grants are
 active by its own clock, and Postgres decides by another which ones work. If those two are further apart
@@ -516,11 +517,16 @@ The same command does three more things:
 apart has to run a program made with `go build`.
 
 If `apiserver` runs on another machine, put its address into `CHUVAR_API_BASE_URL`. It has to be https. If
-`apiserver` has none, open an ssh tunnel and leave `CHUVAR_API_BASE_URL` unset:
+`apiserver` has none, open an ssh tunnel in another terminal:
 
 ```sh
-ssh -L 8080:127.0.0.1:8080 that-machine
+ssh -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:127.0.0.1:8080 that-machine
 ```
+
+Wait until you are logged in there, and leave it open. Then run the command with
+`CHUVAR_API_BASE_URL=http://127.0.0.1:8080`. If port 8080 is already in use on your machine, ssh ends with
+an error. Don't run the command then, because your token would go to whatever uses that port. Take another
+free port instead of the first 8080, and put the same one into the address.
 
 The command connects directly, even if the environment names a proxy.
 
