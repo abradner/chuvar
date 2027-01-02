@@ -689,6 +689,8 @@ func TestCache_Watch_ReloadsWhileItCannotListen(t *testing.T) {
 func TestCache_Watch_WaitsForAConnectionThatWasCutOff(t *testing.T) {
 	pool := testPool(t)
 	asked, closed := make(chan *deafConn, 1), make(chan struct{})
+	closeOnce := sync.OnceFunc(func() { close(closed) })
+	var listens atomic.Int32
 	var stopping atomic.Bool
 	cfg := pool.Config()
 	dial := cfg.ConnConfig.DialFunc
@@ -700,8 +702,10 @@ func TestCache_Watch_WaitsForAConnectionThatWasCutOff(t *testing.T) {
 	}
 	cfg.ConnConfig.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, raw net.Conn) (net.Conn, error) {
 		return &deafConn{Conn: raw, onListen: func(c *deafConn) {
+			if listens.Add(1) > 1 {
+				return // the test fails below
+			}
 			c.deaf.Store(true)
-			closeOnce := sync.OnceFunc(func() { close(closed) })
 			c.onClose = func(*deafConn) { closeOnce() }
 			asked <- c
 		}}, nil
@@ -714,6 +718,7 @@ func TestCache_Watch_WaitsForAConnectionThatWasCutOff(t *testing.T) {
 
 	c := NewCache(slow)
 	c.listenCloseTimeout = time.Minute
+	c.listenTimeout = time.Hour // only stop may cut it off, however slow the machine is
 	stop, returned := watch(t, c)
 	unanswered := <-asked
 	eventually(t, "the LISTEN to get lost", func() bool { return unanswered.lost.Load() })
@@ -725,6 +730,9 @@ func TestCache_Watch_WaitsForAConnectionThatWasCutOff(t *testing.T) {
 	case <-closed:
 	default:
 		t.Fatal("Watch returned before its connection was closed")
+	}
+	if n := listens.Load(); n != 1 {
+		t.Fatalf("%d connections sent a LISTEN, want 1: the one closed may not be the one that stop cut off", n)
 	}
 }
 
