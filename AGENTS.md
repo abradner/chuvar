@@ -146,10 +146,11 @@ adding a binary or moving work between them, place it on this table:
 | `cmd/mcpserver` | **an agent host** | none — `CHUVAR_AGENT_TOKEN` only | **no** — it has no database | no |
 | `cmd/brokerd` | operator | `chuvar_broker` — narrow (see below) | **no** — `db.CheckSchema` only | **yes** — holds a decrypted git-signing key in guarded process memory (`internal/broker/keyring`) |
 | `cmd/approver`, `cmd/pushbridge` | operator | none — `CHUVAR_API_TOKEN` only | no | no |
+| `cmd/grants` | operator, by hand, then exits | none — `CHUVAR_API_TOKEN` only | no | no |
 
-`cmd/mcpserver` now shares its DB-role/migrate/master-key column values with `cmd/approver`
-and `cmd/pushbridge` below it — all three are API-only clients with no database connection of
-any kind — but it keeps its own row rather than folding into theirs: "Launched by" is what
+`cmd/mcpserver` now shares its DB-role/migrate/master-key column values with `cmd/approver`,
+`cmd/pushbridge` and `cmd/grants` below it — all four are API-only clients with no database
+connection of any kind — but it keeps its own row rather than folding into theirs: "Launched by" is what
 actually matters for this table's purpose, and mcpserver is the one binary here launched by an
 agent host rather than the operator, which is why it stays the most tightly constrained of the
 four despite the matching columns (see below).
