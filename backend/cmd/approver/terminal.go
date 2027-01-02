@@ -145,6 +145,9 @@ func (t *terminalUI) Render(m *model) {
 	b.WriteString("\r\n")
 	if it, ok := m.current(); ok {
 		b.WriteString(renderDetail(it))
+		if it.kind == kindDiff && m.summary != "" {
+			fmt.Fprintf(&b, "%s\r\n", m.summary)
+		}
 	}
 
 	if m.prompt != nil {

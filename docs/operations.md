@@ -641,6 +641,37 @@ the number should be 0, unless you cleared copies yourself. Otherwise an older
 `apiserver` wrote rows, or someone else cleared copies, which would also hide a
 change to the readable text. Find out which.
 
+### What `apiserver` loads when it starts
+
+After that check `apiserver` opens the sealed copy of every fact and keeps the
+current ones in memory. Search runs there. It logs `facts loaded for search` with
+the number it opened, the number it holds and the time it took. A fact that
+lacks a sealed copy, or has one that does not open, stops the start, and the message
+names the row. That goes for its text, its summary and its search vector. A summary or
+vector counts as lacking if the readable column still has one: if someone cleared both,
+`apiserver` does not notice. Do what the section above says.
+
+If a sealed copy is damaged while `apiserver` runs, nothing changes as long as the fact is
+in memory. If it isn't, a search that may return the fact fails. So does **every approval**,
+because each one compares its text with all current facts, except for a proposal that
+replaces this very fact. The reviewer sees only "could not approve" then. The log of
+`apiserver` names the row and the column.
+
+With 100,000 facts this took 3 seconds and 223 MB on a Mac. The time of the
+check before it comes on top.
+
+The decrypted facts are ordinary memory. They can reach swap, so use encrypted swap.
+Stopping `apiserver` is the only way to get them out of memory.
+
+### Facts without a summary
+
+A caller with "summary" depth finds a fact by its summary alone. A fact without one
+can't be found at that depth. There is no real summarizer yet, so this is true of
+every fact that is approved now, and of older ones, whose summary is only a
+placeholder (`[stub summary: …]`). The list of proposals says so beside each one, in
+the browser and in `approver`. `GET /api/summaries` gives the number of current facts
+without a summary as `facts_without`, and `written` says whether new ones get one.
+
 ### Replacing the custody key
 
 Do this to move from a plaintext file to `age` or 1Password. If the key may have

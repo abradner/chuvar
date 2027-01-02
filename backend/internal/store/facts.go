@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgtype"
-
+	"github.com/abradner/chuvar/backend/internal/ranker"
 	"github.com/abradner/chuvar/backend/internal/scope"
 	"github.com/abradner/chuvar/backend/internal/store/sqlcgen"
 )
@@ -42,10 +41,11 @@ func validateMemoryFactScopes(scopes []string) error {
 
 // scopePrefixes converts grantedScopes into LIKE patterns that match a scope's
 // dotted descendants (e.g. "projects.spritz" -> "projects.spritz.%"), escaping
-// LIKE metacharacters. Shared by SearchFacts and findDedupeCandidate — both need
-// identical scope-visibility semantics, since the dedupe candidate search is a
-// second read path with the same confidentiality requirement as search: a fact
-// outside the caller's grants must not be observable through it either.
+// LIKE metacharacters. permittedFacts uses it for SearchFacts and
+// findDedupeCandidate — both need identical scope-visibility semantics, since the
+// dedupe candidate search is a second read path with the same confidentiality
+// requirement as search: a fact outside the caller's grants must not be observable
+// through it either. factVisibleToScopes asks the same about one fact.
 //
 // Every scope reaching here is untargeted: fact scopes are validated by
 // validateMemoryFactScopes at write time, and grantedScopes come from memory
@@ -59,11 +59,6 @@ func scopePrefixes(grantedScopes []string) []string {
 	}
 	return prefixes
 }
-
-// rrfK is the standard Reciprocal Rank Fusion smoothing constant (Cormack et al.'s
-// original RRF paper uses 60; it's not sensitive to small changes, no need to make
-// it configurable yet).
-const rrfK = 60
 
 // GetFact fetches a single active or superseded fact by ID. Used by the approval
 // UI's REST API to show what a staged diff's target_fact_id actually is before a
@@ -80,37 +75,34 @@ func (s *Store) GetFact(ctx context.Context, id string) (Fact, error) {
 	return Fact{ID: row.ID, Content: row.Content, Scopes: row.Scopes, CreatedAt: row.CreatedAt, ValidAt: row.ValidAt}, nil
 }
 
-// SearchFacts runs the hybrid retrieval query: keyword (tsvector) and semantic
-// (pgvector cosine) rankings fused via Reciprocal Rank Fusion, over only the facts
-// whose scope tags are ALL covered by some scope in granted. The scope filter runs
-// in the candidate_facts CTE, before either ranking happens — ungranted facts never
-// enter the ranked candidate set. This is the security property described in
-// AGENTS.md §3.2 and validated against prior art in the Notion mining writeup (§7):
-// filtering after ranking (as a pluggable-external-vector-store path would do) is
-// exactly the anti-pattern this design avoids.
+// SearchFacts returns the facts that fit the query best, out of those whose scope
+// tags are ALL covered by some scope in granted.
 //
-// Each returned Fact's Depth and Content/Summary are set by effectiveDepth,
-// computed from granted's per-scope depths against that fact's own scope tags —
-// this is a disclosure projection over rows that already passed the scope filter
-// above, not a second visibility filter, so it doesn't reintroduce the
-// filter-after-ranking anti-pattern §3.2 warns against: every fact in candidate_facts
-// is still returned, just with Content redacted to Summary at "summary" depth.
+// It has three steps. Postgres decides which facts are permitted
+// (permittedFacts). effectiveDepth says, fact by fact, what the caller may see of
+// each. Then internal/ranker ranks those facts in memory, each by what the caller may
+// see of it: words (BM25) and meaning (cosine similarity), fused by reciprocal rank.
+// The order is the security property of AGENTS.md §3.2: a fact that is not permitted
+// never gets to the ranker, and no number in the ranking comes from it.
 //
-// The summary/{facts,full} content split and the facts/{full} provenance split
-// are both projected here, by the same per-row Depth this doc comment
-// describes above: "full" adds a fact's *provenance* to its content (the init
+// At "facts" and "full" depth a fact is ranked by its content and its embedding. At
+// "summary" it is ranked by its summary alone, because whether and where it is found
+// would otherwise tell the caller about the words in the content. A fact without a
+// summary can't be found at that depth at all.
+//
+// Neither the query nor its embedding is sent to Postgres, and no readable column is
+// read.
+//
+// Content, Summary and Provenance of a returned Fact are set by its Depth, here and
+// nowhere else. "full" adds the fact's *provenance* to its content (the init
 // migration's "progressive disclosure per Notion §3": summary → facts → full
-// provenance) via Fact.Provenance, set only when depth == "full" — see
-// mcptools.factView's doc comment for why that level is worth keeping
-// distinct from "facts" rather than treated as a duplicate.
+// provenance) — see mcptools.factView's doc comment for why that level is worth
+// keeping distinct from "facts" rather than treated as a duplicate.
 //
 // Depth is enforced on THIS read path only. It is not a system-wide chokepoint,
 // and describing it as one would be wrong: findDedupeCandidate (staged_diffs.go,
-// reached via propose_write) is a second content-disclosure surface that is
-// scope-filtered but not depth-filtered, so a summary-depth holder can still use
-// its "duplicate" verdict as a guess-and-confirm oracle over exact content this
-// function would have redacted. Verified, tracked separately — see that
-// function's doc comment.
+// reached via propose_write) also compares content that a summary-depth holder may
+// not read. What the proposer learns of that is limited by disclosureForProposer.
 //
 // An empty granted returns no results — no grant means no access, not "search
 // everything and filter later."
@@ -121,49 +113,61 @@ func (s *Store) SearchFacts(ctx context.Context, queryText string, queryEmbeddin
 	if limit <= 0 {
 		limit = 20
 	}
-
-	grantedScopes := make([]string, len(granted))
-	for i, g := range granted {
-		grantedScopes[i] = g.Scope
-	}
-	prefixes := scopePrefixes(grantedScopes)
-
-	embParam, err := toVectorParam(queryEmbedding)
-	if err != nil {
+	if err := checkEmbedding(queryEmbedding); err != nil {
 		return nil, err
 	}
 
-	qt := queryText
-	rows, err := s.q.SearchFacts(ctx, sqlcgen.SearchFactsParams{
-		RrfK1:           pgtype.Int8{Int64: rrfK, Valid: true},
-		RrfK2:           pgtype.Int8{Int64: rrfK, Valid: true},
-		ResultLimit:     pgtype.Int8{Int64: int64(limit), Valid: true},
-		GrantedScopes:   grantedScopes,
-		ScopePrefixes:   prefixes,
-		QueryText:       &qt,
-		QueryEmbedding1: embParam,
-		QueryEmbedding2: embParam,
+	var (
+		permitted []sqlcgen.PermittedFactsRow
+		depths    []string
+		hits      []ranker.Hit
+		details   = map[string]sqlcgen.GetFactDetailsRow{}
+	)
+	// One snapshot for all of it. Otherwise a fact that is replaced in between would be
+	// missing from the answer, and so would the one that replaced it.
+	err := s.snapshot(ctx, func(q *sqlcgen.Queries) (err error) {
+		if permitted, err = s.permittedFacts(ctx, q, grantedScopeStrings(granted)); err != nil {
+			return err
+		}
+		depths = make([]string, len(permitted))
+		given := make([]ranker.Given, len(permitted))
+		for i, p := range permitted {
+			if depths[i], err = effectiveDepth(p.Scopes, granted); err != nil {
+				return err
+			}
+			given[i] = ranker.Given{ID: p.ID, SummaryOnly: depths[i] == "summary"}
+		}
+		if hits, err = s.facts.Rank(ctx, queryText, queryEmbedding, given, limit, s.fetchWith(q)); err != nil || len(hits) == 0 {
+			return err
+		}
+		ids := make([]string, len(hits))
+		for i, h := range hits {
+			ids[i] = permitted[h.At].ID
+		}
+		rows, err := q.GetFactDetails(ctx, ids)
+		for _, r := range rows {
+			details[r.ID] = r
+		}
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: search facts: %w", err)
 	}
 
 	var facts []Fact
-	for _, r := range rows {
-		depth, err := effectiveDepth(r.Scopes, granted)
-		if err != nil {
-			return nil, fmt.Errorf("store: search facts: %w", err)
+	for _, h := range hits {
+		r, ok := details[permitted[h.At].ID]
+		if !ok {
+			return nil, fmt.Errorf("store: search facts: no details of fact %s", permitted[h.At].ID)
 		}
-		f := Fact{ID: r.ID, Scopes: r.Scopes, CreatedAt: r.CreatedAt, ValidAt: r.ValidAt, Depth: depth}
+		depth := depths[h.At]
+		f := Fact{ID: r.ID, Scopes: permitted[h.At].Scopes, CreatedAt: r.CreatedAt, ValidAt: r.ValidAt, Depth: depth}
+		// h.Text is what the ranker was told that the caller may see. The content of
+		// a fact at summary depth never gets here.
 		if depth == "summary" {
-			// Fail closed on NULL (pre-migration or not-yet-summarized facts):
-			// Summary stays "" rather than falling back to Content, which would
-			// silently un-enforce the redaction this depth exists to apply.
-			if r.Summary != nil {
-				f.Summary = *r.Summary
-			}
+			f.Summary = h.Text
 		} else {
-			f.Content = r.Content
+			f.Content = h.Text
 		}
 		// The one place this depth gate is applied: Provenance is attached to the
 		// Fact only when this row's own effective depth is "full", the same
@@ -207,8 +211,8 @@ func (s *Store) SearchFacts(ctx context.Context, queryText string, queryEmbeddin
 // see. The caller surfaces the result as Fact.Depth so this is observable per
 // fact, not silent.
 //
-// factScopes with a tag no covering grant is found for shouldn't happen — SQL's
-// candidate_facts CTE already guarantees every tag is covered by some granted
+// factScopes with a tag no covering grant is found for shouldn't happen — the
+// PermittedFacts query already guarantees every tag is covered by some granted
 // scope before a fact reaches here — but fails closed to "summary" rather than
 // assuming "full" if it ever does. An error return means a granted depth or a
 // computed rank fell outside the closed vocabulary (see grants.go's depthRank

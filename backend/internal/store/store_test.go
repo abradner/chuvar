@@ -1225,14 +1225,14 @@ func TestSearchFacts_SummaryDepthRedactsContent(t *testing.T) {
 	}
 }
 
-func TestSearchFacts_SummaryDepthWithNoSummaryFailsClosed(t *testing.T) {
+func TestSearchFacts_SummaryDepthWithNoSummaryFindsNothing(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 
 	// Committed with summary = "" (stored as NULL) — simulates a pre-migration
-	// fact or a Summarizer that returned nothing. A summary-depth read of it
-	// must never fall back to Content; that would silently un-enforce the
-	// redaction this depth exists to apply.
+	// fact or a Summarizer that returned nothing. A summary-depth read must
+	// never fall back to Content, and that the fact is found by a word of it
+	// would already say something about it.
 	vec := unitVector(31)
 	d, _, err := s.ProposeDiff(ctx, "agent-a", "user's least favorite vegetable is celery", []string{"preferences.food"}, vec, nil, fullDepth([]string{"preferences.food"}))
 	if err != nil {
@@ -1247,15 +1247,8 @@ func TestSearchFacts_SummaryDepthWithNoSummaryFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchFacts() error = %v", err)
 	}
-	if len(results) != 1 {
-		t.Fatalf("SearchFacts() = %+v, want 1 result", results)
-	}
-	got := results[0]
-	if got.Content != "" {
-		t.Errorf("Content = %q, want empty (must never fall back to full content when summary is NULL)", got.Content)
-	}
-	if got.Summary != "" {
-		t.Errorf("Summary = %q, want empty (no summary was ever generated)", got.Summary)
+	if len(results) != 0 {
+		t.Fatalf("SearchFacts() = %+v, want nothing", results)
 	}
 }
 

@@ -261,8 +261,8 @@ func TestAgentSearch_RevokedMidEmbedIsRejected(t *testing.T) {
 // keeping the ungranted one out — content strings are deliberately distinct,
 // not identical, so CommitDiff's own exact-duplicate-content guard
 // (staged_diffs.go) doesn't stand in for the property actually under test
-// here). SearchFacts' own candidate_facts CTE is what actually enforces this
-// (facts.go's doc comment, AGENTS.md §3.2) — this test's job is proving
+// here). The PermittedFacts query is what actually enforces this
+// (SearchFacts' doc comment, AGENTS.md §3.2) — this test's job is proving
 // agentSearch doesn't undermine that guarantee by passing SearchFacts a
 // broader granted-scope list than the subject actually holds. See this
 // package's revert-and-confirm notes (PR report) for the run where
@@ -416,7 +416,7 @@ func TestAgentSearch_AuditsPerFactDepth(t *testing.T) {
 	ctx := context.Background()
 
 	coffee := mustCommitAgentFact(t, st, "agent-a", "user's favorite coffee order is a flat white", []string{"preferences.coffee"}, "coffee summary")
-	tea := mustCommitAgentFact(t, st, "agent-a", "user's favorite tea order is earl grey", []string{"preferences.tea"}, "tea summary")
+	tea := mustCommitAgentFact(t, st, "agent-a", "user's favorite tea order is earl grey", []string{"preferences.tea"}, "a favorite drink")
 
 	if _, err := st.CreateGrant(ctx, "agent-a", []string{"preferences.coffee"}, "memory", "full", nil, "human-reviewer"); err != nil {
 		t.Fatalf("CreateGrant() error = %v", err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -432,13 +433,32 @@ func TestOpenSealedStore_SealsOlderRowsAndRefusesWrongCopies(t *testing.T) {
 		t.Fatalf("inserting: %v", err)
 	}
 
-	if _, err := openSealedStore(ctx, pool, newTripwire(nil)); err != nil {
+	opened, err := openSealedStore(ctx, pool, newTripwire(nil))
+	if err != nil {
 		t.Fatalf("with an older row: error = %v", err)
 	}
 	var sealed bool
 	if err := pool.QueryRow(ctx, `SELECT content_enc IS NOT NULL FROM staged_diffs`).Scan(&sealed); err != nil || !sealed {
 		t.Fatalf("sealed = %v, error = %v; want the older row sealed", sealed, err)
 	}
+
+	// With a fact in the database, the next start loads it before anything is served.
+	diff, _, err := opened.ProposeDiff(ctx, "a", "a fact to load", []string{"home"}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("ProposeDiff() error = %v", err)
+	}
+	if _, err := opened.CommitDiff(ctx, diff.ID, "someone", nil, ""); err != nil {
+		t.Fatalf("CommitDiff() error = %v", err)
+	}
+	var log bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	_, err = openSealedStore(ctx, pool, newTripwire(nil))
+	slog.SetDefault(before)
+	if err != nil || !strings.Contains(log.String(), "opened=1 held=1") || strings.Contains(log.String(), "a fact to load") {
+		t.Fatalf("with a fact: error = %v, want it loaded, and its content not logged:\n%s", err, log.String())
+	}
+
 	if _, err := pool.Exec(ctx, `UPDATE staged_diffs SET content = 'edited'`); err != nil {
 		t.Fatalf("updating: %v", err)
 	}

@@ -199,16 +199,16 @@ func TestAddMissingDataKeys(t *testing.T) {
 			_, err := s.RequestGrant(ctx, "agent", []string{"home"}, "", "facts", nil, "x")
 			return err
 		},
-		// A fact approved from a proposal that is older than the sealed columns.
+		// A fact alone: its proposal has no sealed copy.
 		func(s *Store) error {
 			diff, _, err := s.ProposeDiff(ctx, "agent", "x", []string{"home"}, nil, nil, nil)
 			if err != nil {
 				return err
 			}
-			if _, err := pool.Exec(ctx, `UPDATE staged_diffs SET content_enc = NULL`); err != nil {
+			if _, err := s.CommitDiff(ctx, diff.ID, "reviewer", nil, ""); err != nil {
 				return err
 			}
-			_, err = s.CommitDiff(ctx, diff.ID, "reviewer", nil, "")
+			_, err = pool.Exec(ctx, `UPDATE staged_diffs SET content_enc = NULL`)
 			return err
 		},
 	} {

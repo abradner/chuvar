@@ -56,6 +56,13 @@ export interface Fact {
   valid_at: string;
 }
 
+// Summaries says whether an approved proposal gets a summary, and how many current
+// facts have none. Callers at "summary" depth can't find a fact without one.
+export interface Summaries {
+  written: boolean;
+  facts_without: number;
+}
+
 export interface ReviewerToken {
   id: string;
   label: string;
@@ -273,6 +280,8 @@ export const api = {
       body: JSON.stringify({ ttl_seconds: ttlSeconds }),
       ...factor,
     }),
+
+  getSummaries: (signal?: AbortSignal) => request<Summaries>("/api/summaries", { signal }),
 
   getFact: (id: string, signal?: AbortSignal) => request<Fact>(`/api/facts/${id}`, { signal }),
 

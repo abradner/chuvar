@@ -55,6 +55,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/abradner/chuvar/backend/internal/bouncer"
@@ -143,7 +144,15 @@ type agentSearchResponse struct {
 	Status        string          `json:"status"`
 	Facts         []agentFactView `json:"facts,omitempty"`
 	MissingScopes []string        `json:"missing_scopes,omitempty"`
+	// Note is summaryDepthNote or empty.
+	Note string `json:"note,omitempty"`
 }
+
+// summaryDepthNote goes with every search result, also an empty one, for an agent that has a grant
+// at "summary" depth, so that it doesn't take "nothing found" for "there is nothing". It depends
+// only on the grants, which the agent knows, and never on what was searched or is stored.
+const summaryDepthNote = `You have a grant at "summary" depth. A fact that you may see only as a summary is found by the words of ` +
+	`its summary alone, and can't be found if it has none.`
 
 // agentSearch handles POST /api/agent/search. See the package doc comment:
 // this handler is the sole place the read/scope-check sequence runs — kept
@@ -252,6 +261,9 @@ func (a *API) agentSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := agentSearchResponse{Status: "ok"}
+	if slices.ContainsFunc(grantedDepths, func(g store.GrantedScope) bool { return g.Depth == "summary" }) {
+		out.Note = summaryDepthNote
+	}
 	for _, f := range facts {
 		fv := agentFactView{ID: f.ID, Content: f.Content, Summary: f.Summary, Depth: f.Depth, Scopes: f.Scopes}
 		if f.Provenance != nil {

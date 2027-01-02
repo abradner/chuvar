@@ -120,6 +120,7 @@ var calls = map[string]func(context.Context, *Client) error{
 	"ApproveGrantRequest": func(ctx context.Context, c *Client) error { return c.ApproveGrantRequest(ctx, "id", testCode) },
 	"DenyGrantRequest":    func(ctx context.Context, c *Client) error { return c.DenyGrantRequest(ctx, "id") },
 	"RenewGrant":          func(ctx context.Context, c *Client) error { return c.RenewGrant(ctx, "id", 60, testCode) },
+	"SummariesWritten":    func(ctx context.Context, c *Client) error { _, err := c.SummariesWritten(ctx); return err },
 }
 
 const (

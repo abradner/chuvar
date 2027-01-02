@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/abradner/chuvar/backend/internal/store"
+	"github.com/abradner/chuvar/backend/internal/summarize"
 )
 
 type stagedDiffView struct {
@@ -88,6 +89,24 @@ func (a *API) getFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toFactView(f))
+}
+
+type summariesView struct {
+	// Written is whether an approved proposal gets a summary.
+	Written bool `json:"written"`
+	// FactsWithout is how many current facts have none.
+	FactsWithout int `json:"facts_without"`
+}
+
+// getSummaries handles GET /api/summaries. At "summary" depth a fact is found by its summary alone, so one without a summary can't be found
+// there. The list of proposals shows this to the reviewer before they approve one.
+func (a *API) getSummaries(w http.ResponseWriter, r *http.Request) {
+	n, err := a.Store.CountFactsWithoutSummary(r.Context())
+	if err != nil {
+		writeStoreError(w, http.StatusInternalServerError, "getSummaries", "could not count the facts without a summary", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summariesView{Written: summarize.Writes(a.Summarizer), FactsWithout: n})
 }
 
 // validStatuses mirrors the CHECK constraint on staged_diffs.status — same

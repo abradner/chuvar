@@ -8,7 +8,7 @@ import (
 
 // appEvent is what flows through this program's single event channel — every
 // sseclient.Event the server sends, plus a few locally-synthesized Types
-// ("status", "connection_error") for this program's own action results and
+// ("status", "summary", "connection_error") for this program's own action results and
 // connection state that the server protocol has no frame for. A thin wrapper
 // rather than reusing sseclient.Event directly so those synthetic types don't
 // need to pretend to be server events.
@@ -18,6 +18,7 @@ type appEvent struct {
 	Req    *sseclient.GrantRequest
 	Grant  *sseclient.Grant
 	Detail string
+	Asked  int // for "summary": the model.asked that it answers
 }
 
 func fromServerEvent(ev sseclient.Event) appEvent {
@@ -68,10 +69,18 @@ type model struct {
 	selected int
 	status   string // transient status line: last action result or a connection note
 	prompt   *promptState
+	summary  string // what the reviewer has to know about the summary of a new fact, if anything
+	asked    int    // how often this program has connected, and so has asked about summaries
 }
 
+// What model.summary says. It is the second until the server has answered.
+const (
+	noSummary      = "⚠ this fact will have no summary: callers at \"summary\" depth can't find it"
+	summaryUnknown = "not known yet whether this fact will have a summary; without one, callers at \"summary\" depth can't find it"
+)
+
 func newModel() *model {
-	return &model{items: map[string]item{}}
+	return &model{items: map[string]item{}, summary: summaryUnknown}
 }
 
 func (m *model) upsert(it item) {
@@ -149,10 +158,16 @@ func (m *model) apply(ev appEvent) {
 		m.status = fmt.Sprintf("grant %s for %s expires %s — renew via web UI or API", ev.Grant.ID, ev.Grant.Subject, expiry)
 	case "ready":
 		m.status = "connected"
+		m.asked++
 	case "connection_error":
 		m.status = "connection lost, retrying: " + ev.Detail
 	case "parse_error":
 		m.status = "malformed event from server: " + ev.Detail
+	case "summary":
+		// An answer from before the last reconnect can come after the newer one.
+		if ev.Asked == m.asked {
+			m.summary = ev.Detail
+		}
 	case "status":
 		m.status = ev.Detail
 	}
