@@ -458,6 +458,9 @@ grants the old token's holder had, with no re-approval needed. Deploy the new pl
 `CHUVAR_AGENT_TOKEN_FILE` and restart `mcpserver`; the revoked token stops authenticating
 immediately.
 
+If you no longer trust the agent, a new token is not enough, because it gets the same grants. Take
+those away too: ["Taking access away from an agent"](#taking-access-away-from-an-agent), below.
+
 ### Naming convention (not enforced)
 
 Namespacing agent subjects as `agent:<name>` (as in the examples above) is a **convention**,
@@ -468,6 +471,58 @@ with the acting agent token's `subject` — nothing stops a reviewer label and a
 from colliding as bare strings (`"prod"` meaning two different things in two different audit
 rows), and namespacing the agent side is the cheap way to keep that column's values
 unambiguous at a glance.
+
+---
+
+## Taking access away from an agent
+
+**If something is going wrong**, run this in `backend`, with the path of your own reviewer token's file
+(mode `0600`) and the agent's `subject`, exactly as its grants have it:
+
+```sh
+CHUVAR_API_TOKEN_FILE=~/.config/chuvar/reviewer.token \
+  go run ./cmd/grants revoke agent:mcpserver-prod -all
+```
+
+It shows the grants that it is about to revoke and asks once. `-yes` leaves the question out, and then
+it needs no terminal either. Revoking needs no one-time code.
+
+- **If it ends with anything but 0,** the agent may still have access. Read why. If it lists grants that
+  are still active or not known, run it again: doing it twice is safe.
+- **If it ends with 0,** the agent had no active grant when the command last looked. That covers every
+  grant made until the moment that it names, but not one that somebody approves or creates after that. So
+  stop approving requests for this agent first. If somebody else might have approved one, look again with
+  `list`.
+- **The agent's token still works.** With it, the agent can go on asking for access. If you no longer
+  trust the agent, revoke its token as well: "Minting", above, says how to find and revoke it. Look at its
+  pending requests on the Grants page, and deny what you don't want.
+
+`-all` also takes grants that ended in the last five minutes, because `apiserver` says which grants are
+active by its own clock, and Postgres decides by another which ones work. If those two are further apart
+than that, put the clocks right. To be sure about a grant that is shown as expired, revoke it by its id.
+
+The same command does three more things:
+
+- `list <subject>` shows every grant that the agent has or had, with its id.
+- `revoke <subject> <grant>` takes one grant away, without a question. Another active grant may cover the
+  same scopes, so it also shows what is left. Here 0 is only about the grant that you named.
+- `renew <subject> <grant> -for 8h` lets an active grant run until 8 hours from now, which can be earlier
+  than it would have ended. The most is `8760h`, a year, and only grants for memories can be renewed. It
+  asks for a one-time code, from the device whose token you use, and only at a terminal. With a passkey,
+  use the Grants page instead. Read the scopes and the new end before you type the code, above all if an
+  agent asked you to run this.
+
+`help` lists the exit codes. `go run` turns every code but 0 into 1, so a script that needs to tell them
+apart has to run a program made with `go build`.
+
+If `apiserver` runs on another machine, put its address into `CHUVAR_API_BASE_URL`. It has to be https. If
+`apiserver` has none, open an ssh tunnel and leave `CHUVAR_API_BASE_URL` unset:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 that-machine
+```
+
+The command connects directly, even if the environment names a proxy.
 
 ---
 
